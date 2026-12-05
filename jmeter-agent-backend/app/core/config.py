@@ -56,9 +56,13 @@ class Settings(BaseSettings):
     DEBUG: bool = False  # True restarts the backend on every source change, which ends the runs in flight.
     
     # Server
+    DEPLOY_MODE: Literal["local", "headless"] = "local"
     HOST: str = "127.0.0.1"
     PORT: int = 8000
     ALLOWED_HOSTS: List[str] = ["localhost", "127.0.0.1", "::1"]
+    MCP_API_TOKENS: List[str] = []
+    APPROVAL_API_TOKEN: str = ""
+    POLICY_FILE: str = ""
 
     # Database
     # A relative SQLite path is taken from the backend folder, wherever the backend was started from.
@@ -202,8 +206,14 @@ os.makedirs(settings.REPORTS_DIR, exist_ok=True)
 
 
 def validate_deployment_security():
-    """There is no authentication, so the API must never listen beyond loopback."""
-    if settings.HOST not in ('127.0.0.1', 'localhost', '::1'):
+    """Refuse unsafe bindings in both local and headless deployment modes."""
+    if settings.DEPLOY_MODE == 'headless':
+        valid_tokens = [t.strip() for t in settings.MCP_API_TOKENS if isinstance(t, str) and t.strip()]
+        if not valid_tokens:
+            raise RuntimeError('Headless mode requires at least one non-empty token in MCP_API_TOKENS')
+        if not settings.ALLOWED_HOSTS or any('*' in host for host in settings.ALLOWED_HOSTS):
+            raise RuntimeError("Headless mode requires explicit ALLOWED_HOSTS without '*'")
+    elif settings.HOST not in ('127.0.0.1', 'localhost', '::1'):
         raise RuntimeError('No-login local mode: HOST must be a loopback address (127.0.0.1 / ::1)')
     if "*" in settings.CORS_ORIGINS:
         raise RuntimeError("CORS_ORIGINS must list trusted origins, not '*'")

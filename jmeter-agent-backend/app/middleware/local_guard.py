@@ -40,7 +40,7 @@ class TrustedHostMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
-            if not local_access.is_loopback_client(scope):
+            if settings.DEPLOY_MODE == 'local' and not local_access.is_loopback_client(scope):
                 return await _deny(scope, receive, send, 403, 'Only this machine may connect')
             raw_hosts = [v.decode('latin-1') for k, v in scope.get('headers', []) if k.lower() == b'host']
             try:
@@ -67,7 +67,8 @@ class OriginGuardMiddleware:
             origin = connection.headers.get('origin')
             method = scope.get('method', 'GET')
             same_origin = str(connection.base_url).rstrip('/').replace('ws://', 'http://').replace('wss://', 'https://')
-            check = method not in ('GET', 'HEAD', 'OPTIONS') or scope['type'] == 'websocket'                 or scope.get('path', '').startswith('/api/v1/mcp/')
+            check = method not in ('GET', 'HEAD', 'OPTIONS') or scope['type'] == 'websocket' \
+                or scope.get('path', '').startswith('/api/v1/mcp/')
             if check and origin and origin != same_origin and origin not in settings.CORS_ORIGINS:
                 return await _deny(scope, receive, send, 403, 'Origin not allowed')
         return await self.app(scope, receive, send)
