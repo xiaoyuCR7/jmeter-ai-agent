@@ -4,6 +4,7 @@ They expose the same deterministic evidence the report page shows, so an
 external assistant (Claude Code, Cursor, …) analyses identical numbers.
 """
 from app.services.ai.agent.tool_registry import Tool
+from app.services.ai.agent.tools.jmeter import plan_run_preview
 from app.services.execution_lifecycle import validate_id
 
 
@@ -268,9 +269,22 @@ async def get_execution_gate(execution_id: str) -> dict:
 
 async def start_capacity_search(plan_id: str, start_threads: int, max_threads: int, factor: float = 1.5,
                                 max_error_rate: float = 1.0) -> dict:
+    from app.services.confirmations import approved_details
     from app.services.experiments import start_capacity_search as start
-    search = await start(plan_id, start_threads=start_threads, max_threads=max_threads, factor=factor,
-                         max_error_rate=max_error_rate)
+    shown = approved_details.get() or {}
+    via_ticket = bool(shown.get('via_ticket'))
+    search = await start(
+        plan_id,
+        start_threads=start_threads,
+        max_threads=max_threads,
+        factor=factor,
+        max_error_rate=max_error_rate,
+        approved_sha256=shown.get('plan_sha256'),
+        confirm_production=bool(shown.get('production_approved')),
+        expected_env_fingerprint=shown.get('env_fingerprint'),
+        via_ticket=via_ticket,
+        approved_max_threads=max_threads if via_ticket else None,
+    )
     return {'search_id': search.id, 'steps': [step.threads for step in search.steps],
             'note': 'Runs in the background; poll get_capacity_search with search_id.'}
 
@@ -283,9 +297,57 @@ async def get_capacity_search(search_id: str) -> dict:
     return search.model_dump(mode='json')
 
 
+async def verification_run_preview(args: dict) -> dict | None:
+    """Resolve the hypothesis's plan, effective verification load, and scripts for policy/ticket checks."""
+    from app.services.ai.agent.tools.jmeter import run_preview
+    from app.services.ai.memory import fact_ledger, hypothesis_ledger, prediction
+    from app.services.storage import store
+
+    hyp_id = args.get('hypothesis_id')
+    if not isinstance(hyp_id, str) or not hyp_id.strip():
+        return None
+    hyp = await hypothesis_ledger.get(hyp_id.strip())
+    if hyp is None:
+        return None
+    plan = store.get_test_plan(hyp.module)
+    if plan is None:
+        return None
+    preview: dict = {
+        'plan_id': plan.id,
+        'project_id': plan.project_id,
+        'jmx_path': plan.jmx_path,
+    }
+    raw_pred = getattr(hyp, 'prediction', None)
+    testable_pred = getattr(hyp, 'testable_prediction', None) or ''
+    expected = raw_pred or (prediction.from_text(testable_pred) if testable_pred else None)
+    threads = expected.get('threads') if isinstance(expected, dict) else None
+    source_exec_id = getattr(hyp, 'source_execution_id', None)
+    if threads is None and source_exec_id:
+        source = await fact_ledger.load(source_exec_id)
+        threads = (source.load or {}).get('threads') if source else None
+    if threads is not None:
+        try:
+            if int(threads) > 0:
+                preview['threads'] = int(threads)
+        except (TypeError, ValueError):
+            pass
+    script_info = await run_preview({'jmx_path': plan.jmx_path})
+    if isinstance(script_info, dict):
+        preview.update(script_info)
+    return preview
+
+
 async def start_verification_run(hypothesis_id: str) -> dict:
+    from app.services.confirmations import approved_details
     from app.services.experiments import start_verification
-    execution = await start_verification(hypothesis_id)
+    shown = approved_details.get() or {}
+    execution = await start_verification(
+        hypothesis_id,
+        approved_sha256=shown.get('plan_sha256'),
+        confirm_production=bool(shown.get('production_approved')),
+        expected_env_fingerprint=shown.get('env_fingerprint'),
+        approved_threads=shown.get('threads'),
+    )
     return {'execution_id': execution.id, 'status': execution.status.value,
             'note': 'The hypothesis is judged automatically once this run finishes.'}
 
@@ -371,6 +433,7 @@ evidence_tools = [
             'required': ['plan_id', 'start_threads', 'max_threads']},
         handler=start_capacity_search,
         risk='execute',
+        preview=plan_run_preview,
     ),
     Tool(
         name='get_capacity_search',
@@ -385,5 +448,6 @@ evidence_tools = [
         parameters={'type': 'object', 'properties': {'hypothesis_id': {'type': 'string'}}, 'required': ['hypothesis_id']},
         handler=start_verification_run,
         risk='execute',
+        preview=verification_run_preview,
     ),
 ]

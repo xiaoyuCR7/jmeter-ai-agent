@@ -26,7 +26,14 @@ logger = logging.getLogger(__name__)
 
 # ── Verification runs ─────────────────────────────────────
 
-async def start_verification(hypothesis_id: str, *, approved_sha256=None, confirm_production=False):
+async def start_verification(
+    hypothesis_id: str,
+    *,
+    approved_sha256=None,
+    confirm_production=False,
+    expected_env_fingerprint: Optional[dict] = None,
+    approved_threads: Optional[int] = None,
+):
     """Run the hypothesis' plan at the load its prediction is about; returns the new run."""
     from app.services.ai.memory import fact_ledger, hypothesis_ledger, prediction
     from app.models.schemas import HypothesisStatus
@@ -45,14 +52,17 @@ async def start_verification(hypothesis_id: str, *, approved_sha256=None, confir
     plan = store.get_test_plan(hyp.module)
     if plan is None:
         raise LookupError('The plan this hypothesis came from no longer exists')
-    threads = expected.get('threads')
+    threads = approved_threads if approved_threads is not None else expected.get('threads')
     if threads is None:
         source = await fact_ledger.load(hyp.source_execution_id)
         threads = (source.load or {}).get('threads') if source else None
+        if threads is None and expected_env_fingerprint is not None:
+            raise ValueError('Could not determine verification thread load from prediction or source execution')
     purpose = {'kind': 'verification', 'hypothesis_id': hypothesis_id, 'prediction': prediction.describe(expected)}
     return await execution_lifecycle.submit(
         plan.jmx_path, test_plan_id=plan.id, approved_sha256=approved_sha256, confirm_production=confirm_production,
-        threads=int(threads) if threads else None, purpose=purpose, wait_for_resources=True)
+        threads=int(threads) if threads else None, purpose=purpose, wait_for_resources=True,
+        expected_env_fingerprint=expected_env_fingerprint)
 
 
 # ── Capacity search ───────────────────────────────────────
@@ -204,9 +214,48 @@ async def requirement_verdict(execution) -> Optional[str]:
         return None
 
 
+def _check_step_policy(
+    plan,
+    step_threads: int,
+    *,
+    via_ticket: bool = False,
+    approved_max_threads: Optional[int] = None,
+) -> Optional[str]:
+    """Re-evaluate policy.yaml before every capacity step when headless or policy mode is active."""
+    if not (settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())):
+        return None
+    from app.services.policy import load_policy
+    evaluator = load_policy(settings.POLICY_FILE)
+    decision = evaluator.evaluate(
+        'start_capacity_search',
+        {
+            'plan_id': plan.id,
+            'step_threads': step_threads,
+            'max_threads': step_threads,
+            'threads': step_threads,
+        },
+    )
+    if decision.action == 'deny' or (
+        bool(settings.POLICY_FILE.strip()) and decision.matched_rule == 'policy_unavailable'
+    ):
+        return f'Policy denied step ({step_threads} threads): {decision.reason}'
+    if via_ticket:
+        if approved_max_threads is not None and step_threads > approved_max_threads:
+            return (
+                f'Step threads ({step_threads}) exceeds ticket-approved '
+                f'max_threads ({approved_max_threads})'
+            )
+        return None
+    if decision.action != 'auto_approve':
+        return f'Policy blocked step ({step_threads} threads): {decision.reason}'
+    return None
+
+
 async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads: int, factor: float = 1.5,
                                 max_error_rate: float = 1.0, confirm_stop: bool = True, refine_steps: int = 2,
-                                approved_sha256=None, confirm_production=False):
+                                approved_sha256=None, confirm_production=False,
+                                expected_env_fingerprint: Optional[dict] = None,
+                                via_ticket: bool = False, approved_max_threads: Optional[int] = None):
     """Prepare the first step now, so an approval or production prompt reaches the caller; run the rest after.
 
     ``confirm_stop`` runs a stopping load once more before believing it: one run is one sample. ``refine_steps``
@@ -222,21 +271,57 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                             f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
     steps = capacity_steps(start_threads, max_threads, factor)
+    step0_violation = _check_step_policy(
+        plan,
+        steps[0],
+        via_ticket=via_ticket,
+        approved_max_threads=approved_max_threads,
+    )
+    if step0_violation:
+        raise ValueError(step0_violation)
     search = CapacitySearch(id=uuid.uuid4().hex, plan_id=plan_id, project_id=plan.project_id,
                             max_error_rate=max_error_rate, confirm_stop=confirm_stop, refine_steps=refine_steps,
                             steps=[CapacityStep(threads=n) for n in steps])
     first = await execution_lifecycle.prepare(
         plan.jmx_path, test_plan_id=plan_id, approved_sha256=approved_sha256, confirm_production=confirm_production,
-        threads=steps[0], purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0})
+        threads=steps[0], purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
+        expected_env_fingerprint=expected_env_fingerprint)
     search.steps[0].execution_id = first.id
     _save(search)
-    _running[search.id] = asyncio.create_task(_search(search, plan, first, approved_sha256, confirm_production))
+    _running[search.id] = asyncio.create_task(_search(
+        search, plan, first, approved_sha256, confirm_production,
+        expected_env_fingerprint=expected_env_fingerprint,
+        via_ticket=via_ticket,
+        approved_max_threads=approved_max_threads,
+    ))
     return search
 
 
-async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals: dict, prepared=None) -> bool:
-    """Run one load and fill the step with what it measured; False when the run did not complete."""
+async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals: dict, prepared=None,
+                    *, policy_ctx: Optional[dict] = None) -> bool:
+    """Run one load and fill the step with what it measured; False when stopped by policy or failed."""
     from app.services.evidence import load_generator_saturated
+    pctx = policy_ctx or {}
+    policy_violation = _check_step_policy(
+        plan,
+        step.threads,
+        via_ticket=bool(pctx.get('via_ticket')),
+        approved_max_threads=pctx.get('approved_max_threads'),
+    )
+    if policy_violation:
+        if prepared is not None:
+            try:
+                if prepared.jmx_path:
+                    from app.services.jmeter import environment as environment_for_run
+                    await asyncio.to_thread(environment_for_run.scrub, prepared.jmx_path)
+            except Exception as exc:
+                logger.warning('Failed to scrub staged JMX for cancelled step %s: %s', prepared.id, exc)
+            finally:
+                await execution_lifecycle.cancel(prepared.id)
+        step.status = 'stopped'
+        step.note = policy_violation
+        _save(search)
+        return False
     if prepared is None:
         prepared = await execution_lifecycle.prepare(
             plan.jmx_path, test_plan_id=plan.id, threads=step.threads, **approvals,
@@ -248,8 +333,9 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     execution_lifecycle.submit_prepared(prepared, wait_for_resources=True)
     execution = await execution_lifecycle.wait(prepared.id)
     if execution is None or execution.status.value != 'completed' or not execution.summary:
-        step.status = 'failed'
-        step.note = (execution.error_message if execution else '') or tr('运行没有完成', 'The run did not complete')
+        err_msg = (execution.error_message if execution else '') or tr('运行没有完成', 'The run did not complete')
+        step.status = 'stopped' if err_msg.startswith('Policy denied execution:') else 'failed'
+        step.note = err_msg
         return False
     summary = execution.summary
     step.throughput, step.error_rate = summary.throughput, summary.error_rate
@@ -259,8 +345,26 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     return True
 
 
-async def _search(search: CapacitySearch, plan, first, approved_sha256, confirm_production) -> None:
-    approvals = {'approved_sha256': approved_sha256, 'confirm_production': confirm_production}
+async def _search(
+    search: CapacitySearch,
+    plan,
+    first,
+    approved_sha256,
+    confirm_production,
+    *,
+    expected_env_fingerprint: Optional[dict] = None,
+    via_ticket: bool = False,
+    approved_max_threads: Optional[int] = None,
+) -> None:
+    approvals = {
+        'approved_sha256': approved_sha256,
+        'confirm_production': confirm_production,
+        'expected_env_fingerprint': expected_env_fingerprint,
+    }
+    policy_ctx = {
+        'via_ticket': via_ticket,
+        'approved_max_threads': approved_max_threads,
+    }
     previous: Optional[CapacityStep] = None  # The highest load that passed.
     stopped: Optional[CapacityStep] = None   # The lowest load that did not.
     reason = ''
@@ -273,9 +377,12 @@ async def _search(search: CapacitySearch, plan, first, approved_sha256, confirm_
 
     try:
         for index, step in enumerate(list(search.steps)):
-            if not await _run_step(search, plan, step, approvals, first if index == 0 else None):
-                search.status, search.stop_reason = 'failed', tr(
-                    f'{step.threads} 线程的运行没有完成', f'The run at {step.threads} threads did not complete')
+            if not await _run_step(search, plan, step, approvals, first if index == 0 else None, policy_ctx=policy_ctx):
+                if step.status == 'stopped' and step.note:
+                    search.status, search.stop_reason = 'finished', step.note
+                else:
+                    search.status, search.stop_reason = 'failed', tr(
+                        f'{step.threads} 线程的运行没有完成', f'The run at {step.threads} threads did not complete')
                 return
             reason = judge_step(step, previous, search.max_error_rate)
             if not reason:
@@ -287,10 +394,13 @@ async def _search(search: CapacitySearch, plan, first, approved_sha256, confirm_
                 # One run is one sample; a second at the same load tells a limit from a bad minute.
                 repeat = CapacityStep(threads=step.threads, phase='confirm')
                 search.steps.append(repeat)
-                if not await _run_step(search, plan, repeat, approvals):
-                    search.status, search.stop_reason = 'failed', tr(
-                        f'{repeat.threads} 线程的复测没有完成',
-                        f'The repeat run at {repeat.threads} threads did not complete')
+                if not await _run_step(search, plan, repeat, approvals, policy_ctx=policy_ctx):
+                    if repeat.status == 'stopped' and repeat.note:
+                        search.status, search.stop_reason = 'finished', repeat.note
+                    else:
+                        search.status, search.stop_reason = 'failed', tr(
+                            f'{repeat.threads} 线程的复测没有完成',
+                            f'The repeat run at {repeat.threads} threads did not complete')
                     return
                 again = judge_step(repeat, previous, search.max_error_rate)
                 if not again:
@@ -309,7 +419,7 @@ async def _search(search: CapacitySearch, plan, first, approved_sha256, confirm_
         if stopped is not None:
             search.stop_reason = tr(f'{stopped.threads} 线程：{reason}', f'{stopped.threads} threads: {reason}')
             if previous is not None and not stopped.generator_saturated:
-                await _refine(search, plan, approvals, previous, stopped, passed)
+                await _refine(search, plan, approvals, previous, stopped, passed, policy_ctx=policy_ctx)
         search.status = 'finished'
         await _report(search)
     except asyncio.CancelledError:
@@ -331,7 +441,7 @@ async def _search(search: CapacitySearch, plan, first, approved_sha256, confirm_
 
 
 async def _refine(search: CapacitySearch, plan, approvals: dict, previous: CapacityStep, stopped: CapacityStep,
-                  passed) -> None:
+                  passed, *, policy_ctx: Optional[dict] = None) -> None:
     """Narrow the gap the ramp left: with a factor of 2 the limit is anywhere in a twofold range."""
     low, high, tried = previous, stopped, 0
     while tried < search.refine_steps:
@@ -341,7 +451,9 @@ async def _refine(search: CapacitySearch, plan, approvals: dict, previous: Capac
         tried += 1
         step = CapacityStep(threads=threads, phase='refine')
         search.steps.append(step)
-        if not await _run_step(search, plan, step, approvals):
+        if not await _run_step(search, plan, step, approvals, policy_ctx=policy_ctx):
+            if step.status == 'stopped' and step.note:
+                search.stop_reason = f'{search.stop_reason}; {step.note}' if search.stop_reason else step.note
             break  # The ramp's answer stands; the step says what happened to it.
         reason = judge_step(step, low, search.max_error_rate)
         if reason:

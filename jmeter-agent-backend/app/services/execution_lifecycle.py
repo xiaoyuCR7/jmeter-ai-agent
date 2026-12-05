@@ -38,10 +38,11 @@ ENVIRONMENT_FILE = 'environment.json'  # Which environment a run used, next to i
 
 def active_environment(project):
     """(id, config) of the project's active environment; ('legacy', None) for a project from before environments."""
-    if not project or not project.environments or not project.environments.active_id:
+    envs = getattr(project, 'environments', None)
+    active_id = getattr(envs, 'active_id', None) if envs else None
+    if not project or not envs or not active_id:
         return 'legacy', None
-    active_id = project.environments.active_id
-    return active_id, next((env for env in project.environments.environments if env.id == active_id), None)
+    return active_id, next((env for env in envs.environments if env.id == active_id), None)
 
 
 def default_environments(environment):
@@ -340,7 +341,7 @@ class ExecutionLifecycle:
 
     async def prepare(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None, confirm_production=False,
-                      threads=None, purpose=None):
+                      threads=None, purpose=None, expected_env_fingerprint: dict | None = None):
         """``approved_sha256`` is the user's approval to run these exact bytes on this machine.
 
         ``threads`` runs the plan scaled to that many users (the plan file is not changed);
@@ -381,6 +382,16 @@ class ExecutionLifecycle:
         run_dir = root / execution_id
         project = store.get_project(plan.project_id)
         environment_id, active = active_environment(project)
+        if expected_env_fingerprint is not None:
+            live_env_fp = (
+                {'id': environment_id, 'kind': active.kind, 'base_url': active.base_url or ''}
+                if active is not None
+                else None
+            )
+            if live_env_fp != expected_env_fingerprint:
+                raise ValueError(
+                    'Active project environment changed after approval; re-approval is required.'
+                )
         if active is not None:
             fingerprint = active.fingerprint()
             others = [env.base_url for env in project.environments.environments if env.id != active.id]
@@ -464,8 +475,32 @@ class ExecutionLifecycle:
                 await persist_execution(execution)
                 await self.emit('finished', execution)
                 return execution
-            if hashlib.sha256(Path(execution.jmx_path).read_bytes()).hexdigest() != execution.source_sha256:
+            snapshot_bytes = Path(execution.jmx_path).read_bytes()
+            if hashlib.sha256(snapshot_bytes).hexdigest() != execution.source_sha256:
                 raise ValueError('Execution snapshot changed after registration')
+            if bool(settings.POLICY_FILE.strip()):
+                import xml.etree.ElementTree as ET
+                from app.services.policy import _extract_jmx_hosts, _matches_patterns, load_policy
+                evaluator = load_policy(settings.POLICY_FILE)
+                policy_denial: str | None = None
+                if evaluator.config is None:
+                    policy_denial = evaluator.load_error or 'Policy file could not be loaded'
+                else:
+                    try:
+                        snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
+                    except ET.ParseError:
+                        snap_hosts = []
+                    for host in snap_hosts:
+                        if _matches_patterns(host, evaluator.config.denied_hosts):
+                            policy_denial = f"Target host '{host}' matches denied_hosts policy"
+                            break
+                if policy_denial is not None:
+                    try:
+                        if execution.jmx_path:
+                            await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+                    except Exception as scrub_err:
+                        logger.warning('Failed to scrub staged JMX on policy denial for %s: %s', execution_id, scrub_err)
+                    raise ValueError(f'Policy denied execution: {policy_denial}')
             execution.status = TestExecutionStatus.RUNNING
             execution.start_time = datetime.now()
             await persist_execution(execution)
@@ -613,11 +648,13 @@ class ExecutionLifecycle:
 
     async def execute(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None,
-                      confirm_production=False, threads=None, purpose=None, **kwargs):
+                      confirm_production=False, threads=None, purpose=None,
+                      expected_env_fingerprint: dict | None = None, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
-                                       threads=threads, purpose=purpose)
+                                       threads=threads, purpose=purpose,
+                                       expected_env_fingerprint=expected_env_fingerprint)
         return await self._run_prepared(execution, **kwargs)
 
     async def _run_prepared(self, execution, **kwargs):
@@ -643,11 +680,13 @@ class ExecutionLifecycle:
 
     async def submit(self, jmx_path, execution_id='', *, test_plan_id=None,
                      project_id='default', test_config=None, approved_sha256=None,
-                     confirm_production=False, threads=None, purpose=None, **kwargs):
+                     confirm_production=False, threads=None, purpose=None,
+                     expected_env_fingerprint: dict | None = None, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
-                                       threads=threads, purpose=purpose)
+                                       threads=threads, purpose=purpose,
+                                       expected_env_fingerprint=expected_env_fingerprint)
         self.submit_prepared(execution, **kwargs)
         return execution
 

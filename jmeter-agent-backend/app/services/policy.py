@@ -201,20 +201,29 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
     return total_threads, has_unresolved_threads, max_scheduled, has_unbounded_duration, enabled_groups
 
 
-def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]:
-    """Resolve a safe on-disk .jmx path and optional TestPlan object from tool arguments."""
+def resolve_jmx_path(
+    arguments: dict[str, Any],
+    details: dict[str, Any] | None = None,
+) -> tuple[str | None, Any | None]:
+    """Resolve a safe on-disk .jmx path and optional TestPlan object from tool arguments or preview details."""
     from app.core.config import safe_path, settings
     from app.services.storage import store
 
     plan = None
-    for key in ("plan_id", "test_plan_id"):
-        pid = arguments.get(key)
-        if isinstance(pid, str) and pid.strip():
-            plan = store.get_test_plan(pid.strip())
-            if plan is not None:
-                break
+    sources = (arguments, details) if isinstance(details, dict) else (arguments,)
+    for src in sources:
+        for key in ("plan_id", "test_plan_id"):
+            pid = src.get(key)
+            if isinstance(pid, str) and pid.strip():
+                plan = store.get_test_plan(pid.strip())
+                if plan is not None:
+                    break
+        if plan is not None:
+            break
 
     raw_path = arguments.get("jmx_path")
+    if (not isinstance(raw_path, str) or not raw_path.strip()) and isinstance(details, dict):
+        raw_path = details.get("jmx_path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         raw_path = plan.jmx_path if plan is not None else None
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -224,6 +233,18 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
     try:
         resolved = safe_path(raw_path, allowed_dirs=allowed_dirs)
     except (ValueError, OSError):
+        # Allow already-registered plans whose path lives outside the default test-plan roots
+        # (matches execution_lifecycle._validate_source).
+        try:
+            candidate = Path(raw_path).expanduser().resolve(strict=True)
+        except OSError:
+            return None, plan
+        matched = plan if (plan is not None and Path(plan.jmx_path).expanduser().resolve() == candidate) else next(
+            (p for p in store.test_plans.values() if Path(p.jmx_path).expanduser().resolve() == candidate),
+            None,
+        )
+        if matched is not None:
+            return str(candidate), matched
         return None, plan
 
     if plan is None:
@@ -236,14 +257,19 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
 
 
 
-def resolve_active_environment_fingerprint(arguments: dict[str, Any]) -> dict[str, Any] | None:
+def resolve_active_environment_fingerprint(
+    arguments: dict[str, Any],
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Return canonical active environment identity (id, kind, base_url) for ticket binding."""
     from app.core.config import settings
     from app.services.execution_lifecycle import active_environment
     from app.services.storage import store
 
-    resolved_path, plan = resolve_jmx_path(arguments)
+    resolved_path, plan = resolve_jmx_path(arguments, details)
     project_id = arguments.get("project_id")
+    if (not isinstance(project_id, str) or not project_id.strip()) and isinstance(details, dict):
+        project_id = details.get("project_id")
     if not isinstance(project_id, str) or not project_id.strip():
         project_id = plan.project_id if plan is not None else None
     if not project_id and resolved_path:
@@ -289,9 +315,11 @@ def _inspect_plan_context(
         has_scripts=_has_unapproved_scripts(details),
     )
 
-    resolved_path, plan = resolve_jmx_path(arguments)
+    resolved_path, plan = resolve_jmx_path(arguments, details)
 
     project_id = arguments.get("project_id")
+    if (not isinstance(project_id, str) or not project_id.strip()) and isinstance(details, dict):
+        project_id = details.get("project_id")
     if not isinstance(project_id, str) or not project_id.strip():
         project_id = plan.project_id if plan is not None else None
     if not project_id and resolved_path:
@@ -317,6 +345,7 @@ def _inspect_plan_context(
             else:
                 ctx.has_unresolved_host = True
 
+    effective_content: bytes | None = None
     if resolved_path and os.path.isfile(resolved_path):
         try:
             raw_content = Path(resolved_path).read_bytes()
@@ -388,6 +417,35 @@ def _inspect_plan_context(
         ctx.has_unresolved_threads = False
         ctx.duration_seconds = None
         ctx.has_unbounded_duration = False
+
+    # start_capacity_search and start_verification_run scale ThreadGroup elements via
+    # load_variants.scale_threads(), leaving unscaled SetupThreadGroup/PostThreadGroup intact.
+    # Re-inspect the scaled JMX when available so total effective threads include all groups.
+    scaled_threads: int | None = None
+    if tool_name == "start_capacity_search":
+        scaled_threads = _extract_int(arguments, ("step_threads", "max_threads", "threads"))
+    elif tool_name == "start_verification_run" and isinstance(details, dict):
+        scaled_threads = _extract_int(details, ("threads",))
+
+    if scaled_threads is not None and scaled_threads > 0:
+        if effective_content is not None:
+            try:
+                scaled_content = load_variants.scale_threads(effective_content, scaled_threads)
+                scaled_root = ET.fromstring(scaled_content)
+                xml_threads, unresolved_threads, _, _, _ = _inspect_thread_groups(scaled_root)
+                lint_threads = max(
+                    load_variants.total_threads(scaled_content),
+                    sum(group["threads"] for group in jmx_lint.planned_load(scaled_content)),
+                )
+                ctx.threads = max(xml_threads, lint_threads, scaled_threads)
+                ctx.has_unresolved_threads = unresolved_threads
+            except Exception:
+                ctx.threads = max(ctx.threads or 0, scaled_threads)
+        elif tool_name == "start_capacity_search":
+            ctx.threads = scaled_threads
+            ctx.has_unresolved_threads = False
+        else:
+            ctx.threads = max(ctx.threads or 0, scaled_threads)
 
     if tool_name == "execute_distributed":
         raw_engines = arguments.get("remote_engines")
