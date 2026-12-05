@@ -45,15 +45,46 @@ async def verification_run(hypothesis_id: str, approved_sha256: Optional[str] = 
 
 @router.post('/test-plans/{plan_id}/capacity-searches', response_model=experiments.CapacitySearch)
 async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
-                                approved_sha256: Optional[str] = Query(None), confirm_production: bool = Query(False)):
+                                approved_sha256: Optional[str] = Query(None), confirm_production: bool = Query(False),
+                                approval_ticket_id: Optional[str] = Query(None)):
     """逐级加压，在第一个不达标、错误率超限或吞吐量不再增长的负载处停下；先复测确认，再在通过和不通过之间细化"""
+    via_ticket = False
+    approved_max_threads = None
+    expected_env_fingerprint = None
+    if isinstance(approval_ticket_id, str) and approval_ticket_id.strip():
+        from app.services.ai.agent.tools.jmeter import plan_run_preview
+        from app.services.confirmations import confirmations
+        ticket_args = {
+            'plan_id': plan_id,
+            'start_threads': request.start_threads,
+            'max_threads': request.max_threads,
+            'factor': request.factor,
+            'max_error_rate': request.max_error_rate,
+            'confirm_stop': request.confirm_stop,
+            'refine_steps': request.refine_steps,
+        }
+        details = await plan_run_preview(ticket_args)
+        outcome = await confirmations.ask_with_policy(
+            'start_capacity_search', ticket_args, details, approval_ticket_id=approval_ticket_id.strip()
+        )
+        if outcome.status != 'approved' or not outcome.via_ticket:
+            raise HTTPException(
+                status_code=409,
+                detail=outcome.reason or 'Approval ticket is invalid, mismatched, expired, or not approved',
+            )
+        via_ticket = True
+        approved_max_threads = request.max_threads
+        approved_sha256 = approved_sha256 or outcome.plan_sha256
+        confirm_production = confirm_production or outcome.production_approved
+        expected_env_fingerprint = outcome.env_fingerprint
     try:
         return await experiments.start_capacity_search(
             plan_id, start_threads=request.start_threads, max_threads=request.max_threads, factor=request.factor,
             max_error_rate=request.max_error_rate, confirm_stop=request.confirm_stop,
             refine_steps=request.refine_steps, approved_sha256=approved_sha256,
             confirm_production=confirm_production,
-            via_ticket=True, approved_max_threads=request.max_threads)
+            expected_env_fingerprint=expected_env_fingerprint,
+            via_ticket=via_ticket, approved_max_threads=approved_max_threads)
     except (ProductionRunNeedsConfirmation, ScriptApprovalRequired, LookupError, ValueError,
             RuntimeError, FileExistsError) as error:
         raise _refusal(error) from error

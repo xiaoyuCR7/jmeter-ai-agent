@@ -345,6 +345,7 @@ def _inspect_plan_context(
             else:
                 ctx.has_unresolved_host = True
 
+    effective_content: bytes | None = None
     if resolved_path and os.path.isfile(resolved_path):
         try:
             raw_content = Path(resolved_path).read_bytes()
@@ -417,13 +418,34 @@ def _inspect_plan_context(
         ctx.duration_seconds = None
         ctx.has_unbounded_duration = False
 
-    # start_capacity_search scales threads via load_variants.scale_threads() to the requested
-    # step/max load, so evaluate the validated scaled load rather than the saved plan's raw thread count.
+    # start_capacity_search and start_verification_run scale ThreadGroup elements via
+    # load_variants.scale_threads(), leaving unscaled SetupThreadGroup/PostThreadGroup intact.
+    # Re-inspect the scaled JMX when available so total effective threads include all groups.
+    scaled_threads: int | None = None
     if tool_name == "start_capacity_search":
         scaled_threads = _extract_int(arguments, ("step_threads", "max_threads", "threads"))
-        if scaled_threads is not None:
+    elif tool_name == "start_verification_run" and isinstance(details, dict):
+        scaled_threads = _extract_int(details, ("threads",))
+
+    if scaled_threads is not None and scaled_threads > 0:
+        if effective_content is not None:
+            try:
+                scaled_content = load_variants.scale_threads(effective_content, scaled_threads)
+                scaled_root = ET.fromstring(scaled_content)
+                xml_threads, unresolved_threads, _, _, _ = _inspect_thread_groups(scaled_root)
+                lint_threads = max(
+                    load_variants.total_threads(scaled_content),
+                    sum(group["threads"] for group in jmx_lint.planned_load(scaled_content)),
+                )
+                ctx.threads = max(xml_threads, lint_threads, scaled_threads)
+                ctx.has_unresolved_threads = unresolved_threads
+            except Exception:
+                ctx.threads = max(ctx.threads or 0, scaled_threads)
+        elif tool_name == "start_capacity_search":
             ctx.threads = scaled_threads
             ctx.has_unresolved_threads = False
+        else:
+            ctx.threads = max(ctx.threads or 0, scaled_threads)
 
     if tool_name == "execute_distributed":
         raw_engines = arguments.get("remote_engines")
@@ -433,6 +455,7 @@ def _inspect_plan_context(
         else:
             try:
                 from app.services.jmeter.distributed_executor import dist_executor
+
                 engine_list = list(dist_executor.get_engines() or [])
             except Exception:
                 ctx.has_unresolved_host = True

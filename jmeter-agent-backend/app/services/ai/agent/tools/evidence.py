@@ -112,7 +112,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                         _add_val(target['overall'], m_key, float(val))
                 for p_key, p_val in (getattr(summary_obj, 'percentiles', None) or {}).items():
                     if isinstance(p_key, str) and isinstance(p_val, (int, float)):
-                        _add_val(target['overall'], canonical_map.get(p_key, p_key), float(p_val))
+                        _add_val(target['overall'], canonical_map.get(p_key, p_key), float(val) if False else float(p_val))
                 for lbl, metrics in (getattr(summary_obj, 'per_label', None) or {}).items():
                     if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
                         continue
@@ -298,9 +298,9 @@ async def get_capacity_search(search_id: str) -> dict:
 
 
 async def verification_run_preview(args: dict) -> dict | None:
-    """Resolve the hypothesis's plan and scripts so policy/ticket checks bind to its real environment."""
+    """Resolve the hypothesis's plan, effective verification load, and scripts for policy/ticket checks."""
     from app.services.ai.agent.tools.jmeter import run_preview
-    from app.services.ai.memory import hypothesis_ledger
+    from app.services.ai.memory import fact_ledger, hypothesis_ledger, prediction
     from app.services.storage import store
 
     hyp_id = args.get('hypothesis_id')
@@ -317,6 +317,20 @@ async def verification_run_preview(args: dict) -> dict | None:
         'project_id': plan.project_id,
         'jmx_path': plan.jmx_path,
     }
+    raw_pred = getattr(hyp, 'prediction', None)
+    testable_pred = getattr(hyp, 'testable_prediction', None) or ''
+    expected = raw_pred or (prediction.from_text(testable_pred) if testable_pred else None)
+    threads = expected.get('threads') if isinstance(expected, dict) else None
+    source_exec_id = getattr(hyp, 'source_execution_id', None)
+    if threads is None and source_exec_id:
+        source = await fact_ledger.load(source_exec_id)
+        threads = (source.load or {}).get('threads') if source else None
+    if threads is not None:
+        try:
+            if int(threads) > 0:
+                preview['threads'] = int(threads)
+        except (TypeError, ValueError):
+            pass
     script_info = await run_preview({'jmx_path': plan.jmx_path})
     if isinstance(script_info, dict):
         preview.update(script_info)

@@ -313,6 +313,7 @@ async def test_execution_lifecycle_prepare_rejects_env_fingerprint_drift(tmp_pat
     project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
     monkeypatch.setattr(settings, "JMETER_EXECUTION_MODE", "local")
 
+    # Avoid real DB persistence during unit test
     async def fake_get_exec(_eid):
         return None
 
@@ -548,3 +549,139 @@ async def test_policy_stopped_prepared_step_scrubs_snapshot_secrets(tmp_path, mo
     assert step.status == "stopped"
     assert scrubbed == [str(snap)]
     assert cancelled == ["exec_policy_scrub"]
+
+
+
+@pytest.mark.asyncio
+async def test_rest_capacity_search_does_not_bypass_policy_without_ticket(tmp_path, monkeypatch):
+    """REST POST /capacity-searches must not set via_ticket=True without a verified ticket."""
+    from fastapi import HTTPException
+    from app.api.experiment_routes import CapacitySearchRequest, start_capacity_search as rest_start_capacity
+
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = _write_policy(tmp_path, max_threads=20)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    req = CapacitySearchRequest(start_threads=30, max_threads=50, factor=1.5)
+    with pytest.raises(HTTPException) as exc_info:
+        await rest_start_capacity(plan.id, req, approved_sha256=None, confirm_production=False, approval_ticket_id=None)
+    assert exc_info.value.status_code == 409
+    assert "Policy" in exc_info.value.detail
+
+
+def test_capacity_policy_preserves_unscaled_setup_thread_group(tmp_path, monkeypatch):
+    """Scaling ThreadGroup in capacity search must not drop SetupThreadGroup threads from policy."""
+    from app.services.policy import load_policy
+
+    _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    jmx_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Setup Plan" enabled="true"/>
+    <hashTree>
+      <SetupThreadGroup guiclass="SetupThreadGroupGui" testclass="SetupThreadGroup" testname="Setup" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">50</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+      </SetupThreadGroup>
+      <hashTree/>
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Main" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">5</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+        <boolProp name="ThreadGroup.scheduler">true</boolProp>
+        <stringProp name="ThreadGroup.duration">30</stringProp>
+      </ThreadGroup>
+      <hashTree>
+        <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET" enabled="true">
+          <stringProp name="HTTPSampler.domain">staging.example.com</stringProp>
+          <stringProp name="HTTPSampler.path">/health</stringProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>
+"""
+    jmx_file.write_text(jmx_xml, encoding="utf-8")
+    policy_path = _write_policy(tmp_path, max_threads=50)
+
+    evaluator = load_policy(str(policy_path))
+    decision = evaluator.evaluate(
+        "start_capacity_search",
+        {"plan_id": plan.id, "step_threads": 10, "max_threads": 10},
+    )
+    assert decision.action == "require_approval"
+    assert "60" in decision.reason
+
+
+@pytest.mark.asyncio
+async def test_verification_run_preview_and_policy_evaluate_effective_threads(tmp_path, monkeypatch):
+    """verification_run_preview surfaces prediction threads and policy evaluates the scaled load."""
+    from unittest.mock import AsyncMock
+    from app.services.ai.agent.tools.evidence import verification_run_preview
+    from app.services.ai.memory import hypothesis_ledger
+    from app.services.policy import load_policy
+
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """max_threads: 50
+max_duration_seconds: 600
+require_script_approval: false
+auto_approve_tools:
+  - start_verification_run
+allowed_hosts:
+  - "staging.example.com"
+denied_hosts: []
+""",
+        encoding="utf-8",
+    )
+    hyp = SimpleNamespace(
+        id="hyp-1",
+        module=plan.id,
+        prediction={"threads": 200},
+        testable_prediction="At 200 threads p95 > 500ms",
+        source_execution_id="exec-src",
+    )
+    monkeypatch.setattr(hypothesis_ledger, "get", AsyncMock(return_value=hyp))
+
+    details = await verification_run_preview({"hypothesis_id": "hyp-1"})
+    assert details is not None
+    assert details["threads"] == 200
+
+    evaluator = load_policy(str(policy_path))
+    decision = evaluator.evaluate("start_verification_run", {"hypothesis_id": "hyp-1"}, details)
+    assert decision.action == "require_approval"
+    assert "200" in decision.reason
+
+
+@pytest.mark.asyncio
+async def test_policy_stopped_step_cancels_even_when_scrub_fails(tmp_path, monkeypatch):
+    """If environment.scrub fails during policy stop, execution_lifecycle.cancel must still run."""
+    from unittest.mock import AsyncMock
+    from app.services.jmeter import environment as jmeter_env
+
+    _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = _write_policy(tmp_path, max_threads=20)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+    monkeypatch.setattr(experiments, "_save", lambda s: None)
+
+    def _boom(_path):
+        raise OSError("disk read-only")
+
+    cancel_mock = AsyncMock()
+    monkeypatch.setattr(jmeter_env, "scrub", _boom)
+    monkeypatch.setattr(execution_lifecycle, "cancel", cancel_mock)
+
+    step = experiments.CapacityStep(threads=40)
+    search = experiments.CapacitySearch(
+        id="s-scrub", plan_id=plan.id, project_id=plan.project_id,
+        max_error_rate=1.0, steps=[step],
+    )
+    prepared = SimpleNamespace(id="exec-scrub-1", jmx_path=str(jmx_file))
+
+    ok = await experiments._run_step(search, plan, step, {}, prepared=prepared, policy_ctx={"via_ticket": False})
+    assert ok is False
+    assert step.status == "stopped"
+    cancel_mock.assert_awaited_once_with("exec-scrub-1")
