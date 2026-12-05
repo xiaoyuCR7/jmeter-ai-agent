@@ -220,7 +220,7 @@ class MetricClaimExtractor:
             if _SUBJECT_REQUIREMENT.search(primary):
                 return ("requirement", declared_unit, is_overall)
             role_only = _OVERALL.sub("", primary).strip()
-            if re.match(r"^(?:value|actual|measured|数值|值|实测值?|实际值?)$", role_only, re.I):
+            if re.match(r"^(?:value|(?:actual|measured)(?:\s+value)?|数值|值|实测值?|实际值?)$", role_only, re.I):
                 return ("current", declared_unit, is_overall)
             return None
 
@@ -519,10 +519,6 @@ class FactValidator:
             segment = before[seg_rel_start:]
             own_before_start = max(clause_start + seg_rel_start, prev_span_end)
             own_before = analysis_text[own_before_start:span.start]
-            if prev_span_end > clause_start + seg_rel_start:
-                conj_matches = list(_AFTER_CONJUNCTION.finditer(own_before))
-                if conj_matches:
-                    own_before = own_before[conj_matches[-1].end():]
             listed = label is not None and self._named_label(fact, segment) is None
             explicit_overall = bool(_OVERALL.search(before)) or span.table_overall
 
@@ -541,6 +537,10 @@ class FactValidator:
                     label_pat = re.compile(re.escape(label), re.I)
                     subj_own_before = label_pat.sub("", subj_own_before)
                     subj_after = label_pat.sub("", subj_after)
+                if prev_span_end > clause_start + seg_rel_start:
+                    conj_matches = list(_AFTER_CONJUNCTION.finditer(subj_own_before))
+                    if conj_matches:
+                        subj_own_before = subj_own_before[conj_matches[-1].end():]
                 own_before_subj = _detect_subject(subj_own_before)
                 if own_before_subj == "current":
                     comparison_subject = None

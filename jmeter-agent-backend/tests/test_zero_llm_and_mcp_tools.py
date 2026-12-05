@@ -846,3 +846,42 @@ def test_fact_validator_preceding_suffix_and_auxiliary_actual_threads_header():
     res_tbl = validator.validate(table, fact, extra_values=comp)
     assert res_tbl.is_valid is True
     assert len(res_tbl.claims) == 1
+
+
+def test_fact_validator_actual_value_headers_and_label_with_conjunction():
+    """Actual Value / Measured Value headers work, and conjunctions inside sampler labels do not trim prefix."""
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.ai.memory.fact_ledger import FactSheet
+
+    fact = FactSheet(
+        execution_id="exec-r7",
+        test_plan_id="plan-1",
+        total_requests=1000,
+        error_rate=0.0,
+        avg_response_time=45.0,
+        throughput=120.0,
+        percentiles={"p95": 110.0, "p99": 200.0},
+        per_label={"Search and Filter": {"p99_response_time": 180.0}},
+    )
+    comp = {
+        "baseline": {"overall": {"p95": [500.0]}, "labels": {}},
+        "previous": {"overall": {}, "labels": {"Search and Filter": {"p99": [420.0]}}},
+    }
+    validator = FactValidator()
+
+    table = (
+        "| Metric | Actual Value (ms) | Measured Value (ms) | Actual Threads |\n"
+        "| --- | --- | --- | --- |\n"
+        "| P95 | 110 | 110 | 50 |\n"
+    )
+    res_tbl = validator.validate(table, fact, extra_values=comp)
+    assert res_tbl.is_valid is True
+    assert len(res_tbl.claims) == 2
+
+    res_lbl = validator.validate(
+        "P95 was 500 ms in the baseline and previous Search and Filter P99 was 420 ms.",
+        fact,
+        extra_values=comp,
+    )
+    assert res_lbl.is_valid is True
+    assert len(res_lbl.claims) == 2
