@@ -145,3 +145,48 @@ jobs:
           name: playwright-traces
           path: jmeter-agent-frontend/test-results/
           retention-days: 7
+
+  docker-smoke:
+    needs: dependency-lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build headless Docker image
+        run: docker build -t jmeter-ai-agent:smoke .
+      - name: Prepare mounted volumes and policy
+        run: |
+          mkdir -p /tmp/jmeter-smoke/data /tmp/jmeter-smoke/reports /tmp/jmeter-smoke/test_plans /tmp/jmeter-smoke/test_data /tmp/jmeter-smoke/capacity_searches
+          cat <<'POLICY' > /tmp/jmeter-smoke/policy.yaml
+          allowed_hosts:
+            - '*.example.com'
+          max_threads: 5
+          max_duration_seconds: 60
+          require_script_approval: true
+          POLICY
+          chmod 0644 /tmp/jmeter-smoke/policy.yaml
+          chmod 0755 /tmp/jmeter-smoke /tmp/jmeter-smoke/test_plans
+          sudo chown -R 10001:10001 /tmp/jmeter-smoke/data /tmp/jmeter-smoke/reports /tmp/jmeter-smoke/test_data /tmp/jmeter-smoke/capacity_searches
+      - name: Run headless Docker E2E smoke test
+        run: |
+          python jmeter-agent-backend/scripts/docker_e2e_smoke.py \
+            --image jmeter-ai-agent:smoke \
+            --container-name jmeter-ai-agent-smoke \
+            --port 8010 \
+            --allowed-host mcp.example.com \
+            --mcp-token smoke-mcp-token \
+            --approval-token smoke-approval-token \
+            --data-dir /tmp/jmeter-smoke/data \
+            --plans-dir /tmp/jmeter-smoke/test_plans \
+            --reports-dir /tmp/jmeter-smoke/reports \
+            --test-data-dir /tmp/jmeter-smoke/test_data \
+            --capacity-dir /tmp/jmeter-smoke/capacity_searches \
+            --policy-file /tmp/jmeter-smoke/policy.yaml
+      - name: Cleanup smoke resources
+        if: always()
+        run: |
+          docker rm -f jmeter-ai-agent-smoke || true
+          sudo rm -rf /tmp/jmeter-smoke || true

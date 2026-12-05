@@ -52,11 +52,11 @@ COPY --from=builder /opt/jmeter /opt/jmeter
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=jmeter:jmeter jmeter-agent-backend /app
 
-RUN mkdir -p /app/data /app/reports /app/test_plans /app/test_data \
-    && chown -R jmeter:jmeter /app/data /app/reports /app/test_plans /app/test_data
+RUN mkdir -p /app/data /app/reports /app/test_plans /app/test_data /app/capacity_searches \
+    && chown -R jmeter:jmeter /app/data /app/reports /app/test_plans /app/test_data /app/capacity_searches
 
-# Mount persistent volumes for SQLite DB, reports, test plans, and CSV test data across container replacements
-VOLUME ["/app/data", "/app/reports", "/app/test_plans", "/app/test_data"]
+# Mount persistent volumes for SQLite DB, reports, test plans, CSV test data, and capacity searches
+VOLUME ["/app/data", "/app/reports", "/app/test_plans", "/app/test_data", "/app/capacity_searches"]
 
 USER jmeter
 
