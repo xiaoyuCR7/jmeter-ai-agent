@@ -215,3 +215,32 @@ async def test_headless_confirmation_decide_rejects_regular_mcp_token(monkeypatc
             json={'approved': True},
         )
         assert allowed.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_headless_root_path_stripping_for_mcp_and_health(monkeypatch):
+    monkeypatch.setattr(settings, 'DEPLOY_MODE', 'headless')
+    monkeypatch.setattr(settings, 'MCP_API_TOKENS', ['mcp-token-abc'])
+    monkeypatch.setattr(settings, 'APPROVAL_API_TOKEN', 'approval-token-xyz')
+
+    app = FastAPI()
+    app.add_api_route('/health', lambda: {'status': 'healthy'}, methods=['GET'])
+    app.add_api_route('/api/v1/mcp/status', lambda: {'ok': True}, methods=['GET'])
+    app.add_api_route('/api/v1/projects', lambda: {'items': []}, methods=['GET'])
+    app.add_middleware(LocalAccessMiddleware)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=['mcp.internal.example'])
+
+    # Mounted behind reverse proxy with root_path='/jmeter'
+    transport = httpx.ASGITransport(app=app, client=('127.0.0.1', 44321), root_path='/jmeter')
+    async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
+        health = await client.get('/jmeter/health')
+        assert health.status_code == 200
+
+    remote = httpx.ASGITransport(app=app, client=('203.0.113.10', 44321), root_path='/jmeter')
+    async with httpx.AsyncClient(transport=remote, base_url='http://mcp.internal.example') as client:
+        mcp_ok = await client.get('/jmeter/api/v1/mcp/status', headers={'Authorization': 'Bearer mcp-token-abc'})
+        assert mcp_ok.status_code == 200
+        rest_forbidden = await client.get('/jmeter/api/v1/projects', headers={'Authorization': 'Bearer mcp-token-abc'})
+        assert rest_forbidden.status_code == 403
+        unauth = await client.get('/jmeter/api/v1/projects')
+        assert unauth.status_code == 401
