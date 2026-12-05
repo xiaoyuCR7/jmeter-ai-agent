@@ -32,6 +32,7 @@ async def start_verification(
     approved_sha256=None,
     confirm_production=False,
     expected_env_fingerprint: Optional[dict] = None,
+    approved_threads: Optional[int] = None,
 ):
     """Run the hypothesis' plan at the load its prediction is about; returns the new run."""
     from app.services.ai.memory import fact_ledger, hypothesis_ledger, prediction
@@ -51,10 +52,12 @@ async def start_verification(
     plan = store.get_test_plan(hyp.module)
     if plan is None:
         raise LookupError('The plan this hypothesis came from no longer exists')
-    threads = expected.get('threads')
+    threads = approved_threads if approved_threads is not None else expected.get('threads')
     if threads is None:
         source = await fact_ledger.load(hyp.source_execution_id)
         threads = (source.load or {}).get('threads') if source else None
+        if threads is None and expected_env_fingerprint is not None:
+            raise ValueError('Could not determine verification thread load from prediction or source execution')
     purpose = {'kind': 'verification', 'hypothesis_id': hypothesis_id, 'prediction': prediction.describe(expected)}
     return await execution_lifecycle.submit(
         plan.jmx_path, test_plan_id=plan.id, approved_sha256=approved_sha256, confirm_production=confirm_production,

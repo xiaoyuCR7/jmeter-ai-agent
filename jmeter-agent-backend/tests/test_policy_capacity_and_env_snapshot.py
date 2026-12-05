@@ -685,3 +685,60 @@ async def test_policy_stopped_step_cancels_even_when_scrub_fails(tmp_path, monke
     assert ok is False
     assert step.status == "stopped"
     cancel_mock.assert_awaited_once_with("exec-scrub-1")
+
+
+@pytest.mark.asyncio
+async def test_rest_capacity_search_ticket_redemption_derives_production_approval(tmp_path, monkeypatch):
+    """REST POST /capacity-searches with an approved ticket derives confirm_production from env_fingerprint."""
+    from app.api.experiment_routes import CapacitySearchRequest, start_capacity_search as rest_start_capacity
+
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="production")
+    captured: dict = {}
+
+    async def fake_ask_with_policy(tool_name, arguments, details=None, approval_ticket_id=None):
+        assert tool_name == "start_capacity_search"
+        assert "confirm_stop" not in arguments
+        assert "refine_steps" not in arguments
+        assert approval_ticket_id == "tkt-prod-1"
+        return ConfirmationOutcome(
+            status="approved",
+            ticket_id="tkt-prod-1",
+            via_ticket=True,
+            plan_sha256="sha-abc",
+            env_fingerprint={"id": "env_prod", "kind": "production", "base_url": "https://prod.example.com"},
+        )
+
+    async def fake_start_cap(plan_id, **kwargs):
+        captured.update(kwargs)
+        return experiments.CapacitySearch(
+            id="search-ok", plan_id=plan_id, project_id=plan.project_id,
+            max_error_rate=1.0, steps=[experiments.CapacityStep(threads=10)],
+        )
+
+    monkeypatch.setattr(confirmations, "ask_with_policy", fake_ask_with_policy)
+    monkeypatch.setattr(experiments, "start_capacity_search", fake_start_cap)
+
+    req = CapacitySearchRequest(start_threads=10, max_threads=30, factor=1.5)
+    res = await rest_start_capacity(
+        plan.id, req, approved_sha256=None, confirm_production=False, approval_ticket_id="tkt-prod-1"
+    )
+    assert res.id == "search-ok"
+    assert captured["via_ticket"] is True
+    assert captured["approved_max_threads"] == 30
+    assert captured["confirm_production"] is True
+    assert captured["approved_sha256"] == "sha-abc"
+
+
+@pytest.mark.asyncio
+async def test_consume_ticket_blocks_newly_denied_host(tmp_path, monkeypatch):
+    """Even an unexpired approved ticket must be rejected if target host is now in denied_hosts."""
+    _project, _plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = _write_policy(tmp_path, max_threads=100, denied_hosts=["staging.example.com"])
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    outcome = await confirmations.ask_with_policy(
+        "execute_test", {"jmx_path": str(jmx_file)}, approval_ticket_id="tkt-denied"
+    )
+    assert outcome.status == "denied"
+    assert "denied_hosts" in outcome.reason

@@ -60,9 +60,11 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
             'max_threads': request.max_threads,
             'factor': request.factor,
             'max_error_rate': request.max_error_rate,
-            'confirm_stop': request.confirm_stop,
-            'refine_steps': request.refine_steps,
         }
+        if request.confirm_stop is not True:
+            ticket_args['confirm_stop'] = request.confirm_stop
+        if request.refine_steps != 2:
+            ticket_args['refine_steps'] = request.refine_steps
         details = await plan_run_preview(ticket_args)
         outcome = await confirmations.ask_with_policy(
             'start_capacity_search', ticket_args, details, approval_ticket_id=approval_ticket_id.strip()
@@ -75,7 +77,8 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
         via_ticket = True
         approved_max_threads = request.max_threads
         approved_sha256 = approved_sha256 or outcome.plan_sha256
-        confirm_production = confirm_production or outcome.production_approved
+        ticket_prod_approved = bool((outcome.env_fingerprint or {}).get('kind') == 'production')
+        confirm_production = confirm_production or ticket_prod_approved
         expected_env_fingerprint = outcome.env_fingerprint
     try:
         return await experiments.start_capacity_search(

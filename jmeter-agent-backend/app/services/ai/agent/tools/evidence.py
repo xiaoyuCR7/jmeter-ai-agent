@@ -112,7 +112,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                         _add_val(target['overall'], m_key, float(val))
                 for p_key, p_val in (getattr(summary_obj, 'percentiles', None) or {}).items():
                     if isinstance(p_key, str) and isinstance(p_val, (int, float)):
-                        _add_val(target['overall'], canonical_map.get(p_key, p_key), float(val) if False else float(p_val))
+                        _add_val(target['overall'], canonical_map.get(p_key, p_key), float(p_val))
                 for lbl, metrics in (getattr(summary_obj, 'per_label', None) or {}).items():
                     if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
                         continue
@@ -346,6 +346,7 @@ async def start_verification_run(hypothesis_id: str) -> dict:
         approved_sha256=shown.get('plan_sha256'),
         confirm_production=bool(shown.get('production_approved')),
         expected_env_fingerprint=shown.get('env_fingerprint'),
+        approved_threads=shown.get('threads'),
     )
     return {'execution_id': execution.id, 'status': execution.status.value,
             'note': 'The hypothesis is judged automatically once this run finishes.'}

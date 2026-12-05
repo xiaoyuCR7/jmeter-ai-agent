@@ -245,6 +245,15 @@ class ConfirmationManager:
         details: dict | None,
     ) -> ConfirmationOutcome:
         from app.models.db import ApprovalTicketRow, get_session_factory
+        if settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip()):
+            evaluator = load_policy(settings.POLICY_FILE)
+            policy_decision = evaluator.evaluate(tool_name, arguments, details)
+            if policy_decision.action == 'deny':
+                return ConfirmationOutcome(
+                    status='denied',
+                    ticket_id=ticket_id,
+                    reason=policy_decision.reason,
+                )
         now = _utc_now_naive()
         plan_sha256 = resolve_plan_sha256(arguments, details)
         env_fp = resolve_active_environment_fingerprint(arguments, details)
