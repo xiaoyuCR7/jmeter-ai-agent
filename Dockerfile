@@ -1,6 +1,5 @@
-# Multi-stage headless JMeter AI Agent image (Java 17 + Apache JMeter 5.6.3 + FastAPI MCP backend)
-# Prerequisite: requires the headless security & approval backend (PR #2-#4) to run with DEPLOY_MODE=headless and HOST=0.0.0.0.
 # syntax=docker/dockerfile:1
+# Multi-stage headless JMeter AI Agent image (Java 17 + Apache JMeter 5.6.3 + FastAPI MCP backend)
 
 FROM python:3.11.11-slim-bookworm AS builder
 
@@ -35,6 +34,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:/opt/jmeter/bin:$PATH" \
     JMETER_HOME="/opt/jmeter" \
+    DATABASE_URL="sqlite+aiosqlite:////app/data/jmeter_agent.db" \
     DEPLOY_MODE="headless" \
     HOST="0.0.0.0" \
     PORT="8000"
@@ -63,6 +63,6 @@ USER jmeter
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
+    CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3)" || exit 1
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host \"${HOST:-0.0.0.0}\" --port \"${PORT:-8000}\""]
