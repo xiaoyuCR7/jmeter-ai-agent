@@ -1,0 +1,422 @@
+"""Tests for PR-C: per-step capacity-search policy re-evaluation and environment snapshot TOCTOU guard."""
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app.core.config import settings
+from app.models.schemas import (
+    EnvironmentConfig,
+    ProjectEnvironments,
+    ProjectInfo,
+    TestConfig,
+    TestExecutionInfo,
+    TestExecutionStatus,
+    TestPlanInfo,
+    TestSummary,
+)
+from app.services import experiments, trial_run
+from app.services.ai.agent.tool_registry import ToolRegistry
+from app.services.ai.agent.tools.jmeter import jmeter_tools
+from app.services.confirmations import ConfirmationOutcome, confirmations
+from app.services.execution_lifecycle import execution_lifecycle
+from app.services.storage import store
+
+
+MINIMAL_JMX = """<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan testname="Test Plan" enabled="true"/>
+    <hashTree>
+      <ThreadGroup testname="Users" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">10</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">1</stringProp>
+        <boolProp name="ThreadGroup.scheduler">true</boolProp>
+        <stringProp name="ThreadGroup.duration">30</stringProp>
+        <stringProp name="ThreadGroup.delay">0</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <stringProp name="LoopController.loops">1</stringProp>
+        </elementProp>
+      </ThreadGroup>
+      <hashTree>
+        <HTTPSamplerProxy testname="GET /health" enabled="true">
+          <stringProp name="HTTPSampler.domain">staging.example.com</stringProp>
+          <stringProp name="HTTPSampler.path">/health</stringProp>
+          <stringProp name="HTTPSampler.method">GET</stringProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>
+"""
+
+
+def _setup_project_and_plan(tmp_path: Path, monkeypatch, *, active_kind: str = "staging", base_url: str = "https://staging.example.com"):
+    monkeypatch.setattr(settings, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(tmp_path / "test_plans"))
+    monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(tmp_path / "reports"))
+    plans_dir = Path(settings.TEST_PLANS_DIR) / "proj_c"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    Path(settings.REPORTS_DIR).mkdir(parents=True, exist_ok=True)
+
+    jmx_file = plans_dir / "plan_c.jmx"
+    jmx_file.write_text(MINIMAL_JMX, encoding="utf-8")
+
+    staging_env = EnvironmentConfig(
+        id="env_staging",
+        name="Staging",
+        kind="staging",
+        base_url="https://staging.example.com",
+    )
+    prod_env = EnvironmentConfig(
+        id="env_prod",
+        name="Production",
+        kind="production",
+        base_url="https://prod.example.com",
+    )
+    active_id = "env_prod" if active_kind == "production" else "env_staging"
+    if active_kind == "staging" and base_url != "https://staging.example.com":
+        staging_env.base_url = base_url
+
+    project = ProjectInfo(
+        id="proj_c",
+        name="Project C",
+        environments=ProjectEnvironments(
+            environments=[staging_env, prod_env],
+            active_id=active_id,
+        ),
+    )
+    plan = TestPlanInfo(
+        id="plan_c",
+        project_id="proj_c",
+        name="Plan C",
+        jmx_path=str(jmx_file),
+        created_at=datetime.now(),
+        test_config=TestConfig(test_type="concurrency"),
+        endpoints_count=1,
+    )
+    monkeypatch.setitem(store.projects, "proj_c", project)
+    monkeypatch.setitem(store.test_plans, "plan_c", plan)
+    return project, plan, jmx_file
+
+
+def _write_policy(tmp_path: Path, *, max_threads: int = 100, denied_hosts: list[str] | None = None, allowed_hosts: list[str] | None = None) -> Path:
+    policy_path = tmp_path / "policy.yaml"
+    denied = denied_hosts if denied_hosts is not None else ["prod.*", "*.prod.*"]
+    allowed = allowed_hosts if allowed_hosts is not None else ["staging.example.com"]
+    lines = [
+        f"max_threads: {max_threads}",
+        "max_duration_seconds: 3600",
+        "require_script_approval: true",
+        "auto_approve_tools:",
+        "  - execute_test",
+        "  - start_capacity_search",
+        "  - trial_run_plan",
+        "allowed_hosts:",
+        *[f"  - \"{h}\"" for h in allowed],
+        "denied_hosts:",
+        *[f"  - \"{h}\"" for h in denied],
+    ]
+    policy_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return policy_path
+
+
+@pytest.mark.asyncio
+async def test_capacity_search_re_evaluates_policy_per_step_and_stops_on_budget_drop(tmp_path, monkeypatch):
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = _write_policy(tmp_path, max_threads=100)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+    monkeypatch.setattr(settings, "AUTO_ANALYSIS_ENABLED", False)
+
+    executed_threads: list[int] = []
+    prepared_map: dict[str, TestExecutionInfo] = {}
+
+    async def fake_prepare(jmx_path, execution_id="", *, test_plan_id=None, threads=None, **kwargs):
+        eid = f"exec_{len(prepared_map)}"
+        info = TestExecutionInfo(
+            id=eid,
+            project_id=plan.project_id,
+            test_plan_id=plan.id,
+            status=TestExecutionStatus.PENDING,
+            jmx_path=jmx_path,
+            source_jmx_path=jmx_path,
+            report_dir=str(tmp_path / "reports" / eid),
+            log_path=str(tmp_path / "reports" / eid / "jmeter.log"),
+        )
+        prepared_map[eid] = info
+        info._threads = threads  # type: ignore[attr-defined]
+        return info
+
+    def fake_submit_prepared(prepared, **kwargs):
+        executed_threads.append(prepared._threads)  # type: ignore[attr-defined]
+
+    async def fake_wait(eid):
+        info = prepared_map[eid]
+        threads = info._threads  # type: ignore[attr-defined]
+        # After step 0 (10 threads) completes, tighten policy max_threads to 15 before step 1 (20 threads)
+        if threads == 10:
+            _write_policy(tmp_path, max_threads=15)
+        info.status = TestExecutionStatus.COMPLETED
+        info.summary = TestSummary(
+            total_requests=100,
+            error_count=0,
+            error_rate=0.0,
+            avg_response_time=50.0,
+            min_response_time=10.0,
+            max_response_time=100.0,
+            throughput=float(threads * 5),
+            percentiles={"p95": 80.0},
+            received_bytes_per_sec=1024.0,
+            sent_bytes_per_sec=512.0,
+        )
+        return info
+
+    monkeypatch.setattr(execution_lifecycle, "prepare", fake_prepare)
+    monkeypatch.setattr(execution_lifecycle, "submit_prepared", fake_submit_prepared)
+    monkeypatch.setattr(execution_lifecycle, "wait", fake_wait)
+
+    async def fake_req_verdict(_exec):
+        return "pass"
+
+    monkeypatch.setattr(experiments, "requirement_verdict", fake_req_verdict)
+    monkeypatch.setattr("app.services.evidence.load_generator_saturated", lambda _exec: False)
+
+    search = await experiments.start_capacity_search(
+        plan.id,
+        start_threads=10,
+        max_threads=40,
+        factor=2.0,
+        confirm_stop=False,
+        refine_steps=0,
+    )
+    task = experiments._running.get(search.id)
+    if task is not None:
+        await task
+
+    loaded = experiments.load_search(search.id)
+    assert loaded is not None
+    assert executed_threads == [10]
+    assert loaded.status == "finished"
+    assert loaded.capacity_threads == 10
+    assert loaded.steps[0].status == "passed"
+    assert loaded.steps[1].status == "stopped"
+    assert "Policy blocked step (20 threads)" in loaded.steps[1].note
+    assert "Policy blocked step (20 threads)" in loaded.stop_reason
+    assert loaded.steps[2].status == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_capacity_search_ticket_approved_still_blocks_denied_host_mid_search(tmp_path, monkeypatch):
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    # Policy max_threads=20, but search is ticket-approved up to 40
+    policy_path = _write_policy(tmp_path, max_threads=20)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+    monkeypatch.setattr(settings, "AUTO_ANALYSIS_ENABLED", False)
+
+    executed_threads: list[int] = []
+    prepared_map: dict[str, TestExecutionInfo] = {}
+
+    async def fake_prepare(jmx_path, execution_id="", *, test_plan_id=None, threads=None, **kwargs):
+        eid = f"exec_t_{len(prepared_map)}"
+        info = TestExecutionInfo(
+            id=eid,
+            project_id=plan.project_id,
+            test_plan_id=plan.id,
+            status=TestExecutionStatus.PENDING,
+            jmx_path=jmx_path,
+            source_jmx_path=jmx_path,
+            report_dir=str(tmp_path / "reports" / eid),
+            log_path=str(tmp_path / "reports" / eid / "jmeter.log"),
+        )
+        prepared_map[eid] = info
+        info._threads = threads  # type: ignore[attr-defined]
+        return info
+
+    def fake_submit_prepared(prepared, **kwargs):
+        executed_threads.append(prepared._threads)  # type: ignore[attr-defined]
+
+    async def fake_wait(eid):
+        info = prepared_map[eid]
+        threads = info._threads  # type: ignore[attr-defined]
+        # Step 0 (20) passes, step 1 (30 > policy 20, allowed by ticket 40) passes,
+        # then target host is added to denied_hosts before step 2 (40).
+        if threads == 30:
+            _write_policy(tmp_path, max_threads=20, denied_hosts=["staging.example.com"])
+        info.status = TestExecutionStatus.COMPLETED
+        info.summary = TestSummary(
+            total_requests=100,
+            error_count=0,
+            error_rate=0.0,
+            avg_response_time=50.0,
+            min_response_time=10.0,
+            max_response_time=100.0,
+            throughput=float(threads * 5),
+            percentiles={"p95": 80.0},
+            received_bytes_per_sec=1024.0,
+            sent_bytes_per_sec=512.0,
+        )
+        return info
+
+    monkeypatch.setattr(execution_lifecycle, "prepare", fake_prepare)
+    monkeypatch.setattr(execution_lifecycle, "submit_prepared", fake_submit_prepared)
+    monkeypatch.setattr(execution_lifecycle, "wait", fake_wait)
+
+    async def fake_req_verdict(_exec):
+        return "pass"
+
+    monkeypatch.setattr(experiments, "requirement_verdict", fake_req_verdict)
+    monkeypatch.setattr("app.services.evidence.load_generator_saturated", lambda _exec: False)
+
+    search = await experiments.start_capacity_search(
+        plan.id,
+        start_threads=20,
+        max_threads=40,
+        factor=1.5,
+        confirm_stop=False,
+        refine_steps=0,
+        via_ticket=True,
+        approved_max_threads=40,
+    )
+    task = experiments._running.get(search.id)
+    if task is not None:
+        await task
+
+    loaded = experiments.load_search(search.id)
+    assert loaded is not None
+    assert executed_threads == [20, 30]
+    assert loaded.status == "finished"
+    assert loaded.capacity_threads == 30
+    assert loaded.steps[2].status == "stopped"
+    assert "Policy denied step (40 threads)" in loaded.steps[2].note
+    assert "denied_hosts" in loaded.stop_reason
+
+
+def test_check_step_policy_enforces_approved_max_threads(tmp_path, monkeypatch):
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = _write_policy(tmp_path, max_threads=50)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    assert experiments._check_step_policy(plan, 80, via_ticket=True, approved_max_threads=100) is None
+    err = experiments._check_step_policy(plan, 120, via_ticket=True, approved_max_threads=100)
+    assert err is not None
+    assert "exceeds ticket-approved max_threads (100)" in err
+
+
+@pytest.mark.asyncio
+async def test_execution_lifecycle_prepare_rejects_env_fingerprint_drift(tmp_path, monkeypatch):
+    project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
+    monkeypatch.setattr(settings, "JMETER_EXECUTION_MODE", "local")
+
+    async def fake_get_exec(_eid):
+        return None
+
+    async def fake_get_plan(_pid):
+        return plan.model_dump()
+
+    async def fake_register_plan(p):
+        return p
+
+    monkeypatch.setattr("app.services.execution_lifecycle.db_store.get_execution", fake_get_exec)
+    monkeypatch.setattr("app.services.execution_lifecycle.db_store.get_test_plan", fake_get_plan)
+    monkeypatch.setattr(execution_lifecycle, "register_plan", fake_register_plan)
+
+    expected_staging_fp = {
+        "id": "env_staging",
+        "kind": "staging",
+        "base_url": "https://staging.example.com",
+    }
+
+    # Switch active environment to production after approval (TOCTOU drift)
+    project.environments.active_id = "env_prod"
+
+    with pytest.raises(ValueError, match="Active project environment changed after approval"):
+        await execution_lifecycle.prepare(
+            str(jmx_file),
+            test_plan_id=plan.id,
+            expected_env_fingerprint=expected_staging_fp,
+        )
+
+
+@pytest.mark.asyncio
+async def test_trial_run_rejects_env_fingerprint_drift(tmp_path, monkeypatch):
+    project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
+    monkeypatch.setattr(settings, "JMETER_EXECUTION_MODE", "local")
+
+    expected_staging_fp = {
+        "id": "env_staging",
+        "kind": "staging",
+        "base_url": "https://staging.example.com",
+    }
+    # Drift: change active environment base_url after approval
+    project.environments.environments[0].base_url = "https://other.example.com"
+
+    with pytest.raises(ValueError, match="Active project environment changed after approval"):
+        await trial_run.run(plan, expected_env_fingerprint=expected_staging_fp)
+
+
+@pytest.mark.asyncio
+async def test_tool_registry_binds_env_fingerprint_and_scopes_production_approval(tmp_path, monkeypatch):
+    project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
+    policy_path = _write_policy(tmp_path, max_threads=100)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+    monkeypatch.setattr(settings, "JMETER_EXECUTION_MODE", "local")
+
+    registry = ToolRegistry(source="mcp")
+    registry.register_many(jmeter_tools)
+
+    captured_kwargs: dict = {}
+
+    async def fake_submit(jmx_path, execution_id="", **kwargs):
+        captured_kwargs.update(kwargs)
+        # Simulate TOCTOU drift right before execution_lifecycle.prepare checks live env
+        project.environments.active_id = "env_prod"
+        env_id, active = ("env_prod", project.environments.environments[1])
+        live_fp = {"id": env_id, "kind": active.kind, "base_url": active.base_url}
+        if kwargs.get("expected_env_fingerprint") != live_fp:
+            raise ValueError("Active project environment changed after approval; re-approval is required.")
+        return SimpleNamespace(id="e1", test_plan_id=plan.id, status=TestExecutionStatus.PENDING)
+
+    monkeypatch.setattr(execution_lifecycle, "submit", fake_submit)
+
+    result = await registry.execute("execute_test", {"jmx_path": str(jmx_file)})
+    assert not result.success
+    assert "Active project environment changed after approval" in (result.error or "")
+    assert captured_kwargs["expected_env_fingerprint"] == {
+        "id": "env_staging",
+        "kind": "staging",
+        "base_url": "https://staging.example.com",
+    }
+
+    # Verify via_ticket on staging does NOT grant production_approved
+    async def fake_ask_ticket(tool_name, args, details, approval_ticket_id=None):
+        return ConfirmationOutcome(
+            status="approved",
+            ticket_id="t1",
+            via_ticket=True,
+            env_fingerprint={"id": "env_staging", "kind": "staging", "base_url": "https://staging.example.com"},
+        )
+
+    monkeypatch.setattr(confirmations, "ask_with_policy", fake_ask_ticket)
+    project.environments.active_id = "env_prod"
+
+    async def fake_trial_run(plan_obj, **kwargs):
+        # Verify production_approved was NOT granted by a staging ticket and env_fingerprint mismatch triggers
+        assert kwargs.get("confirm_production") is not True
+        assert kwargs.get("expected_env_fingerprint") == {
+            "id": "env_staging",
+            "kind": "staging",
+            "base_url": "https://staging.example.com",
+        }
+        raise ValueError("Active project environment changed after approval; re-approval is required.")
+
+    monkeypatch.setattr(trial_run, "run", fake_trial_run)
+    res2 = await registry.execute("trial_run_plan", {"plan_id": plan.id}, approval_ticket_id="t1")
+    assert not res2.success
+    assert "Active project environment changed after approval" in (res2.error or "")

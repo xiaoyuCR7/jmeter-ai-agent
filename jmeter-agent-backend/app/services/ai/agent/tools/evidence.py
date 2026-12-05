@@ -4,6 +4,7 @@ They expose the same deterministic evidence the report page shows, so an
 external assistant (Claude Code, Cursor, …) analyses identical numbers.
 """
 from app.services.ai.agent.tool_registry import Tool
+from app.services.ai.agent.tools.jmeter import plan_run_preview
 from app.services.execution_lifecycle import validate_id
 
 
@@ -268,9 +269,22 @@ async def get_execution_gate(execution_id: str) -> dict:
 
 async def start_capacity_search(plan_id: str, start_threads: int, max_threads: int, factor: float = 1.5,
                                 max_error_rate: float = 1.0) -> dict:
+    from app.services.confirmations import approved_details
     from app.services.experiments import start_capacity_search as start
-    search = await start(plan_id, start_threads=start_threads, max_threads=max_threads, factor=factor,
-                         max_error_rate=max_error_rate)
+    shown = approved_details.get() or {}
+    via_ticket = bool(shown.get('via_ticket'))
+    search = await start(
+        plan_id,
+        start_threads=start_threads,
+        max_threads=max_threads,
+        factor=factor,
+        max_error_rate=max_error_rate,
+        approved_sha256=shown.get('plan_sha256'),
+        confirm_production=bool(shown.get('production_approved')),
+        expected_env_fingerprint=shown.get('env_fingerprint'),
+        via_ticket=via_ticket,
+        approved_max_threads=max_threads if via_ticket else None,
+    )
     return {'search_id': search.id, 'steps': [step.threads for step in search.steps],
             'note': 'Runs in the background; poll get_capacity_search with search_id.'}
 
@@ -284,8 +298,15 @@ async def get_capacity_search(search_id: str) -> dict:
 
 
 async def start_verification_run(hypothesis_id: str) -> dict:
+    from app.services.confirmations import approved_details
     from app.services.experiments import start_verification
-    execution = await start_verification(hypothesis_id)
+    shown = approved_details.get() or {}
+    execution = await start_verification(
+        hypothesis_id,
+        approved_sha256=shown.get('plan_sha256'),
+        confirm_production=bool(shown.get('production_approved')),
+        expected_env_fingerprint=shown.get('env_fingerprint'),
+    )
     return {'execution_id': execution.id, 'status': execution.status.value,
             'note': 'The hypothesis is judged automatically once this run finishes.'}
 
@@ -371,6 +392,7 @@ evidence_tools = [
             'required': ['plan_id', 'start_threads', 'max_threads']},
         handler=start_capacity_search,
         risk='execute',
+        preview=plan_run_preview,
     ),
     Tool(
         name='get_capacity_search',

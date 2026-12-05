@@ -29,6 +29,9 @@ async def _with_script_approval(run, tool_name: str, jmx_path: str, *args, **kwa
     """
     from app.services.confirmations import approved_details, confirmations
     headless_or_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
+    initial_shown = approved_details.get() or {}
+    if 'expected_env_fingerprint' not in kwargs and initial_shown.get('env_fingerprint') is not None:
+        kwargs['expected_env_fingerprint'] = initial_shown['env_fingerprint']
     for _ in range(3):  # Scripts, then a production environment: each asked once.
         try:
             return await run(jmx_path, *args, **kwargs)
