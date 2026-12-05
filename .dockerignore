@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+.env
+.env.*
+jmeter-agent-frontend
+docs
+logo
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/tests
+**/reports
+**/backups
+**/*.db
+**/*.jtl
+.local_access_token
