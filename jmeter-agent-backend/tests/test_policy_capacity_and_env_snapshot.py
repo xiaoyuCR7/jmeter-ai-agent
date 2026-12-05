@@ -420,3 +420,121 @@ async def test_tool_registry_binds_env_fingerprint_and_scopes_production_approva
     res2 = await registry.execute("trial_run_plan", {"plan_id": plan.id}, approval_ticket_id="t1")
     assert not res2.success
     assert "Active project environment changed after approval" in (res2.error or "")
+
+
+def test_capacity_step_policy_uses_scaled_step_threads_not_saved_plan_threads(tmp_path, monkeypatch):
+    _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    # Saved plan has 100 threads, policy budget drops to 50, scaled step is 20 -> must pass
+    jmx_file.write_text(MINIMAL_JMX.replace(">10<", ">100<"), encoding="utf-8")
+    policy_path = _write_policy(tmp_path, max_threads=50)
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    assert experiments._check_step_policy(plan, 20, via_ticket=False) is None
+    err = experiments._check_step_policy(plan, 60, via_ticket=False)
+    assert err is not None
+    assert "Policy blocked step (60 threads)" in err
+
+
+def test_resolve_jmx_path_and_env_fingerprint_for_registered_plan_outside_root(tmp_path, monkeypatch):
+    from app.services.policy import resolve_active_environment_fingerprint, resolve_jmx_path
+
+    project, _plan, _jmx = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="production")
+    external_dir = tmp_path / "external_plans"
+    external_dir.mkdir(parents=True, exist_ok=True)
+    ext_jmx = external_dir / "legacy.jmx"
+    ext_jmx.write_text(MINIMAL_JMX, encoding="utf-8")
+
+    ext_plan = TestPlanInfo(
+        id="plan_ext",
+        project_id=project.id,
+        name="External Plan",
+        jmx_path=str(ext_jmx),
+        created_at=datetime.now(),
+        test_config=TestConfig(test_type="concurrency"),
+        endpoints_count=1,
+    )
+    monkeypatch.setitem(store.test_plans, "plan_ext", ext_plan)
+
+    resolved, found_plan = resolve_jmx_path({"jmx_path": str(ext_jmx)})
+    assert resolved == str(ext_jmx.resolve())
+    assert found_plan is not None and found_plan.id == "plan_ext"
+    fp = resolve_active_environment_fingerprint({"jmx_path": str(ext_jmx)})
+    assert fp == {"id": "env_prod", "kind": "production", "base_url": "https://prod.example.com"}
+
+
+@pytest.mark.asyncio
+async def test_local_confirmation_captures_env_fingerprint_before_await(tmp_path, monkeypatch):
+    project, _plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "local")
+    monkeypatch.setattr(settings, "POLICY_FILE", "")
+
+    async def fake_ask(tool_name, arguments, details=None):
+        # Environment switches while waiting for user click
+        project.environments.active_id = "env_prod"
+        return "approved"
+
+    monkeypatch.setattr(confirmations, "ask", fake_ask)
+    outcome = await confirmations.ask_with_policy("execute_test", {"jmx_path": str(jmx_file)})
+    assert outcome.status == "approved"
+    # Must capture the staging environment active at request time, NOT the drifted production env
+    assert outcome.env_fingerprint == {
+        "id": "env_staging",
+        "kind": "staging",
+        "base_url": "https://staging.example.com",
+    }
+
+
+@pytest.mark.asyncio
+async def test_verification_run_preview_binds_production_env_fingerprint(tmp_path, monkeypatch):
+    from app.services.ai.agent.tools.evidence import verification_run_preview
+    from app.services.policy import resolve_active_environment_fingerprint
+
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="production")
+
+    async def fake_get_hyp(hyp_id):
+        return SimpleNamespace(id=hyp_id, module=plan.id)
+
+    monkeypatch.setattr("app.services.ai.memory.hypothesis_ledger.get", fake_get_hyp)
+    details = await verification_run_preview({"hypothesis_id": "hyp_1"})
+    assert details is not None
+    assert details["plan_id"] == plan.id
+    fp = resolve_active_environment_fingerprint({"hypothesis_id": "hyp_1"}, details)
+    assert fp == {"id": "env_prod", "kind": "production", "base_url": "https://prod.example.com"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_prepared_execution_scrubs_snapshot_secrets(tmp_path, monkeypatch):
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    run_dir = Path(settings.REPORTS_DIR) / "exec_cancel_scrub"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    snap = run_dir / "snapshot.jmx"
+    snap.write_text(MINIMAL_JMX, encoding="utf-8")
+
+    execution = TestExecutionInfo(
+        id="exec_cancel_scrub",
+        project_id=plan.project_id,
+        test_plan_id=plan.id,
+        status=TestExecutionStatus.PENDING,
+        jmx_path=str(snap),
+        source_jmx_path=plan.jmx_path,
+        report_dir=str(run_dir),
+        log_path=str(run_dir / "jmeter.log"),
+    )
+    monkeypatch.setitem(store.executions, execution.id, execution)
+
+    scrubbed: list[str] = []
+    monkeypatch.setattr("app.services.execution_lifecycle.environment_for_run.scrub", lambda p: scrubbed.append(p))
+
+    async def fake_persist(ex, *, create=False):
+        return None
+
+    async def fake_emit(ev, ex):
+        return None
+
+    monkeypatch.setattr("app.services.execution_lifecycle.persist_execution", fake_persist)
+    monkeypatch.setattr(execution_lifecycle, "emit", fake_emit)
+
+    ok = await execution_lifecycle.cancel(execution.id)
+    assert ok is True
+    assert scrubbed == [str(snap)]

@@ -225,7 +225,12 @@ def _check_step_policy(
     evaluator = load_policy(settings.POLICY_FILE)
     decision = evaluator.evaluate(
         'start_capacity_search',
-        {'plan_id': plan.id, 'max_threads': step_threads, 'threads': step_threads},
+        {
+            'plan_id': plan.id,
+            'step_threads': step_threads,
+            'max_threads': step_threads,
+            'threads': step_threads,
+        },
     )
     if decision.action == 'deny':
         return f'Policy denied step ({step_threads} threads): {decision.reason}'
@@ -261,6 +266,14 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                             f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
     steps = capacity_steps(start_threads, max_threads, factor)
+    step0_violation = _check_step_policy(
+        plan,
+        steps[0],
+        via_ticket=via_ticket,
+        approved_max_threads=approved_max_threads,
+    )
+    if step0_violation:
+        raise ValueError(step0_violation)
     search = CapacitySearch(id=uuid.uuid4().hex, plan_id=plan_id, project_id=plan.project_id,
                             max_error_rate=max_error_rate, confirm_stop=confirm_stop, refine_steps=refine_steps,
                             steps=[CapacityStep(threads=n) for n in steps])

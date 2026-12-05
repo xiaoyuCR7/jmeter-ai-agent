@@ -703,6 +703,8 @@ class ExecutionLifecycle:
         # A task cancelled before its first instruction cannot run its finally.
         execution = store.get_execution(execution_id).model_copy(deep=True)
         if execution.status not in TERMINAL:
+            if execution.jmx_path:
+                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
             execution.status = TestExecutionStatus.CANCELLED
             execution.end_time = datetime.now()
             await persist_execution(execution)
