@@ -38,7 +38,9 @@ class PolicyConfig(BaseModel):
 @dataclass
 class _PlanContext:
     hosts: list[str] = field(default_factory=list)
+    has_unresolved_host: bool = False
     threads: int | None = None
+    has_unresolved_threads: bool = False
     duration_seconds: int | None = None
     has_unbounded_duration: bool = False
     has_scripts: bool = False
@@ -60,38 +62,43 @@ def _normalize_host(raw: str) -> str | None:
     return parsed.hostname.lower()
 
 
-def _extract_hosts(arguments: dict[str, Any], details: dict[str, Any] | None) -> list[str]:
+def _extract_hosts(arguments: dict[str, Any], details: dict[str, Any] | None) -> tuple[list[str], bool]:
     hosts: list[str] = []
+    unresolved = False
+
+    def _consume(raw: str) -> None:
+        nonlocal unresolved
+        text = raw.strip()
+        if not text:
+            return
+        normalized = _normalize_host(text)
+        if normalized:
+            hosts.append(normalized)
+        else:
+            unresolved = True
+
     for key in ("target_url", "base_url", "url", "host", "server_name", "domain"):
         val = arguments.get(key)
         if isinstance(val, str):
-            normalized = _normalize_host(val)
-            if normalized:
-                hosts.append(normalized)
+            _consume(val)
     for key in ("hosts", "target_hosts"):
         vals = arguments.get(key)
         if isinstance(vals, list):
             for item in vals:
                 if isinstance(item, str):
-                    normalized = _normalize_host(item)
-                    if normalized:
-                        hosts.append(normalized)
+                    _consume(item)
     if isinstance(details, dict):
         for key in ("target_host", "host", "base_url", "target_url"):
             val = details.get(key)
             if isinstance(val, str):
-                normalized = _normalize_host(val)
-                if normalized:
-                    hosts.append(normalized)
+                _consume(val)
         for key in ("target_hosts", "hosts"):
             vals = details.get(key)
             if isinstance(vals, list):
                 for item in vals:
                     if isinstance(item, str):
-                        normalized = _normalize_host(item)
-                        if normalized:
-                            hosts.append(normalized)
-    return list(dict.fromkeys(hosts))
+                        _consume(item)
+    return list(dict.fromkeys(hosts)), unresolved
 
 
 def _extract_int(arguments: dict[str, Any], keys: tuple[str, ...]) -> int | None:
@@ -130,8 +137,9 @@ def _prop_text(element: ET.Element, name: str) -> str:
     return ""
 
 
-def _extract_jmx_hosts(root: ET.Element) -> list[str]:
+def _extract_jmx_hosts(root: ET.Element) -> tuple[list[str], bool]:
     hosts: list[str] = []
+    unresolved = False
     for element in root.iter():
         if element.get("enabled") == "false":
             continue
@@ -140,27 +148,53 @@ def _extract_jmx_hosts(root: ET.Element) -> list[str]:
             normalized = _normalize_host(domain)
             if normalized:
                 hosts.append(normalized)
+            else:
+                unresolved = True
         path = _prop_text(element, "HTTPSampler.path")
         if "://" in path:
             normalized = _normalize_host(path)
             if normalized:
                 hosts.append(normalized)
-    return list(dict.fromkeys(hosts))
+            else:
+                unresolved = True
+    return list(dict.fromkeys(hosts)), unresolved
 
 
-def _has_unbounded_loop(root: ET.Element) -> bool:
+def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, bool, int]:
+    """Return (total_threads, has_unresolved_threads, max_scheduled_seconds, has_unbounded_duration, enabled_group_count)."""
+    total_threads = 0
+    has_unresolved_threads = False
+    max_scheduled: int | None = None
+    has_unbounded_duration = False
+    enabled_groups = 0
+
     for group in root.iter("ThreadGroup"):
         if group.get("enabled") == "false":
             continue
+        enabled_groups += 1
+        threads_text = _prop_text(group, "ThreadGroup.num_threads")
+        if threads_text.isdigit():
+            total_threads += int(threads_text)
+        else:
+            has_unresolved_threads = True
+
         scheduler = _prop_text(group, "ThreadGroup.scheduler").lower()
         if scheduler == "true":
-            continue
-        for sub in group.iter():
-            if sub.get("name") == "LoopController.loops" and (sub.text or "").strip() == "-1":
-                return True
-            if sub.get("name") == "LoopController.continue_forever" and (sub.text or "").strip().lower() == "true":
-                return True
-    return False
+            duration_text = _prop_text(group, "ThreadGroup.duration")
+            delay_text = _prop_text(group, "ThreadGroup.delay") or "0"
+            if duration_text.isdigit() and delay_text.isdigit():
+                group_seconds = int(delay_text) + int(duration_text)
+                max_scheduled = max(max_scheduled or 0, group_seconds)
+            else:
+                has_unbounded_duration = True
+        else:
+            for sub in group.iter():
+                if sub.get("name") == "LoopController.loops" and (sub.text or "").strip() == "-1":
+                    has_unbounded_duration = True
+                if sub.get("name") == "LoopController.continue_forever" and (sub.text or "").strip().lower() == "true":
+                    has_unbounded_duration = True
+
+    return total_threads, has_unresolved_threads, max_scheduled, has_unbounded_duration, enabled_groups
 
 
 def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]:
@@ -182,8 +216,9 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, plan
 
+    allowed_dirs = [settings.TEST_PLANS_DIR, settings.TEST_PLANS_DIR_DEFAULT]
     try:
-        resolved = safe_path(raw_path, allowed_dirs=[settings.TEST_PLANS_DIR])
+        resolved = safe_path(raw_path, allowed_dirs=allowed_dirs)
     except (ValueError, OSError):
         return None, plan
 
@@ -196,7 +231,11 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
     return resolved, plan
 
 
-def _inspect_plan_context(arguments: dict[str, Any], details: dict[str, Any] | None) -> _PlanContext:
+def _inspect_plan_context(
+    tool_name: str,
+    arguments: dict[str, Any],
+    details: dict[str, Any] | None,
+) -> _PlanContext:
     """Inspect real JMX file, active project environment, scripts, and load parameters."""
     from app.core.config import settings
     from app.services.execution_lifecycle import active_environment
@@ -205,8 +244,10 @@ def _inspect_plan_context(arguments: dict[str, Any], details: dict[str, Any] | N
     from app.services.jmeter.script_risk import scan as scan_scripts
     from app.services.storage import store
 
+    extracted_hosts, arg_unresolved_host = _extract_hosts(arguments, details)
     ctx = _PlanContext(
-        hosts=_extract_hosts(arguments, details),
+        hosts=extracted_hosts,
+        has_unresolved_host=arg_unresolved_host,
         threads=_extract_int(
             arguments,
             ("threads", "num_threads", "concurrency", "max_threads", "concurrent_users", "start_threads"),
@@ -237,8 +278,11 @@ def _inspect_plan_context(arguments: dict[str, Any], details: dict[str, Any] | N
             ctx.env_name = active_env.name
         if active_env.base_url:
             env_host = _normalize_host(active_env.base_url)
-            if env_host and env_host not in ctx.hosts:
-                ctx.hosts.append(env_host)
+            if env_host:
+                if env_host not in ctx.hosts:
+                    ctx.hosts.append(env_host)
+            else:
+                ctx.has_unresolved_host = True
 
     if resolved_path and os.path.isfile(resolved_path):
         try:
@@ -262,15 +306,28 @@ def _inspect_plan_context(arguments: dict[str, Any], details: dict[str, Any] | N
             if scan_scripts(effective_content, os.path.dirname(resolved_path)):
                 ctx.has_scripts = True
 
+            enabled_groups = 1
             try:
                 root = ET.fromstring(effective_content)
-                for host in _extract_jmx_hosts(root):
+                jmx_hosts, jmx_unresolved_host = _extract_jmx_hosts(root)
+                for host in jmx_hosts:
                     if host not in ctx.hosts:
                         ctx.hosts.append(host)
-                if _has_unbounded_loop(root):
+                if jmx_unresolved_host:
+                    ctx.has_unresolved_host = True
+
+                xml_threads, unresolved_threads, max_sched, unbounded_dur, enabled_groups = _inspect_thread_groups(root)
+                if unresolved_threads:
+                    ctx.has_unresolved_threads = True
+                if xml_threads > 0:
+                    ctx.threads = max(ctx.threads or 0, xml_threads)
+                if unbounded_dur:
                     ctx.has_unbounded_duration = True
+                if max_sched is not None:
+                    ctx.duration_seconds = max(ctx.duration_seconds or 0, max_sched)
             except ET.ParseError:
-                pass
+                ctx.has_unresolved_host = True
+                ctx.has_unresolved_threads = True
 
             try:
                 jmx_threads = max(
@@ -281,6 +338,11 @@ def _inspect_plan_context(arguments: dict[str, Any], details: dict[str, Any] | N
                     ctx.threads = max(ctx.threads or 0, jmx_threads)
             except Exception:
                 pass
+
+            if tool_name == "update_jmx" and isinstance(arguments.get("concurrent_users"), (int, float)):
+                req_users = int(arguments["concurrent_users"])
+                if req_users >= 0:
+                    ctx.threads = max(ctx.threads or 0, req_users * max(1, enabled_groups))
 
             jmx_duration = load_variants.planned_seconds(effective_content)
             if jmx_duration is not None:
@@ -320,7 +382,7 @@ class PolicyEvaluator:
                 matched_rule="policy_unavailable",
             )
 
-        ctx = _inspect_plan_context(arguments, details)
+        ctx = _inspect_plan_context(tool_name, arguments, details)
 
         # 2. Denied host blacklist (highest priority deny)
         for host in ctx.hosts:
@@ -355,7 +417,13 @@ class PolicyEvaluator:
                 matched_rule="tool_not_auto_approved",
             )
 
-        # 6. Thread budget
+        # 6. Thread budget (fail-closed on unresolved expressions like ${__P(users,1000)})
+        if ctx.has_unresolved_threads:
+            return PolicyDecision(
+                action="require_approval",
+                reason="Test plan contains unresolved or non-numeric thread count expressions",
+                matched_rule="threads_exceed_budget",
+            )
         if ctx.threads is not None and ctx.threads > self.config.max_threads:
             return PolicyDecision(
                 action="require_approval",
@@ -363,11 +431,11 @@ class PolicyEvaluator:
                 matched_rule="threads_exceed_budget",
             )
 
-        # 7. Duration budget (including infinite loop without scheduler)
+        # 7. Duration budget (including infinite loop without scheduler or unresolved duration)
         if ctx.has_unbounded_duration:
             return PolicyDecision(
                 action="require_approval",
-                reason="Test plan contains an unbounded loop without a finite scheduler duration",
+                reason="Test plan contains an unbounded loop or unresolved duration without a finite scheduler bound",
                 matched_rule="duration_exceed_budget",
             )
         if ctx.duration_seconds is not None and ctx.duration_seconds > self.config.max_duration_seconds:
@@ -380,7 +448,13 @@ class PolicyEvaluator:
                 matched_rule="duration_exceed_budget",
             )
 
-        # 8. Target host whitelist (fail-closed when no host can be identified)
+        # 8. Target host whitelist (fail-closed when any host is unresolved or none identified)
+        if ctx.has_unresolved_host:
+            return PolicyDecision(
+                action="require_approval",
+                reason="Test plan contains an unresolved target host expression that cannot be whitelist-verified",
+                matched_rule="host_not_whitelisted",
+            )
         if not ctx.hosts:
             return PolicyDecision(
                 action="require_approval",
@@ -415,6 +489,6 @@ def load_policy(path: str | None) -> PolicyEvaluator:
         if not isinstance(raw, dict):
             return PolicyEvaluator(None, load_error="Policy file must contain a YAML mapping")
         return PolicyEvaluator(PolicyConfig.model_validate(raw))
-    except (OSError, yaml.YAMLError, ValidationError) as exc:
+    except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
         logger.warning("Failed to load policy file %s: %s", policy_path, exc)
         return PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")

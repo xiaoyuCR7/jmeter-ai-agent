@@ -271,3 +271,48 @@ auto_approve_tools:
     finally:
         store.projects.pop(prod_proj_id, None)
         store.test_plans.pop(prod_plan_id, None)
+
+
+def test_fail_closed_on_unresolved_host_threads_and_invalid_utf8(tmp_path, monkeypatch):
+    plans_dir = tmp_path / "test_plans"
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(plans_dir))
+
+    bad_utf8 = tmp_path / "bad_utf8.yaml"
+    bad_utf8.write_bytes(b"\xff\xfeinvalid")
+    assert load_policy(str(bad_utf8)).evaluate("execute_test", {"target_url": "https://staging.local"}).action == "require_approval"
+
+    policy_path = _write_policy(tmp_path, """
+allowed_hosts:
+  - "staging.*"
+max_threads: 500
+max_duration_seconds: 3600
+auto_approve_tools:
+  - execute_test
+""")
+    evaluator = load_policy(policy_path)
+
+    # Plan with a whitelisted host PLUS an unresolved ${extra_host} sampler must NOT auto-approve
+    base_jmx = _write_real_jmx(plans_dir, "mixed_hosts.jmx", "https://staging.api.local", users=10, duration=60)
+    mixed_xml = base_jmx.read_text(encoding="utf-8").replace(
+        "</HTTPSamplerProxy>",
+        '</HTTPSamplerProxy><HTTPSamplerProxy enabled="true"><stringProp name="HTTPSampler.domain">${extra_host}</stringProp></HTTPSamplerProxy>',
+        1,
+    )
+    base_jmx.write_text(mixed_xml, encoding="utf-8")
+    d_host = evaluator.evaluate("execute_test", {"jmx_path": str(base_jmx)})
+    assert d_host.action == "require_approval"
+    assert d_host.matched_rule == "host_not_whitelisted"
+
+    # Plan with unresolved ${__P(users,1000)} thread count must NOT auto-approve
+    var_threads_jmx = _write_real_jmx(plans_dir, "var_threads.jmx", "https://staging.api.local", users=10, duration=60)
+    var_xml = var_threads_jmx.read_text(encoding="utf-8").replace(
+        '<stringProp name="ThreadGroup.num_threads">10</stringProp>',
+        '<stringProp name="ThreadGroup.num_threads">${__P(users,1000)}</stringProp>',
+    ).replace(
+        '<intProp name="ThreadGroup.num_threads">10</intProp>',
+        '<stringProp name="ThreadGroup.num_threads">${__P(users,1000)}</stringProp>',
+    )
+    var_threads_jmx.write_text(var_xml, encoding="utf-8")
+    d_threads = evaluator.evaluate("execute_test", {"jmx_path": str(var_threads_jmx)})
+    assert d_threads.action == "require_approval"
+    assert d_threads.matched_rule == "threads_exceed_budget"

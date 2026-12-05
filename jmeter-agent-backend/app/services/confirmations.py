@@ -68,12 +68,19 @@ def resolve_plan_sha256(arguments: dict, details: dict | None = None) -> str | N
     return None
 
 
-def compute_request_hash(tool_name: str, arguments: dict, details: dict | None = None) -> str:
+def compute_request_hash(
+    tool_name: str,
+    arguments: dict,
+    details: dict | None = None,
+    *,
+    plan_sha256: str | None = None,
+) -> str:
     """Canonical SHA-256 fingerprint binding an approval ticket to exact arguments, scripts, and JMX bytes."""
     scripts = None
     if isinstance(details, dict):
         scripts = details.get('runs_scripts_on_this_machine') or details.get('scripts')
-    plan_sha256 = resolve_plan_sha256(arguments, details)
+    if plan_sha256 is None:
+        plan_sha256 = resolve_plan_sha256(arguments, details)
     payload = {
         'tool': tool_name,
         'arguments': arguments,
@@ -226,7 +233,7 @@ class ConfirmationManager:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
         plan_sha256 = resolve_plan_sha256(arguments, details)
-        expected_hash = compute_request_hash(tool_name, arguments, details)
+        expected_hash = compute_request_hash(tool_name, arguments, details, plan_sha256=plan_sha256)
 
         async with get_session_factory()() as session:
             # Atomic conditional UPDATE prevents concurrent double-spend/replay races.
