@@ -13,15 +13,16 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import secrets
 import time
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import settings
-from app.services.policy import load_policy
+from app.services.policy import load_policy, resolve_active_environment_fingerprint, resolve_jmx_path
 
 # Set by the ToolRegistry running the call: 'agent' (this app's agents) or 'mcp' (an outside client).
 confirmation_source = contextvars.ContextVar('confirmation_source', default='agent')
@@ -30,24 +31,62 @@ confirmation_source = contextvars.ContextVar('confirmation_source', default='age
 approved_details = contextvars.ContextVar('approved_details', default=None)
 
 
+class TicketNotFoundError(KeyError):
+    """Raised when an approval ticket ID does not exist."""
+
+
+class TicketStateError(KeyError):
+    """Raised when an approval ticket is expired or already decided/consumed."""
+
+
 @dataclass(frozen=True)
 class ConfirmationOutcome:
     status: str  # 'approved' | 'denied' | 'unanswered' | 'approval_required'
     ticket_id: str | None = None
     reason: str | None = None
+    via_ticket: bool = False
+    plan_sha256: str | None = None
+    allow_scripts_without_approval: bool = False
 
 
 def _utc_now_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def compute_request_hash(tool_name: str, arguments: dict, details: dict | None = None) -> str:
-    """Canonical SHA-256 fingerprint binding an approval ticket to exact arguments and scripts."""
-    scripts = details.get('scripts') if isinstance(details, dict) else None
+def resolve_plan_sha256(arguments: dict, details: dict | None = None) -> str | None:
+    """Compute the current on-disk SHA-256 digest of a referenced .jmx file to prevent TOCTOU tampering."""
+    from app.services.jmeter.script_risk import content_hash
+
+    resolved_path, _ = resolve_jmx_path(arguments)
+    if resolved_path and os.path.isfile(resolved_path):
+        try:
+            return content_hash(Path(resolved_path).read_bytes())
+        except OSError:
+            pass
+    if isinstance(details, dict) and isinstance(details.get('plan_sha256'), str):
+        return details['plan_sha256']
+    return None
+
+
+def compute_request_hash(
+    tool_name: str,
+    arguments: dict,
+    details: dict | None = None,
+    *,
+    plan_sha256: str | None = None,
+) -> str:
+    """Canonical SHA-256 fingerprint binding an approval ticket to exact arguments, scripts, and JMX bytes."""
+    scripts = None
+    if isinstance(details, dict):
+        scripts = details.get('runs_scripts_on_this_machine') or details.get('scripts')
+    if plan_sha256 is None:
+        plan_sha256 = resolve_plan_sha256(arguments, details)
     payload = {
         'tool': tool_name,
         'arguments': arguments,
         'scripts': scripts,
+        'plan_sha256': plan_sha256,
+        'environment': resolve_active_environment_fingerprint(arguments),
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
@@ -57,11 +96,9 @@ def _project_of(arguments: dict) -> str | None:
     """The project a call acts on, so the user can tell which one is being asked about."""
     from app.services.storage import store
     project_id = arguments.get('project_id')
-    jmx_path = arguments.get('jmx_path')
-    if not project_id and isinstance(jmx_path, str):
-        target = Path(jmx_path).resolve()
-        project_id = next((plan.project_id for plan in store.test_plans.values()
-                           if Path(plan.jmx_path).resolve() == target), None)
+    _, plan = resolve_jmx_path(arguments)
+    if not project_id and plan is not None:
+        project_id = plan.project_id
     project = store.get_project(project_id) if isinstance(project_id, str) else None
     return project.name if project else project_id
 
@@ -133,7 +170,14 @@ class ConfirmationManager:
         evaluator = load_policy(settings.POLICY_FILE)
         policy_decision = evaluator.evaluate(tool_name, arguments, details)
         if policy_decision.action == 'auto_approve':
-            return ConfirmationOutcome(status='approved', reason=policy_decision.reason)
+            allow_scripts = not evaluator.require_script_approval
+            return ConfirmationOutcome(
+                status='approved',
+                reason=policy_decision.reason,
+                via_ticket=False,
+                plan_sha256=resolve_plan_sha256(arguments, details) if allow_scripts else None,
+                allow_scripts_without_approval=allow_scripts,
+            )
         if policy_decision.action == 'deny':
             return ConfirmationOutcome(status='denied', reason=policy_decision.reason)
 
@@ -189,14 +233,45 @@ class ConfirmationManager:
     ) -> ConfirmationOutcome:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
-        expected_hash = compute_request_hash(tool_name, arguments, details)
+        plan_sha256 = resolve_plan_sha256(arguments, details)
+        expected_hash = compute_request_hash(tool_name, arguments, details, plan_sha256=plan_sha256)
+
         async with get_session_factory()() as session:
+            # Atomic conditional UPDATE prevents concurrent double-spend/replay races.
+            stmt = (
+                update(ApprovalTicketRow)
+                .where(
+                    ApprovalTicketRow.ticket_id == ticket_id,
+                    ApprovalTicketRow.status == 'approved',
+                    ApprovalTicketRow.tool_name == tool_name,
+                    ApprovalTicketRow.request_hash == expected_hash,
+                    ApprovalTicketRow.expires_at > now,
+                )
+                .values(status='consumed')
+            )
+            result = await session.execute(stmt)
+            await session.commit()
+            if result.rowcount == 1:
+                return ConfirmationOutcome(
+                    status='approved',
+                    ticket_id=ticket_id,
+                    via_ticket=True,
+                    plan_sha256=plan_sha256,
+                )
+
             row = await session.get(ApprovalTicketRow, ticket_id)
             if row is None:
                 return ConfirmationOutcome(status='denied', ticket_id=ticket_id, reason='Approval ticket not found')
             if row.expires_at <= now:
                 if row.status in ('pending', 'approved'):
-                    row.status = 'expired'
+                    await session.execute(
+                        update(ApprovalTicketRow)
+                        .where(
+                            ApprovalTicketRow.ticket_id == ticket_id,
+                            ApprovalTicketRow.status.in_(('pending', 'approved')),
+                        )
+                        .values(status='expired')
+                    )
                     await session.commit()
                 return ConfirmationOutcome(status='denied', ticket_id=ticket_id, reason='Approval ticket has expired')
             if row.status != 'approved':
@@ -209,11 +284,13 @@ class ConfirmationManager:
                 return ConfirmationOutcome(
                     status='denied',
                     ticket_id=ticket_id,
-                    reason='Approval ticket does not match requested tool or arguments',
+                    reason='Approval ticket does not match requested tool, arguments, or JMX content',
                 )
-            row.status = 'consumed'
-            await session.commit()
-        return ConfirmationOutcome(status='approved', ticket_id=ticket_id)
+            return ConfirmationOutcome(
+                status='denied',
+                ticket_id=ticket_id,
+                reason='Approval ticket was already consumed by a concurrent request',
+            )
 
     async def list_tickets(self, status: str | None = 'pending') -> list[dict]:
         from app.models.db import ApprovalTicketRow, get_session_factory
@@ -235,20 +312,39 @@ class ConfirmationManager:
     async def decide_ticket(self, ticket_id: str, approved: bool) -> dict:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
+        new_status = 'approved' if approved else 'denied'
         async with get_session_factory()() as session:
+            stmt = (
+                update(ApprovalTicketRow)
+                .where(
+                    ApprovalTicketRow.ticket_id == ticket_id,
+                    ApprovalTicketRow.status == 'pending',
+                    ApprovalTicketRow.expires_at > now,
+                )
+                .values(status=new_status, decided_at=now)
+            )
+            result = await session.execute(stmt)
+            await session.commit()
+            if result.rowcount == 1:
+                row = await session.get(ApprovalTicketRow, ticket_id)
+                return _serialize_ticket(row)
+
             row = await session.get(ApprovalTicketRow, ticket_id)
             if row is None:
-                raise KeyError('Approval ticket not found')
-            if row.status != 'pending':
-                raise KeyError(f'Approval ticket already finalized (status={row.status})')
+                raise TicketNotFoundError('Approval ticket not found')
             if row.expires_at <= now:
-                row.status = 'expired'
-                await session.commit()
-                raise KeyError('Approval ticket has expired')
-            row.status = 'approved' if approved else 'denied'
-            row.decided_at = now
-            await session.commit()
-            return _serialize_ticket(row)
+                if row.status in ('pending', 'approved'):
+                    await session.execute(
+                        update(ApprovalTicketRow)
+                        .where(
+                            ApprovalTicketRow.ticket_id == ticket_id,
+                            ApprovalTicketRow.status.in_(('pending', 'approved')),
+                        )
+                        .values(status='expired')
+                    )
+                    await session.commit()
+                raise TicketStateError('Approval ticket has expired')
+            raise TicketStateError(f'Approval ticket already finalized (status={row.status})')
 
     def list_pending(self) -> list[dict]:
         return [copy.deepcopy({k: v for k, v in item.items() if k != 'future'})

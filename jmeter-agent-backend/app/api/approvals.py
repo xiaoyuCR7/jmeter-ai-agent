@@ -5,9 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.core import local_access
-from app.services.confirmations import confirmations
+from app.services.confirmations import TicketNotFoundError, TicketStateError, confirmations
 
-router = APIRouter(prefix="/api/v1/approvals", tags=["approvals"])
+router = APIRouter(prefix="/approvals", tags=["approvals"])
 
 
 def require_approval_auth(request: Request) -> None:
@@ -56,6 +56,8 @@ async def decide_approval_ticket(
 ) -> ApprovalTicketOut:
     try:
         decided = await confirmations.decide_ticket(ticket_id, approved=body.approved)
-    except KeyError as exc:
+    except TicketNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TicketStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return ApprovalTicketOut.model_validate(decided)

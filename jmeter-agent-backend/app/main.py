@@ -18,7 +18,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import routes, shared
-from app.api.approvals import router as approvals_router
 from app.api.mcp_routes import init_mcp_server
 from app.core import local_access
 from app.core.config import settings, validate_deployment_security
@@ -50,10 +49,13 @@ async def _stop_monitoring():
 async def lifespan(app: FastAPI):
     validate_deployment_security()
     configure_logging()
-    # On the console only: this link is a credential and must stay out of log files.
-    print(f'Open JMeter Agent: {local_access.access_url()}', flush=True)
-    if os.path.exists(frontend_dist):
-        print(f'Built UI: {local_access.access_url(f"http://localhost:{settings.PORT}")}', flush=True)
+    if settings.DEPLOY_MODE == 'local':
+        # On the console only: this link is a credential and must stay out of log files.
+        print(f'Open JMeter Agent: {local_access.access_url()}', flush=True)
+        if os.path.exists(frontend_dist):
+            print(f'Built UI: {local_access.access_url(f"http://localhost:{settings.PORT}")}', flush=True)
+    else:
+        logger.info("JMeter Agent started in headless mode on %s:%s", settings.HOST, settings.PORT)
     await init_db()
     await store.sync_from_dbstore()
     await shared.ensure_default_project()
@@ -144,7 +146,6 @@ async def health_check():
     return {"status": "healthy"}
 
 
-app.include_router(approvals_router)
 app.include_router(routes.router, prefix="/api/v1")
 
 

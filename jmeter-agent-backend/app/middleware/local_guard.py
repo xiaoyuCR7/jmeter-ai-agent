@@ -16,11 +16,23 @@ from app.core.config import settings
 
 SESSION_PATH = '/api/v1/session'
 _PROTECTED = re.compile(r'/(api|ws|reports)(/|$)')
+_HEADLESS_MCP_PATH = re.compile(r'^/api/v1/mcp(/|$)')
+_HEADLESS_READONLY_APPROVAL_PATHS = {'/api/v1/approvals', '/api/v1/confirmations'}
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 # The rendered dashboard: metrics and labels only, reached by run ID. Its sandbox gives it an opaque
 # origin, so the browser leaves the same-site cookie off the page's own scripts and styles.
 _REPORT_DASHBOARD = re.compile(r'/reports/[^/]+/html(/|$)')
 _REPORT_FONT = re.compile(r'/html/.*\.(woff2?|ttf|eot)$')
 REPORT_POLICY = 'sandbox allow-scripts allow-popups allow-downloads'
+
+
+def _route_path(scope) -> str:
+    """Return route-relative path after stripping any ASGI root_path prefix."""
+    path = scope.get('path', '')
+    root_path = (scope.get('root_path') or '').rstrip('/')
+    if root_path and (path == root_path or path.startswith(root_path + '/')):
+        return path[len(root_path):] or '/'
+    return path
 
 
 async def _deny(scope, receive, send, status, detail, code=None):
@@ -40,12 +52,20 @@ class TrustedHostMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
-            if settings.DEPLOY_MODE == 'local' and not local_access.is_loopback_client(scope):
+            is_loopback = local_access.is_loopback_client(scope)
+            if settings.DEPLOY_MODE == 'local' and not is_loopback:
                 return await _deny(scope, receive, send, 403, 'Only this machine may connect')
             raw_hosts = [v.decode('latin-1') for k, v in scope.get('headers', []) if k.lower() == b'host']
+            is_loopback_health = (
+                scope['type'] == 'http'
+                and scope.get('method', 'GET') in ('GET', 'HEAD')
+                and _route_path(scope) == '/health'
+                and is_loopback
+            )
+            allowed = (self.allowed_hosts | _LOOPBACK_HOSTS) if is_loopback_health else self.allowed_hosts
             try:
                 parsed = urlsplit('//' + raw_hosts[0]) if len(raw_hosts) == 1 else None
-                valid = parsed is not None and parsed.hostname in self.allowed_hosts and not (
+                valid = parsed is not None and parsed.hostname in allowed and not (
                     parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment)
                 if parsed is not None:
                     parsed.port  # Reject malformed ports as well.
@@ -68,7 +88,7 @@ class OriginGuardMiddleware:
             method = scope.get('method', 'GET')
             same_origin = str(connection.base_url).rstrip('/').replace('ws://', 'http://').replace('wss://', 'https://')
             check = method not in ('GET', 'HEAD', 'OPTIONS') or scope['type'] == 'websocket' \
-                or scope.get('path', '').startswith('/api/v1/mcp/')
+                or _route_path(scope).startswith('/api/v1/mcp/')
             if check and origin and origin != same_origin and origin not in settings.CORS_ORIGINS:
                 return await _deny(scope, receive, send, 403, 'Origin not allowed')
         return await self.app(scope, receive, send)
@@ -81,11 +101,26 @@ class LocalAccessMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
-            path = scope.get('path', '')
-            exempt = path == SESSION_PATH or _REPORT_DASHBOARD.match(path)
-            if _PROTECTED.match(path) and not exempt and not local_access.is_authorized(scope):
-                return await _deny(scope, receive, send, 401, 'Local access token required',
-                                   code='local_access_required')
+            path = _route_path(scope)
+            is_local = settings.DEPLOY_MODE == 'local'
+            exempt = is_local and (path == SESSION_PATH or bool(_REPORT_DASHBOARD.match(path)))
+            if _PROTECTED.match(path) and not exempt:
+                if not local_access.is_authorized(scope):
+                    return await _deny(scope, receive, send, 401, 'Local access token required',
+                                       code='local_access_required')
+                if not is_local:
+                    is_mcp_route = bool(_HEADLESS_MCP_PATH.match(path))
+                    is_readonly_approval_list = (
+                        scope.get('type') == 'http'
+                        and scope.get('method', 'GET') == 'GET'
+                        and path.rstrip('/') in _HEADLESS_READONLY_APPROVAL_PATHS
+                    )
+                    if not (is_mcp_route or is_readonly_approval_list) and not local_access.is_approval_authorized(scope):
+                        return await _deny(
+                            scope, receive, send, 403,
+                            'Privileged approval token required for non-MCP endpoints',
+                            code='privileged_token_required',
+                        )
         return await self.app(scope, receive, send)
 
 
@@ -95,7 +130,7 @@ class ReportSandboxMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http' or not scope.get('path', '').startswith('/reports/'):
+        if scope['type'] != 'http' or not _route_path(scope).startswith('/reports/'):
             return await self.app(scope, receive, send)
 
         async def send_sandboxed(message):
