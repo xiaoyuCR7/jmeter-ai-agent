@@ -64,11 +64,47 @@ def is_loopback_client(scope) -> bool:
     return (getattr(address, 'ipv4_mapped', None) or address).is_loopback
 
 
+def _extract_bearer(connection: HTTPConnection) -> str | None:
+    scheme, _, credentials = connection.headers.get('authorization', '').partition(' ')
+    if scheme.lower() != 'bearer':
+        return None
+    token = credentials.strip()
+    return token or None
+
+
+def _matches_any(candidate: str | None, tokens: list[str]) -> bool:
+    if not candidate:
+        return False
+    candidate_bytes = candidate.encode()
+    return any(
+        hmac.compare_digest(candidate_bytes, token.strip().encode())
+        for token in tokens
+        if isinstance(token, str) and token.strip()
+    )
+
+
 def is_authorized(scope) -> bool:
     connection = HTTPConnection(scope)
-    scheme, _, credentials = connection.headers.get('authorization', '').partition(' ')
-    return token_matches(connection.cookies.get(COOKIE_NAME)) or (scheme.lower() == 'bearer'
-                                                                  and token_matches(credentials.strip()))
+    bearer = _extract_bearer(connection)
+    if settings.DEPLOY_MODE == 'headless':
+        allowed = list(settings.MCP_API_TOKENS)
+        if settings.APPROVAL_API_TOKEN.strip():
+            allowed.append(settings.APPROVAL_API_TOKEN)
+        return _matches_any(bearer, allowed)
+    return token_matches(connection.cookies.get(COOKIE_NAME)) or token_matches(bearer)
+
+
+def is_approval_authorized(scope) -> bool:
+    """Privileged check for deciding approval tickets: regular MCP_API_TOKENS cannot self-approve."""
+    connection = HTTPConnection(scope)
+    bearer = _extract_bearer(connection)
+    if settings.DEPLOY_MODE == 'headless':
+        return _matches_any(bearer, [settings.APPROVAL_API_TOKEN])
+    return (
+        token_matches(connection.cookies.get(COOKIE_NAME))
+        or token_matches(bearer)
+        or _matches_any(bearer, [settings.APPROVAL_API_TOKEN])
+    )
 
 
 if __name__ == '__main__':

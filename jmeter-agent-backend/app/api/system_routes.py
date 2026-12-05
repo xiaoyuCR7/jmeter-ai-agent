@@ -3,7 +3,7 @@ import os
 import shutil
 import asyncio
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from app.core import local_access
 from app.core.config import settings
 from app.core.config import load_paths_config, save_paths_config
@@ -44,7 +44,9 @@ async def pending_confirmations():
 
 
 @router.post("/confirmations/{confirmation_id}")
-async def decide_confirmation(confirmation_id: str, decision: dict):
+async def decide_confirmation(confirmation_id: str, decision: dict, request: Request):
+    if not local_access.is_approval_authorized(request.scope):
+        raise HTTPException(403, "Privileged approval token required to decide confirmations")
     from app.services.confirmations import confirmations
     approved = decision.get("approved")
     if not isinstance(approved, bool):
