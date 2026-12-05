@@ -1,0 +1,26 @@
+# Example headless policy for jmeter-ai-agent.
+# Copy to policy.yaml and set POLICY_FILE=/app/policy.yaml in headless mode.
+# Any target outside allowed_hosts, over budget, targeting a production environment,
+# or containing unapproved scripts creates a SQLite approval ticket instead of auto-approving.
+
+allowed_hosts:
+  - "staging.*"
+  - "*.staging.internal"
+  - "localhost"
+  - "127.0.0.1"
+
+denied_hosts:
+  - "prod.*"
+  - "*.prod.*"
+  - "production.*"
+
+max_threads: 500
+max_duration_seconds: 3600
+
+auto_approve_tools:
+  - execute_test
+  - start_capacity_search
+  - update_jmx
+
+require_script_approval: true
+ticket_ttl_seconds: 86400

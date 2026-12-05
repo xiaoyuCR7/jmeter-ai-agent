@@ -107,7 +107,7 @@ class ToolRegistry:
         error = next(self._validators[name].iter_errors(args), None)
         return f"Invalid tool arguments: {error.message}" if error is not None else None
 
-    async def execute(self, name: str, args: dict) -> ToolResult:
+    async def execute(self, name: str, args: dict, *, approval_ticket_id: str | None = None) -> ToolResult:
         """Execute a tool by name with arguments. Auto-classifies errors.
 
         Handles three error paths:
@@ -141,6 +141,7 @@ class ToolRegistry:
                                   error_category=ErrorCategory.INPUT_ERROR)
             from app.services.confirmations import approved_details, confirmation_source, confirmations
             confirmation_source.set(self.source)  # also covers approvals a handler asks for itself
+            approved_details.set(None)
             if tool.require_confirmation:
                 details = None
                 if tool.preview is not None:
@@ -148,11 +149,43 @@ class ToolRegistry:
                         details = await tool.preview(args)
                     except Exception as error:  # A preview only informs; the handler still checks everything.
                         logger.warning("Preview of %s failed: %s", name, error)
-                decision = await confirmations.ask(name, args, details)
-                if decision != 'approved':
-                    return ToolResult(success=False, tool_name=name, error=DECLINED[decision],
+                outcome = await confirmations.ask_with_policy(
+                    name, args, details, approval_ticket_id=approval_ticket_id
+                )
+                if outcome.status == 'approval_required':
+                    return ToolResult(
+                        success=False,
+                        tool_name=name,
+                        data={
+                            'status': 'approval_required',
+                            'ticket_id': outcome.ticket_id,
+                            'reason': outcome.reason,
+                        },
+                        error=f"Approval required (ticket_id={outcome.ticket_id}): {outcome.reason}",
+                        error_category=ErrorCategory.CANCELLED,
+                    )
+                if outcome.status != 'approved':
+                    msg = outcome.reason or DECLINED.get(outcome.status, DECLINED['denied'])
+                    return ToolResult(success=False, tool_name=name, error=msg,
                                       error_category=ErrorCategory.CANCELLED)
-                approved_details.set(details)
+
+                use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
+                if outcome.via_ticket:
+                    merged = dict(details) if isinstance(details, dict) else {}
+                    if outcome.plan_sha256:
+                        merged['plan_sha256'] = outcome.plan_sha256
+                    merged['production_approved'] = True
+                    approved_details.set(merged)
+                elif outcome.allow_scripts_without_approval:
+                    merged = dict(details) if isinstance(details, dict) else {}
+                    if outcome.plan_sha256:
+                        merged['plan_sha256'] = outcome.plan_sha256
+                    approved_details.set(merged)
+                elif not use_policy:
+                    approved_details.set(details)
+                else:
+                    # Policy auto_approve never silently grants script or production approval.
+                    approved_details.set(None)
             result = await tool.handler(**args)
             duration = (time.time() - start) * 1000
 
@@ -198,4 +231,3 @@ class ToolRegistry:
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools
-

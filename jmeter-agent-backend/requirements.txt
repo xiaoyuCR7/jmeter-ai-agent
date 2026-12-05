@@ -90,7 +90,9 @@ python-dotenv==1.2.3
 python-multipart==0.0.31
     # via -r requirements.in
 pyyaml==6.0.3
-    # via uvicorn
+    # via
+    #   -r requirements.in
+    #   uvicorn
 referencing==0.37.0
     # via
     #   jsonschema

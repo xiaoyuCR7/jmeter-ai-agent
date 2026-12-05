@@ -370,10 +370,14 @@ class MCPServer:
                 "Workflow: extract/save performance requirements from a test document, generate and validate a "
                 "JMeter plan from them, execute it, then call get_execution_evidence before analysing: it returns "
                 "per-requirement verdicts, baseline/previous-run comparison and Prometheus server metrics.\n"
-                "execute_test and execute_distributed return once the run has started; poll "
-                "get_execution_status until it finishes.\n"
+                "execute_test and execute_distributed return once the run has started; avoid tight-loop polling "
+                "— check status at intervals proportional to the planned duration to avoid burning quotas. "
+                "When a call returns status=approval_required with a ticket_id, ask the user to approve it via "
+                "POST /api/v1/approvals/{ticket_id}/decide, then retry the exact call with "
+                "_meta.approval_ticket_id set to that ticket_id. "
+                "Poll get_execution_status until it finishes.\n"
                 "Tools that change or run something wait for the user to approve them in the JMeter Agent "
-                "window, for up to two minutes. Tell the user to keep that window open.\n"
+                "window in local mode, or follow policy.yaml and SQLite approval tickets in headless mode.\n"
                 "Never invent numbers that are not in the evidence."
             ),
         }
@@ -415,7 +419,13 @@ class MCPServer:
         if argument_error:
             return {"content": [{"type": "text", "text": argument_error}], "isError": True}
 
-        outcome = await self._tool_registry.execute(tool_name, arguments)
+        meta = params.get("_meta")
+        ticket_id = meta.get("approval_ticket_id") if isinstance(meta, dict) else None
+        outcome = await self._tool_registry.execute(
+            tool_name,
+            arguments,
+            approval_ticket_id=ticket_id if isinstance(ticket_id, str) and ticket_id.strip() else None,
+        )
         result = outcome.data if outcome.success else {'error': outcome.error, 'data': outcome.data}
         content = json.dumps(result, ensure_ascii=False, default=str) if isinstance(result, dict) else str(result)
         return {"content": [{"type": "text", "text": content}], "isError": not outcome.success}
