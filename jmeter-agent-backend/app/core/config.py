@@ -170,6 +170,8 @@ class Settings(BaseSettings):
     WEBHOOK_ON_FAILURE: bool = True              # test.failed and test.cancelled
     WEBHOOK_ON_ANALYSIS: bool = True             # analysis.completed (post-run AI analysis)
     WEBHOOK_INCLUDE_ANALYSIS: bool = False       # also send the AI's full assessment, not just its conclusion
+    WEBHOOK_ALLOWED_HOSTS: List[str] = []        # Allowed hostnames/globs for per-call callback_url (fail-closed when empty)
+    WEBHOOK_ALLOW_PRIVATE_IPS: bool = False      # Allow loopback/private callback targets (off by default for SSRF protection)
 
     # JMeter JVM configuration (local mode; a HEAP, GC_ALGO or JVM_ARGS environment variable wins).
     # Container mode uses the image's own defaults inside JMETER_CONTAINER_MEMORY_MB.

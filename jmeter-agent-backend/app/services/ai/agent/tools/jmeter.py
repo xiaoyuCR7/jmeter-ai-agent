@@ -128,9 +128,22 @@ async def trial_run_plan(plan_id: str) -> dict:
     return {"plan_id": plan_id, **result}
 
 
-async def start_test(jmx_path: str, execution_id: str = "", skip_resource_check: bool = False) -> dict:
+async def start_test(
+    jmx_path: str,
+    execution_id: str = "",
+    skip_resource_check: bool = False,
+    callback_url: Optional[str] = None,
+    callback_tag: Optional[str] = None,
+) -> dict:
     """Start a JMeter test plan in the background, after a check of the machine's load."""
-    return await _start('execute_test', jmx_path, execution_id, wait_for_resources=not skip_resource_check)
+    return await _start(
+        'execute_test',
+        jmx_path,
+        execution_id,
+        wait_for_resources=not skip_resource_check,
+        callback_url=callback_url,
+        callback_tag=callback_tag,
+    )
 
 
 async def get_execution_status(execution_id: str) -> dict:
@@ -287,6 +300,14 @@ jmeter_tools = [
             "properties": {
                 "jmx_path": {"type": "string", "description": "Absolute path to the .jmx file"},
                 "execution_id": {"type": "string", "description": "Optional execution ID"},
+                "callback_url": {
+                    "type": "string",
+                    "description": "Optional HTTPS webhook URL (must match WEBHOOK_ALLOWED_HOSTS) for completion callback",
+                },
+                "callback_tag": {
+                    "type": "string",
+                    "description": "Optional caller correlation tag echoed back in the webhook payload",
+                },
             },
             "required": ["jmx_path"],
         },

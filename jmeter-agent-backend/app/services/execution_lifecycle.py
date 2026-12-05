@@ -341,7 +341,8 @@ class ExecutionLifecycle:
 
     async def prepare(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None, confirm_production=False,
-                      threads=None, purpose=None, expected_env_fingerprint: dict | None = None):
+                      threads=None, purpose=None, expected_env_fingerprint: dict | None = None,
+                      callback_url: str | None = None, callback_tag: str | None = None):
         """``approved_sha256`` is the user's approval to run these exact bytes on this machine.
 
         ``threads`` runs the plan scaled to that many users (the plan file is not changed);
@@ -349,6 +350,12 @@ class ExecutionLifecycle:
         """
         if self._closed:
             raise RuntimeError('Execution lifecycle is shutting down')
+        validated_callback_url: str | None = None
+        if callback_url is not None and str(callback_url).strip():
+            from app.services import notifications
+            validated_callback_url = await asyncio.to_thread(
+                notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
+            )
         execution_id = validate_id(execution_id or uuid.uuid4().hex)
         path = await self._validate_source(jmx_path)
         # The bytes checked here are the bytes snapshotted and run.
@@ -431,6 +438,12 @@ class ExecutionLifecycle:
             context_snapshot['test_config']['concurrent_users'] = threads
         if purpose:
             context_snapshot['purpose'] = purpose
+        if validated_callback_url:
+            from app.services import notifications
+            cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
+            if callback_tag:
+                cb_entry['tag'] = str(callback_tag)
+            context_snapshot['callback'] = cb_entry
         execution = TestExecutionInfo(
             id=execution_id, project_id=plan.project_id, test_plan_id=plan.id,
             status=TestExecutionStatus.PENDING, jmx_path=str(snapshot),
@@ -439,6 +452,9 @@ class ExecutionLifecycle:
             report_dir=str(run_dir), log_path=str(run_dir / 'jmeter.log'),
         )
         await persist_execution(execution, create=True)
+        if validated_callback_url:
+            from app.services import notifications
+            notifications.register_execution_callback(execution.id, validated_callback_url)
         self._prepared.add(execution.id)
         return execution
 
@@ -649,12 +665,14 @@ class ExecutionLifecycle:
     async def execute(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None,
                       confirm_production=False, threads=None, purpose=None,
-                      expected_env_fingerprint: dict | None = None, **kwargs):
+                      expected_env_fingerprint: dict | None = None,
+                      callback_url: str | None = None, callback_tag: str | None = None, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
                                        threads=threads, purpose=purpose,
-                                       expected_env_fingerprint=expected_env_fingerprint)
+                                       expected_env_fingerprint=expected_env_fingerprint,
+                                       callback_url=callback_url, callback_tag=callback_tag)
         return await self._run_prepared(execution, **kwargs)
 
     async def _run_prepared(self, execution, **kwargs):
@@ -681,12 +699,14 @@ class ExecutionLifecycle:
     async def submit(self, jmx_path, execution_id='', *, test_plan_id=None,
                      project_id='default', test_config=None, approved_sha256=None,
                      confirm_production=False, threads=None, purpose=None,
-                     expected_env_fingerprint: dict | None = None, **kwargs):
+                     expected_env_fingerprint: dict | None = None,
+                     callback_url: str | None = None, callback_tag: str | None = None, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
                                        threads=threads, purpose=purpose,
-                                       expected_env_fingerprint=expected_env_fingerprint)
+                                       expected_env_fingerprint=expected_env_fingerprint,
+                                       callback_url=callback_url, callback_tag=callback_tag)
         self.submit_prepared(execution, **kwargs)
         return execution
 

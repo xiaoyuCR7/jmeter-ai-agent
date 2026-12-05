@@ -1,4 +1,4 @@
-"""Webhook notifications for execution lifecycle events.
+"""Webhook notifications for execution and capacity-search lifecycle events.
 
 ``register()`` subscribes this module to the execution lifecycle once at startup, so
 every run notifies the same way whichever entry point started it (Web, agent tools,
@@ -7,7 +7,8 @@ holds up a run, and failed deliveries are retried.
 
 Webhook payload format (POST JSON):
 {
-  "event": "test.started" | "test.completed" | "test.failed" | "test.cancelled" | "analysis.completed",
+  "event": "test.started" | "test.completed" | "test.failed" | "test.cancelled"
+           | "analysis.completed" | "capacity.completed" | "capacity.failed" | "capacity.cancelled",
   "delivery_id": "...",          # also X-JMeter-Agent-Delivery; unchanged across retries
   "timestamp": "2026-...",
   "execution_id": "...", "project_id": "...", "test_plan_id": "...", "test_plan_name": "...",
@@ -16,6 +17,7 @@ Webhook payload format (POST JSON):
   "summary": { ... key metrics ... },
   "requirements": {"verdict": "pass" | "fail" | "incomplete" | "none", "passed": 3, "failed": 1, "missing": 0},
   "error": "...",                # first line only, local paths reduced to file names
+  "callback_tag": "...",         # optional caller correlation tag
   "analysis": {"status": "...", "conclusion": "..."}   # analysis.completed only; the full
                                  # assessment too with WEBHOOK_INCLUDE_ANALYSIS
 }
@@ -27,11 +29,14 @@ time, reject timestamps more than 5 minutes old and drop delivery IDs already se
 """
 
 import asyncio
+import fnmatch
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
+import socket
 import time
 import uuid
 from typing import Optional
@@ -46,16 +51,121 @@ from app.services.storage import store
 logger = logging.getLogger(__name__)
 
 FINISHED_EVENTS = {'completed': 'test.completed', 'failed': 'test.failed', 'cancelled': 'test.cancelled'}
+CAPACITY_EVENTS = {'finished': 'capacity.completed', 'failed': 'capacity.failed', 'cancelled': 'capacity.cancelled'}
+CALLBACK_EXECUTION_EVENTS = {'test.completed', 'test.failed', 'test.cancelled', 'analysis.completed'}
 # Seconds to wait before each retry; network errors, 408, 429 and 5xx are retried.
 RETRY_DELAYS = (1.0, 5.0, 15.0)
 
 ERROR_LIMIT = 300
 CONCLUSION_LIMIT = 500
+MAX_CALLBACK_URL_LEN = 2048
+MAX_EXECUTION_CALLBACKS = 2000
 # Windows drive paths and POSIX absolute paths, so receivers do not learn the host's layout.
 _LOCAL_PATH = re.compile(r'(?<!\w)[A-Za-z]:[\\/][^\s\'"<>|]*|(?<![\w.:/])/(?:[^\s/\'"<>|]+/)+[^\s/\'"<>|]*')
 LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
+CLOUD_METADATA_IPS = {
+    ipaddress.ip_address('169.254.169.254'),
+    ipaddress.ip_address('169.254.170.2'),
+    ipaddress.ip_address('fd00:ec2::254'),
+}
 
 _pending: set[asyncio.Task] = set()
+# In-memory map of execution_id -> validated callback_url so tokenized URLs are not persisted to DB/API.
+_execution_callbacks: dict[str, str] = {}
+
+
+def register_execution_callback(execution_id: str, callback_url: str) -> None:
+    """Register a validated per-execution callback URL in memory (bounded)."""
+    _execution_callbacks[execution_id] = callback_url
+    while len(_execution_callbacks) > MAX_EXECUTION_CALLBACKS:
+        del _execution_callbacks[next(iter(_execution_callbacks))]
+
+
+def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
+    candidates = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        candidates.append(ip_obj.ipv4_mapped)
+    for candidate in candidates:
+        if candidate in CLOUD_METADATA_IPS:
+            return True
+        if not allow_private and (
+            candidate.is_private
+            or candidate.is_loopback
+            or candidate.is_link_local
+            or candidate.is_multicast
+            or candidate.is_reserved
+            or candidate.is_unspecified
+            or not candidate.is_global
+        ):
+            return True
+    return False
+
+
+def validate_callback_url(url: str, *, require_whitelist: bool = True) -> str:
+    """Validate a dynamic callback URL against SSRF, scheme, whitelist, and DNS/IP rules.
+
+    Raises ``ValueError`` if the URL is malformed, uses an unsafe scheme, is not matched
+    by ``WEBHOOK_ALLOWED_HOSTS`` (fail-closed when empty), cannot be resolved, or resolves
+    to any blocked/private/loopback/metadata IP address.
+    """
+    if not isinstance(url, str):
+        raise ValueError('Callback URL must be a string')
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > MAX_CALLBACK_URL_LEN:
+        raise ValueError('Callback URL is empty or exceeds maximum length')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError('Callback URL contains invalid control characters')
+
+    parts = urlsplit(cleaned)
+    if parts.username or parts.password:
+        raise ValueError('Callback URL must not contain embedded credentials')
+    scheme = (parts.scheme or '').lower()
+    host = (parts.hostname or '').strip().lower().rstrip('.')
+    if not host:
+        raise ValueError('Callback URL must include a valid hostname')
+
+    is_local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
+    if scheme == 'https':
+        pass
+    elif scheme == 'http' and is_local and settings.WEBHOOK_ALLOW_PRIVATE_IPS:
+        pass
+    else:
+        raise ValueError('Callback URL must use https (http is only permitted for localhost when WEBHOOK_ALLOW_PRIVATE_IPS=true)')
+
+    try:
+        port = parts.port or (443 if scheme == 'https' else 80)
+    except ValueError as exc:
+        raise ValueError('Callback URL has an invalid port') from exc
+
+    if require_whitelist:
+        patterns = [
+            p.strip().lower().rstrip('.')
+            for p in (settings.WEBHOOK_ALLOWED_HOSTS or [])
+            if isinstance(p, str) and p.strip()
+        ]
+        if not patterns:
+            raise ValueError('Dynamic callback_url is disabled: WEBHOOK_ALLOWED_HOSTS is empty')
+        if not any(pat != '*' and fnmatch.fnmatch(host, pat) for pat in patterns):
+            raise ValueError(f"Callback host '{host}' is not allowed by WEBHOOK_ALLOWED_HOSTS")
+
+    try:
+        addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Callback host '{host}' could not be resolved") from exc
+
+    if not addrinfos:
+        raise ValueError(f"Callback host '{host}' resolved to no addresses")
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addrinfos:
+        raw_ip = sockaddr[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError(f"Callback host '{host}' resolved to invalid IP address") from exc
+        if _ip_is_blocked(ip_obj, allow_private=bool(settings.WEBHOOK_ALLOW_PRIVATE_IPS)):
+            raise ValueError(f"Callback host '{host}' resolved to a blocked private or metadata IP address")
+
+    return cleaned
 
 
 def _enabled(event: str) -> bool:
@@ -67,6 +177,9 @@ def _enabled(event: str) -> bool:
         'test.failed': settings.WEBHOOK_ON_FAILURE,
         'test.cancelled': settings.WEBHOOK_ON_FAILURE,
         'analysis.completed': settings.WEBHOOK_ON_ANALYSIS,
+        'capacity.completed': settings.WEBHOOK_ON_COMPLETE,
+        'capacity.failed': settings.WEBHOOK_ON_FAILURE,
+        'capacity.cancelled': settings.WEBHOOK_ON_FAILURE,
     }[event]
 
 
@@ -104,6 +217,16 @@ def safe_error(message: str) -> str:
     return _clip(_LOCAL_PATH.sub(lambda m: re.split(r'[\\/]', m.group(0).rstrip('\\/'))[-1], first), ERROR_LIMIT)
 
 
+def _execution_callback_meta(execution) -> tuple[Optional[str], Optional[str]]:
+    snapshot = getattr(execution, 'context_snapshot', None)
+    cb = snapshot.get('callback') if isinstance(snapshot, dict) else None
+    tag = cb.get('tag') if isinstance(cb, dict) else None
+    url = _execution_callbacks.get(execution.id)
+    if not url and isinstance(cb, dict) and isinstance(cb.get('url'), str):
+        url = cb['url']
+    return url, (str(tag) if tag else None)
+
+
 async def build_payload(event: str, execution) -> dict:
     plan = store.get_test_plan(execution.test_plan_id) if execution.test_plan_id else None
     payload = {
@@ -120,6 +243,9 @@ async def build_payload(event: str, execution) -> dict:
         'duration_seconds': (round((execution.end_time - execution.start_time).total_seconds(), 1)
                              if execution.start_time and execution.end_time else None),
     }
+    _, callback_tag = _execution_callback_meta(execution)
+    if callback_tag:
+        payload['callback_tag'] = callback_tag
     if execution.summary:
         payload['summary'] = _key_metrics(execution.summary.model_dump())
         payload['requirements'] = await _requirements_verdict(execution)
@@ -134,6 +260,30 @@ async def build_payload(event: str, execution) -> dict:
             payload['analysis']['overall_assessment'] = analysis.overall_assessment
         if analysis.requirements_verdict:
             payload['requirements'] = analysis.requirements_verdict
+    return payload
+
+
+def build_capacity_payload(event: str, search) -> dict:
+    plan = store.get_test_plan(search.plan_id) if search.plan_id else None
+    payload = {
+        'event': event,
+        'delivery_id': uuid.uuid4().hex,
+        'timestamp': utc_now_naive().isoformat(),
+        'search_id': search.id,
+        'project_id': search.project_id,
+        'test_plan_id': search.plan_id,
+        'test_plan_name': plan.name if plan else '',
+        'status': search.status,
+        'capacity_threads': search.capacity_threads,
+        'capacity_throughput': search.capacity_throughput,
+        'stop_reason': safe_error(search.stop_reason) if search.stop_reason else '',
+        'report_execution_id': search.report_execution_id,
+        'steps_count': len(search.steps),
+        'created_at': search.created_at.isoformat() if search.created_at else None,
+        'finished_at': search.finished_at.isoformat() if search.finished_at else None,
+    }
+    if getattr(search, 'callback_tag', None):
+        payload['callback_tag'] = search.callback_tag
     return payload
 
 
@@ -162,21 +312,23 @@ async def _post(client, url: str, body: bytes, headers: dict) -> tuple[int, str]
         return response.status_code, snippet[:200].decode('utf-8', errors='replace')
 
 
-async def _deliver(event: str, execution):
-    try:
-        payload = await build_payload(event, execution)
-    except Exception:
-        logger.exception('Could not build %s webhook for %s', event, execution.id)
-        return
+async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: str, validate_ssrf: bool = False):
     body = json.dumps(payload, ensure_ascii=False, default=str).encode('utf-8')
-    url, host = settings.WEBHOOK_URL, _host(settings.WEBHOOK_URL)
+    host = _host(url)
     problem = ''
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0), follow_redirects=False) as client:
         for attempt in range(len(RETRY_DELAYS) + 1):
             if attempt:
                 logger.warning('Webhook %s for %s to %s failed (%s); retry %d in %ss',
-                               event, execution.id, host, problem, attempt, RETRY_DELAYS[attempt - 1])
+                               event, subject_id, host, problem, attempt, RETRY_DELAYS[attempt - 1])
                 await asyncio.sleep(RETRY_DELAYS[attempt - 1])
+            if validate_ssrf:
+                # Re-validate right before every attempt to defend against DNS rebinding and policy changes.
+                try:
+                    await asyncio.to_thread(validate_callback_url, url, require_whitelist=True)
+                except ValueError as err:
+                    problem = f'SSRF guard blocked delivery: {err}'
+                    break
             # Signed afresh on every attempt, so a retry is never rejected as stale.
             timestamp = str(int(time.time()))
             headers = {'Content-Type': 'application/json', 'X-JMeter-Agent-Event': event,
@@ -189,7 +341,7 @@ async def _deliver(event: str, execution):
                 problem = type(error).__name__  # its message may repeat the URL and its token
                 continue
             if 200 <= status < 300:
-                logger.info('Webhook fired: %s for %s', event, execution.id)
+                logger.info('Webhook fired: %s for %s', event, subject_id)
                 return
             if 300 <= status < 400:
                 problem = f'HTTP {status}: the URL redirects; set WEBHOOK_URL to the final address'
@@ -197,15 +349,60 @@ async def _deliver(event: str, execution):
             problem = f'HTTP {status}: {_log_safe(reply)}'
             if status < 500 and status not in (408, 429):
                 break  # the receiver rejected it; resending the same body will not help
-    logger.error('Webhook %s for %s to %s not delivered: %s', event, execution.id, host, problem)
+    logger.error('Webhook %s for %s to %s not delivered: %s', event, subject_id, host, problem)
+
+
+async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]]):
+    try:
+        payload = await build_payload(event, execution)
+    except Exception:
+        logger.exception('Could not build %s webhook for %s', event, execution.id)
+        return
+    for url, validate_ssrf in targets:
+        await _deliver_payload(url, event, payload, subject_id=execution.id, validate_ssrf=validate_ssrf)
+
+
+def _schedule(coro):
+    task = asyncio.create_task(coro)
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
 
 
 def _send(event: str, execution):
-    if not _enabled(event):
+    targets: list[tuple[str, bool]] = []
+    if _enabled(event) and settings.WEBHOOK_URL:
+        targets.append((settings.WEBHOOK_URL, False))
+    cb_url, _ = _execution_callback_meta(execution)
+    if cb_url and event in CALLBACK_EXECUTION_EVENTS:
+        if all(existing_url != cb_url for existing_url, _ in targets):
+            targets.append((cb_url, True))
+        else:
+            targets = [(u, True if u == cb_url else flag) for u, flag in targets]
+    if not targets:
         return
-    task = asyncio.create_task(_deliver(event, execution))
-    _pending.add(task)
-    task.add_done_callback(_pending.discard)
+    _schedule(_deliver(event, execution, targets=targets))
+
+
+def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> None:
+    """Send capacity.completed / capacity.failed / capacity.cancelled webhooks."""
+    event = CAPACITY_EVENTS.get(search.status, 'capacity.failed')
+    targets: list[tuple[str, bool]] = []
+    if _enabled(event) and settings.WEBHOOK_URL:
+        targets.append((settings.WEBHOOK_URL, False))
+    if callback_url:
+        if all(existing_url != callback_url for existing_url, _ in targets):
+            targets.append((callback_url, True))
+        else:
+            targets = [(u, True if u == callback_url else flag) for u, flag in targets]
+    if not targets:
+        return
+    payload = build_capacity_payload(event, search)
+
+    async def _run_all():
+        for url, validate_ssrf in targets:
+            await _deliver_payload(url, event, payload, subject_id=search.id, validate_ssrf=validate_ssrf)
+
+    _schedule(_run_all())
 
 
 async def _on_started(execution):

@@ -268,7 +268,8 @@ async def get_execution_gate(execution_id: str) -> dict:
 
 
 async def start_capacity_search(plan_id: str, start_threads: int, max_threads: int, factor: float = 1.5,
-                                max_error_rate: float = 1.0) -> dict:
+                                max_error_rate: float = 1.0, callback_url: str | None = None,
+                                callback_tag: str | None = None) -> dict:
     from app.services.confirmations import approved_details
     from app.services.experiments import start_capacity_search as start
     shown = approved_details.get() or {}
@@ -284,6 +285,8 @@ async def start_capacity_search(plan_id: str, start_threads: int, max_threads: i
         expected_env_fingerprint=shown.get('env_fingerprint'),
         via_ticket=via_ticket,
         approved_max_threads=max_threads if via_ticket else None,
+        callback_url=callback_url,
+        callback_tag=callback_tag,
     )
     return {'search_id': search.id, 'steps': [step.threads for step in search.steps],
             'note': 'Runs in the background; poll get_capacity_search with search_id.'}
@@ -429,7 +432,9 @@ evidence_tools = [
         parameters={'type': 'object', 'properties': {
             'plan_id': {'type': 'string'}, 'start_threads': {'type': 'integer', 'minimum': 1},
             'max_threads': {'type': 'integer', 'minimum': 1}, 'factor': {'type': 'number', 'minimum': 1.1, 'maximum': 4},
-            'max_error_rate': {'type': 'number', 'minimum': 0, 'maximum': 100}},
+            'max_error_rate': {'type': 'number', 'minimum': 0, 'maximum': 100},
+            'callback_url': {'type': 'string', 'description': 'Optional HTTPS webhook URL (must match WEBHOOK_ALLOWED_HOSTS)'},
+            'callback_tag': {'type': 'string', 'description': 'Optional correlation tag echoed in capacity callback payload'}},
             'required': ['plan_id', 'start_threads', 'max_threads']},
         handler=start_capacity_search,
         risk='execute',
