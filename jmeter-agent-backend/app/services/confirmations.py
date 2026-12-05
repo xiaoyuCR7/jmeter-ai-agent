@@ -22,7 +22,7 @@ import uuid
 from sqlalchemy import select, update
 
 from app.core.config import settings
-from app.services.policy import load_policy, resolve_jmx_path
+from app.services.policy import load_policy, resolve_active_environment_fingerprint, resolve_jmx_path
 
 # Set by the ToolRegistry running the call: 'agent' (this app's agents) or 'mcp' (an outside client).
 confirmation_source = contextvars.ContextVar('confirmation_source', default='agent')
@@ -86,6 +86,7 @@ def compute_request_hash(
         'arguments': arguments,
         'scripts': scripts,
         'plan_sha256': plan_sha256,
+        'environment': resolve_active_environment_fingerprint(arguments),
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()

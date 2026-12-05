@@ -189,10 +189,14 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
                 has_unbounded_duration = True
         else:
             for sub in group.iter():
-                if sub.get("name") == "LoopController.loops" and (sub.text or "").strip() == "-1":
-                    has_unbounded_duration = True
-                if sub.get("name") == "LoopController.continue_forever" and (sub.text or "").strip().lower() == "true":
-                    has_unbounded_duration = True
+                if sub.get("name") == "LoopController.loops":
+                    val = (sub.text or "").strip()
+                    if not val.isdigit() or int(val) <= 0:
+                        has_unbounded_duration = True
+                if sub.get("name") == "LoopController.continue_forever":
+                    val = (sub.text or "").strip().lower()
+                    if val != "false":
+                        has_unbounded_duration = True
 
     return total_threads, has_unresolved_threads, max_scheduled, has_unbounded_duration, enabled_groups
 
@@ -229,6 +233,35 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
             None,
         )
     return resolved, plan
+
+
+
+def resolve_active_environment_fingerprint(arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Return canonical active environment identity (id, kind, base_url) for ticket binding."""
+    from app.core.config import settings
+    from app.services.execution_lifecycle import active_environment
+    from app.services.storage import store
+
+    resolved_path, plan = resolve_jmx_path(arguments)
+    project_id = arguments.get("project_id")
+    if not isinstance(project_id, str) or not project_id.strip():
+        project_id = plan.project_id if plan is not None else None
+    if not project_id and resolved_path:
+        try:
+            rel = Path(resolved_path).resolve().relative_to(Path(settings.TEST_PLANS_DIR).resolve())
+            if len(rel.parts) >= 2 and rel.parts[0] in store.projects:
+                project_id = rel.parts[0]
+        except ValueError:
+            pass
+    project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
+    env_id, active_env = active_environment(project)
+    if active_env is None:
+        return None
+    return {
+        "id": env_id,
+        "kind": active_env.kind,
+        "base_url": active_env.base_url or "",
+    }
 
 
 def _inspect_plan_context(
@@ -299,7 +332,7 @@ def _inspect_plan_context(
                     if env.id != active_env.id and env.base_url
                 ]
                 try:
-                    effective_content, _ = jmeter_env.apply(raw_content, active_env, other_urls)
+                    effective_content, _ = jmeter_env.apply(raw_content, active_env.model_dump(), other_urls)
                 except Exception as exc:
                     logger.warning("Failed to apply active environment during policy inspection: %s", exc)
 
