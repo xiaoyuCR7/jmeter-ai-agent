@@ -15,5 +15,8 @@ logo
 **/tests
 **/reports
 **/backups
+**/test_data
 **/*.db
+**/*.db-wal
+**/*.db-shm
 **/*.jtl
