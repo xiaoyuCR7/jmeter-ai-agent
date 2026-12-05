@@ -368,8 +368,11 @@ class MCPServer:
             "instructions": (
                 "JMeter Agent MCP Server: requirement-driven performance testing.\n"
                 "Workflow: extract/save performance requirements from a test document, generate and validate a "
-                "JMeter plan from them, execute it, then call get_execution_evidence before analysing: it returns "
-                "per-requirement verdicts, baseline/previous-run comparison and Prometheus server metrics.\n"
+                "JMeter plan from them, run trial_run_plan (1 user, 1 iteration) to verify endpoints/extractors "
+                "before sustained load, execute it, then call get_execution_evidence before analysing: it returns "
+                "per-requirement verdicts, baseline/previous-run comparison and Prometheus server metrics. "
+                "Before publishing a final performance summary, call verify_report_claims to verify every numeric "
+                "claim against the execution's FactSheet.\n"
                 "execute_test and execute_distributed return once the run has started; avoid tight-loop polling "
                 "— check status at intervals proportional to the planned duration to avoid burning quotas. "
                 "When a call returns status=approval_required with a ticket_id, ask the user to approve it via "

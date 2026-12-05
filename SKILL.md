@@ -9,14 +9,14 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
 
 ## Core Operating Rules
 
-1. **Always validate, run, and verify a separate bounded smoke plan before sustained load**:
-   - `execute_test` only accepts `jmx_path` and has **no concurrency or duration override parameters**.
-   - Before launching a high-concurrency or long-duration load test (or capacity search), prepare a **separate, bounded low-concurrency, short-duration smoke-test `.jmx`** that preserves the sustained plan's endpoints, assertions, and scenario while changing only load settings (keep the full sustained-load `.jmx` unchanged).
-   - Run `validate_jmx` on the bounded smoke plan, execute it via `execute_test`, **poll `get_execution_status` until it completes, and verify its outcome (`get_execution_evidence`) before starting sustained load**. Do not start sustained load if the smoke run fails or does not complete successfully.
-   - Note the verification boundary: `validate_jmx` only checks XML structure and JMeter loadability, and a smoke `execute_test` run only checks endpoint reachability and whether assertions pass. **Neither echoes extracted variable values**—do not treat them as proof that extractors succeeded unless downstream requests or assertions explicitly depend on those extracted variables.
+1. **Always validate and trial-run (1 user, 1 iteration) before sustained load**:
+   - Prefer `trial_run_plan(plan_id)` as the default preflight check before launching sustained load (`execute_test`) or capacity exploration (`start_capacity_search`). `trial_run_plan` executes a 1-user, 1-iteration copy under the project's active environment (with timers/schedules disabled), returns masked request/response samples and assertion outcomes, and leaves the saved `.jmx` and run history untouched.
+   - If you are working with a raw `.jmx` path without a saved `plan_id` (or need a multi-iteration smoke check), prepare a **separate, bounded low-concurrency, short-duration smoke-test `.jmx`** (leaving the sustained-load `.jmx` unchanged), run `validate_jmx`, execute it via `execute_test`, and verify `get_execution_evidence` before starting sustained load.
+   - Do not start sustained load if `trial_run_plan` or the bounded smoke run fails.
 2. **Never tight-loop poll**: `execute_test` and `start_capacity_search` return immediately after queueing/starting. Wait at intervals proportional to the planned test duration (for example, 30-120 seconds for multi-minute runs) rather than polling every few seconds.
-3. **Always ground reports in deterministic evidence (and handle report status accurately)**:
+3. **Always ground reports in deterministic evidence and verify numeric claims**:
    - After a run completes, call `get_execution_evidence` before reporting any latency percentile (P50/P95/P99), TPS, error rate, or saturation status. Never invent or extrapolate metrics.
+   - Before delivering a performance report or PR summary, call `verify_report_claims(execution_id, report_text)` to mathematically verify every numeric claim against the execution's `FactSheet`. If `valid` is `false`, correct every item in `mismatches` before replying.
    - Check `report_status` in `get_execution_status` when handling `"Execution has no usable parsed report yet"`:
      - **`pending` or `running`**: JTL parsing is still in progress; retry `get_execution_evidence` with modest backoff.
      - **`completed`**: Parsing has already finished with no usable samples; **stop retrying** and report the completed empty result separately.
@@ -30,9 +30,9 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
 ## Recommended Workflow
 
 1. Inspect existing projects/plans (`resource://projects`, `resource://test-plans`) or import an OpenAPI spec / JMX plan.
-2. Prepare a separate bounded smoke `.jmx` matching the sustained scenario's endpoints and assertions (changing only concurrency/duration, leaving the sustained-load `.jmx` unchanged), run `validate_jmx`, execute it via `execute_test`, and poll `get_execution_status` / verify `get_execution_evidence` until the smoke run completes successfully.
-3. Only after the smoke run passes, launch sustained load with `execute_test`, or launch capacity exploration with `start_capacity_search`.
+2. Run `validate_jmx` and `trial_run_plan(plan_id)` to verify endpoint reachability, authentication, extractors, and assertions with 1 user / 1 iteration without polluting run history.
+3. Only after `trial_run_plan` passes, launch sustained load with `execute_test`, or launch capacity exploration with `start_capacity_search`.
 4. Poll status at measured intervals:
    - For `execute_test`: poll `get_execution_status` with `execution_id` until `completed`, `failed`, or `cancelled`.
    - For `start_capacity_search`: track the returned `search_id` and poll `get_capacity_search` until `finished`, `failed`, or `cancelled`, then pick the relevant step's `execution_id`.
-5. Call `get_execution_evidence` with the `execution_id` (retrying only while `report_status` is `pending` or `running`, stopping on `completed` empty results, and attempting evidence retrieval plus surfacing `report_error` on `failed`) and summarize verified metrics, baseline regressions, and any load-generator saturation flags.
+5. Call `get_execution_evidence` with the `execution_id` (retrying only while `report_status` is `pending` or `running`, stopping on `completed` empty results, and attempting evidence retrieval plus surfacing `report_error` on `failed`), draft your findings, and run `verify_report_claims(execution_id, report_text)` before presenting final numbers.

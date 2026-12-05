@@ -36,6 +36,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     JMETER_HOME="/opt/jmeter" \
     DATABASE_URL="sqlite+aiosqlite:////app/data/jmeter_agent.db" \
     DEPLOY_MODE="headless" \
+    AUTO_ANALYSIS_ENABLED="false" \
     HOST="0.0.0.0" \
     PORT="8000"
 

@@ -40,6 +40,175 @@ async def save_performance_requirements(project_id: str, requirements: dict) -> 
     return {'project_id': project_id, 'saved': True, 'requirements': saved.model_dump()}
 
 
+async def verify_report_claims(execution_id: str, report_text: str) -> dict:
+    """Verify every numeric metric claim in a draft report against the execution's FactSheet."""
+    import asyncio
+    import os
+    from app.services.ai.memory import fact_ledger
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.storage import store
+
+    validate_id(execution_id)
+    execution = store.executions.get(execution_id)
+    fact = await fact_ledger.load(execution_id)
+    if fact is None:
+        if execution is None:
+            return {'error': f'Execution not found: {execution_id}'}
+        if not execution.summary or not execution.summary.total_requests:
+            return {'error': 'Execution has no usable parsed report yet'}
+        jtl_path = os.path.join(execution.report_dir or '', 'result.jtl')
+        config = (execution.context_snapshot or {}).get('test_config') or {}
+        fact = await asyncio.to_thread(
+            fact_ledger.compute_from_summary,
+            summary=execution.summary,
+            execution_id=execution.id,
+            jtl_path=jtl_path,
+            module=execution.test_plan_id,
+            version='unknown',
+            test_type=config.get('test_type', ''),
+        )
+
+    comparison_evidence: dict[str, dict] = {
+        'baseline': {'overall': {}, 'labels': {}},
+        'previous': {'overall': {}, 'labels': {}},
+        'requirement': {'overall': {}, 'labels': {}},
+    }
+    if execution is not None and execution.summary and execution.summary.total_requests:
+        import logging
+        from app.services.evidence import build_evidence
+        canonical_map = {
+            'p50_response_time': 'p50',
+            'p90_response_time': 'p90',
+            'p95_response_time': 'p95',
+            'p99_response_time': 'p99',
+            'count': 'total_requests',
+        }
+        try:
+            from app.services import baseline_compare
+
+            def _add_val(bucket: dict, metric_key: str, val: float) -> None:
+                vals = bucket.setdefault(metric_key, [])
+                if val not in vals:
+                    vals.append(val)
+
+            def _populate_summary(target: dict, summary_obj) -> None:
+                if summary_obj is None:
+                    return
+                overall_attrs = (
+                    ('avg_response_time', 'avg_response_time'),
+                    ('p50_response_time', 'p50'),
+                    ('p90_response_time', 'p90'),
+                    ('p95_response_time', 'p95'),
+                    ('p99_response_time', 'p99'),
+                    ('max_response_time', 'max_response_time'),
+                    ('throughput', 'throughput'),
+                    ('error_rate', 'error_rate'),
+                    ('total_requests', 'total_requests'),
+                )
+                for attr, m_key in overall_attrs:
+                    val = getattr(summary_obj, attr, None)
+                    if isinstance(val, (int, float)):
+                        _add_val(target['overall'], m_key, float(val))
+                for p_key, p_val in (getattr(summary_obj, 'percentiles', None) or {}).items():
+                    if isinstance(p_key, str) and isinstance(p_val, (int, float)):
+                        _add_val(target['overall'], canonical_map.get(p_key, p_key), float(p_val))
+                for lbl, metrics in (getattr(summary_obj, 'per_label', None) or {}).items():
+                    if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
+                        continue
+                    lbl_bucket = target['labels'].setdefault(lbl, {})
+                    for raw_m, val in metrics.items():
+                        if isinstance(raw_m, str) and isinstance(val, (int, float)):
+                            _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
+
+            evidence = await build_evidence(execution, execution.summary)
+            for item in evidence.requirements.items:
+                m_key = canonical_map.get(item.metric, item.metric)
+                if not isinstance(item.expected, (int, float)):
+                    continue
+                val_f = float(item.expected)
+                matched = [lbl for lbl in (getattr(item, 'matched_labels', None) or []) if isinstance(lbl, str) and lbl]
+                txn = getattr(item, 'transaction', None)
+                if matched:
+                    for lbl in matched:
+                        lbl_bucket = comparison_evidence['requirement']['labels'].setdefault(lbl, {})
+                        _add_val(lbl_bucket, m_key, val_f)
+                    if isinstance(txn, str) and txn and txn not in matched:
+                        lbl_bucket = comparison_evidence['requirement']['labels'].setdefault(txn, {})
+                        _add_val(lbl_bucket, m_key, val_f)
+                elif isinstance(txn, str) and txn:
+                    lbl_bucket = comparison_evidence['requirement']['labels'].setdefault(txn, {})
+                    _add_val(lbl_bucket, m_key, val_f)
+                else:
+                    _add_val(comparison_evidence['requirement']['overall'], m_key, val_f)
+            if isinstance(evidence.throughput_cap, (int, float)):
+                _add_val(comparison_evidence['requirement']['overall'], 'throughput', float(evidence.throughput_cap))
+            baseline_data = evidence.baseline if isinstance(evidence.baseline, dict) else {}
+            for subject_key in ('baseline', 'previous'):
+                comp = baseline_data.get(subject_key)
+                if not isinstance(comp, dict):
+                    continue
+                # Prefer complete reference execution / baseline snapshot metrics over filtered regression rows.
+                ref_summary = None
+                ref_exec_id = comp.get('execution_id')
+                if isinstance(ref_exec_id, str) and ref_exec_id:
+                    ref_exec = store.get_execution(ref_exec_id) or store.executions.get(ref_exec_id)
+                    if ref_exec is not None and ref_exec.summary is not None and ref_exec.summary.total_requests:
+                        ref_summary = ref_exec.summary
+                if ref_summary is None and subject_key == 'baseline':
+                    try:
+                        active_bl = await baseline_compare._active_baseline(execution.project_id, execution.test_plan_id)
+                    except Exception:
+                        active_bl = None
+                    if active_bl and (not comp.get('baseline_id') or active_bl.get('id') == comp.get('baseline_id')):
+                        ref_summary = baseline_compare._summary_from_snapshot(active_bl.get('metrics_snapshot') or {})
+                if ref_summary is not None:
+                    _populate_summary(comparison_evidence[subject_key], ref_summary)
+                for row in comp.get('deltas') or []:
+                    if not isinstance(row, dict):
+                        continue
+                    raw_metric = row.get('metric')
+                    val = row.get('baseline')
+                    if isinstance(raw_metric, str) and raw_metric and isinstance(val, (int, float)):
+                        m_key = canonical_map.get(raw_metric, raw_metric)
+                        _add_val(comparison_evidence[subject_key]['overall'], m_key, float(val))
+                for row in comp.get('transactions') or []:
+                    if not isinstance(row, dict):
+                        continue
+                    label = row.get('label') or row.get('transaction')
+                    raw_metric = row.get('metric')
+                    val = row.get('baseline')
+                    if isinstance(label, str) and label and isinstance(raw_metric, str) and raw_metric and isinstance(val, (int, float)):
+                        m_key = canonical_map.get(raw_metric, raw_metric)
+                        lbl_bucket = comparison_evidence[subject_key]['labels'].setdefault(label, {})
+                        _add_val(lbl_bucket, m_key, float(val))
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "Comparison evidence enrichment failed for %s: %s", execution_id, error
+            )
+
+    result = await asyncio.to_thread(FactValidator().validate, report_text, fact, comparison_evidence)
+    mismatches = [
+        {
+            'metric_name': m.get('metric'),
+            'claimed_value': m.get('claimed'),
+            'actual_value': m.get('actual'),
+            'unit': m.get('unit', ''),
+            'scope': m.get('scope', ''),
+            'context': m.get('context', ''),
+        }
+        for m in result.mismatches
+    ]
+    return {
+        'execution_id': execution_id,
+        'valid': result.is_valid,
+        'checked_claims': len(result.claims),
+        'mismatches': mismatches,
+        'missing_fields': result.missing_fields,
+        'unbound_count': result.unbound_claims,
+        'facts_summary': result.corrected_summary,
+    }
+
+
 async def get_execution_evidence(execution_id: str) -> dict:
     from app.services.evidence import build_evidence, format_for_prompt
     from app.services.storage import store
@@ -151,6 +320,22 @@ evidence_tools = [
         }, 'required': ['project_id', 'requirements']},
         handler=save_performance_requirements,
         risk='write',
+    ),
+    Tool(
+        name='verify_report_claims',
+        description=('Check recognized numeric performance claims (P50/P90/P95/P99, avg/max latency, TPS, error rate, '
+                     'total requests) in a draft report against the execution\'s FactSheet within configured tolerance. '
+                     'Call this before publishing a report and ensure checked_claims > 0; valid=true means no mismatch '
+                     'was found among recognized claims.'),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'execution_id': {'type': 'string', 'description': 'Finished execution ID to verify claims against'},
+                'report_text': {'type': 'string', 'description': 'Draft performance report or summary text to check'},
+            },
+            'required': ['execution_id', 'report_text'],
+        },
+        handler=verify_report_claims,
     ),
     Tool(
         name='get_execution_evidence',
