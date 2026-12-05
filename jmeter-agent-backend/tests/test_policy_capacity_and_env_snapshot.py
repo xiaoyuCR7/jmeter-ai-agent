@@ -690,6 +690,7 @@ async def test_policy_stopped_step_cancels_even_when_scrub_fails(tmp_path, monke
 @pytest.mark.asyncio
 async def test_rest_capacity_search_ticket_redemption_derives_production_approval(tmp_path, monkeypatch):
     """REST POST /capacity-searches with an approved ticket derives confirm_production from env_fingerprint."""
+    from unittest.mock import AsyncMock
     from app.api.experiment_routes import CapacitySearchRequest, start_capacity_search as rest_start_capacity
 
     _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="production")
@@ -746,7 +747,7 @@ async def test_consume_ticket_blocks_newly_denied_host(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execution_lifecycle_blocks_denied_host_at_launch_after_queue_wait(tmp_path, monkeypatch):
-    """If a host is added to denied_hosts after prepare/queueing, run must refuse before launching JMeter."""
+    """If a host is added to denied_hosts after prepare/queueing, _run must refuse before launching JMeter."""
     import hashlib
     from unittest.mock import AsyncMock
     from app.services import execution_lifecycle as el_mod
@@ -784,6 +785,53 @@ async def test_execution_lifecycle_blocks_denied_host_at_launch_after_queue_wait
 
     monkeypatch.setitem(store.executions, execution.id, execution)
     with pytest.raises(ValueError, match="denied_hosts"):
+        await execution_lifecycle.run(
+            execution.id,
+            wait_for_resources=False,
+            executor=fake_executor,
+        )
+    fake_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_launch_gate_fails_closed_when_policy_file_is_invalid(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.models.schemas import TestExecutionInfo, TestExecutionStatus
+    from app.services import execution_lifecycle as el_mod
+    from app.services.execution_lifecycle import execution_lifecycle
+
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    bad_policy = tmp_path / "bad-policy.yaml"
+    bad_policy.write_text("denied_hosts: [unclosed", encoding="utf-8")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(bad_policy))
+
+    run_dir = Path(settings.REPORTS_DIR) / "exec_bad_policy"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    snap = run_dir / "snapshot.jmx"
+    snap.write_text(MINIMAL_JMX, encoding="utf-8")
+    snap_sha = hashlib.sha256(snap.read_bytes()).hexdigest()
+
+    execution = TestExecutionInfo(
+        id="exec_bad_policy",
+        project_id=plan.project_id,
+        test_plan_id=plan.id,
+        status=TestExecutionStatus.PENDING,
+        jmx_path=str(snap),
+        source_jmx_path=plan.jmx_path,
+        source_sha256=snap_sha,
+        report_dir=str(run_dir),
+        log_path=str(run_dir / "jmeter.log"),
+    )
+
+    fake_executor = SimpleNamespace(execute=AsyncMock())
+    monkeypatch.setattr(el_mod, "persist_execution", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "_persist_owned_state", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "emit", AsyncMock())
+
+    monkeypatch.setitem(store.executions, execution.id, execution)
+    with pytest.raises(ValueError, match="Policy denied execution"):
         await execution_lifecycle.run(
             execution.id,
             wait_for_resources=False,

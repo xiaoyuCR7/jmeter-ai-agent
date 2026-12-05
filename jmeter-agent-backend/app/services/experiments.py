@@ -235,7 +235,9 @@ def _check_step_policy(
             'threads': step_threads,
         },
     )
-    if decision.action == 'deny':
+    if decision.action == 'deny' or (
+        bool(settings.POLICY_FILE.strip()) and decision.matched_rule == 'policy_unavailable'
+    ):
         return f'Policy denied step ({step_threads} threads): {decision.reason}'
     if via_ticket:
         if approved_max_threads is not None and step_threads > approved_max_threads:
@@ -331,8 +333,9 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     execution_lifecycle.submit_prepared(prepared, wait_for_resources=True)
     execution = await execution_lifecycle.wait(prepared.id)
     if execution is None or execution.status.value != 'completed' or not execution.summary:
-        step.status = 'failed'
-        step.note = (execution.error_message if execution else '') or tr('运行没有完成', 'The run did not complete')
+        err_msg = (execution.error_message if execution else '') or tr('运行没有完成', 'The run did not complete')
+        step.status = 'stopped' if err_msg.startswith('Policy denied execution:') else 'failed'
+        step.note = err_msg
         return False
     summary = execution.summary
     step.throughput, step.error_rate = summary.throughput, summary.error_rate

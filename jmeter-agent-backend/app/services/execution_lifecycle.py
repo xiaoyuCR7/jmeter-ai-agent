@@ -478,18 +478,29 @@ class ExecutionLifecycle:
             snapshot_bytes = Path(execution.jmx_path).read_bytes()
             if hashlib.sha256(snapshot_bytes).hexdigest() != execution.source_sha256:
                 raise ValueError('Execution snapshot changed after registration')
-            if settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip()):
+            if bool(settings.POLICY_FILE.strip()):
                 import xml.etree.ElementTree as ET
                 from app.services.policy import _extract_jmx_hosts, _matches_patterns, load_policy
                 evaluator = load_policy(settings.POLICY_FILE)
-                if evaluator.config is not None:
+                policy_denial: str | None = None
+                if evaluator.config is None:
+                    policy_denial = evaluator.load_error or 'Policy file could not be loaded'
+                else:
                     try:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
                     except ET.ParseError:
                         snap_hosts = []
                     for host in snap_hosts:
                         if _matches_patterns(host, evaluator.config.denied_hosts):
-                            raise ValueError(f"Target host '{host}' matches denied_hosts policy")
+                            policy_denial = f"Target host '{host}' matches denied_hosts policy"
+                            break
+                if policy_denial is not None:
+                    try:
+                        if execution.jmx_path:
+                            await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+                    except Exception as scrub_err:
+                        logger.warning('Failed to scrub staged JMX on policy denial for %s: %s', execution_id, scrub_err)
+                    raise ValueError(f'Policy denied execution: {policy_denial}')
             execution.status = TestExecutionStatus.RUNNING
             execution.start_time = datetime.now()
             await persist_execution(execution)
