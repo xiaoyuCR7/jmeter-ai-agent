@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import subprocess
 import sys
 import time
@@ -70,9 +71,11 @@ def _run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProce
     return subprocess.run(cmd, text=True, capture_output=True, check=check)
 
 
-def _dump_logs(container_name: str) -> None:
-    proc = _run_cmd(["docker", "logs", container_name], check=False)
-    sys.stderr.write(f"\n--- docker logs ({container_name}) ---\n")
+def _dump_logs(container_id: str | None) -> None:
+    if not container_id:
+        return
+    proc = _run_cmd(["docker", "logs", container_id], check=False)
+    sys.stderr.write(f"\n--- docker logs ({container_id}) ---\n")
     if proc.stdout:
         sys.stderr.write(proc.stdout)
     if proc.stderr:
@@ -110,14 +113,13 @@ def _http_request(
         conn.close()
 
 
-def _start_container(args: argparse.Namespace) -> None:
-    _run_cmd(["docker", "rm", "-f", args.container_name], check=False)
+def _start_container(args: argparse.Namespace, container_name: str) -> str:
     cmd = [
         "docker",
         "run",
         "-d",
         "--name",
-        args.container_name,
+        container_name,
         "-p",
         f"127.0.0.1:{args.port}:{args.port}",
         "-v",
@@ -139,9 +141,9 @@ def _start_container(args: argparse.Namespace) -> None:
         "-e",
         f"PORT={args.port}",
         "-e",
-        f"ALLOWED_HOSTS={args.allowed_host}",
+        f"ALLOWED_HOSTS={json.dumps([args.allowed_host])}",
         "-e",
-        f"MCP_API_TOKENS={args.mcp_token}",
+        f"MCP_API_TOKENS={json.dumps([args.mcp_token])}",
         "-e",
         f"APPROVAL_API_TOKEN={args.approval_token}",
         "-e",
@@ -151,9 +153,13 @@ def _start_container(args: argparse.Namespace) -> None:
     proc = _run_cmd(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"docker run failed: {proc.stderr.strip()}")
+    container_id = proc.stdout.strip()
+    if not container_id:
+        raise RuntimeError("docker run succeeded without returning a container ID")
+    return container_id
 
 
-def _wait_healthy(container_name: str, timeout: float) -> None:
+def _wait_healthy(container_id: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     last_status = "unknown"
     while time.monotonic() < deadline:
@@ -163,7 +169,7 @@ def _wait_healthy(container_name: str, timeout: float) -> None:
                 "inspect",
                 "--format",
                 "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
-                container_name,
+                container_id,
             ],
             check=False,
         )
@@ -179,6 +185,19 @@ def _wait_healthy(container_name: str, timeout: float) -> None:
     raise RuntimeError(f"Timed out waiting for container to become healthy (last={last_status})")
 
 
+def _verify_in_container_loopback_health(container_id: str, port: int) -> None:
+    probe = (
+        f"import urllib.request; "
+        f"r = urllib.request.urlopen('http://127.0.0.1:{port}/health', timeout=5); "
+        f"assert r.status == 200, r.status"
+    )
+    proc = _run_cmd(["docker", "exec", container_id, "python", "-c", probe], check=False)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"In-container loopback /health probe failed: {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+
+
 def _assert_status(actual: int, expected: int, label: str, body: str) -> None:
     if actual != expected:
         raise AssertionError(f"{label}: expected HTTP {expected}, got {actual}. Body: {body}")
@@ -191,15 +210,22 @@ def run_smoke(args: argparse.Namespace) -> None:
     jmx_file.write_text(OVER_BUDGET_JMX, encoding="utf-8")
     jmx_file.chmod(0o644)
 
+    container_id: str | None = None
+    first_name = f"{args.container_name}-1"
+    second_name = f"{args.container_name}-2"
+
     try:
         # Step 1: Start container on non-default port with ALLOWED_HOSTS excluding 127.0.0.1
-        print(f"[1/4] Starting container {args.container_name} on PORT={args.port} ...")
-        _start_container(args)
-        _wait_healthy(args.container_name, args.timeout)
+        print(f"[1/4] Starting container {first_name} on PORT={args.port} ...")
+        container_id = _start_container(args, first_name)
+        _wait_healthy(container_id, args.timeout)
 
-        status, body = _http_request(args.port, "GET", "/health")
-        _assert_status(status, 200, "loopback /health probe", body)
-        print("  OK: container healthy and loopback /health returned 200")
+        # Verify in-container loopback /health exemption (127.0.0.1 is NOT in ALLOWED_HOSTS)
+        _verify_in_container_loopback_health(container_id, args.port)
+        # Verify host-side /health reachability using the configured allowed host
+        status, body = _http_request(args.port, "GET", "/health", host=args.allowed_host)
+        _assert_status(status, 200, "host-side /health probe", body)
+        print("  OK: container healthy; in-container loopback and host-side /health returned 200")
 
         # Step 2: E2E-2 headless security boundaries
         print("[2/4] Verifying headless security boundaries (401/400/403) ...")
@@ -288,20 +314,28 @@ def run_smoke(args: argparse.Namespace) -> None:
             raise AssertionError(f"Expected isError=True for over-budget JMX, got: {body}")
         tool_payload = json.loads(call_result["content"][0]["text"])
         data = tool_payload.get("data") or {}
+        reason = str(data.get("reason") or "")
         if data.get("status") != "approval_required" or not data.get("ticket_id"):
             raise AssertionError(f"Expected approval_required with ticket_id, got: {tool_payload}")
+        if "max_threads" not in reason.lower():
+            raise AssertionError(f"Expected thread-budget rejection reason (max_threads), got: {reason!r}")
         ticket_id = data["ticket_id"]
 
         db_path = data_dir / "jmeter_agent.db"
         if not db_path.is_file() or db_path.stat().st_size == 0:
             raise AssertionError(f"Expected non-empty SQLite DB in mounted volume: {db_path}")
-        print(f"  OK: ticket_id={ticket_id} persisted to {db_path} ({db_path.stat().st_size} bytes) in {elapsed:.2f}s")
+        print(
+            f"  OK: ticket_id={ticket_id} (reason={reason}) persisted to "
+            f"{db_path} ({db_path.stat().st_size} bytes) in {elapsed:.2f}s"
+        )
 
         # Step 4: Replace container and verify ticket persistence + 200/409 decide flow
         print("[4/4] Replacing container to verify SQLite volume persistence and 200/409 decide ...")
-        _run_cmd(["docker", "rm", "-f", args.container_name], check=True)
-        _start_container(args)
-        _wait_healthy(args.container_name, args.timeout)
+        _run_cmd(["docker", "rm", "-f", container_id], check=True)
+        container_id = None
+
+        container_id = _start_container(args, second_name)
+        _wait_healthy(container_id, args.timeout)
 
         status, body = _http_request(
             args.port, "GET", "/api/v1/approvals", host=args.allowed_host, token=args.mcp_token
@@ -335,16 +369,18 @@ def run_smoke(args: argparse.Namespace) -> None:
         _assert_status(status, 409, "duplicate decide conflict", body)
         print("  OK: ticket survived container replacement; decide returned 200 then 409")
     except Exception:
-        _dump_logs(args.container_name)
+        _dump_logs(container_id)
         raise
     finally:
-        _run_cmd(["docker", "rm", "-f", args.container_name], check=False)
+        if container_id:
+            _run_cmd(["docker", "rm", "-f", container_id], check=False)
 
 
 def main() -> int:
+    default_name = f"jmeter-ai-agent-smoke-{os.getpid()}-{int(time.time())}"
     parser = argparse.ArgumentParser(description="Headless Docker E2E smoke test")
     parser.add_argument("--image", required=True)
-    parser.add_argument("--container-name", default="jmeter-ai-agent-smoke")
+    parser.add_argument("--container-name", default=default_name)
     parser.add_argument("--port", type=int, default=8010)
     parser.add_argument("--allowed-host", default="mcp.example.com")
     parser.add_argument("--mcp-token", required=True)
@@ -357,6 +393,8 @@ def main() -> int:
     parser.add_argument("--policy-file", required=True)
     parser.add_argument("--timeout", type=float, default=90.0)
     args = parser.parse_args()
+    for name in ("data_dir", "plans_dir", "reports_dir", "test_data_dir", "capacity_dir", "policy_file"):
+        setattr(args, name, str(Path(getattr(args, name)).resolve()))
     run_smoke(args)
     return 0
 
