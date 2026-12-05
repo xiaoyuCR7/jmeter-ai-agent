@@ -305,6 +305,9 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     )
     if policy_violation:
         if prepared is not None:
+            if prepared.jmx_path:
+                from app.services.jmeter import environment as environment_for_run
+                await asyncio.to_thread(environment_for_run.scrub, prepared.jmx_path)
             await execution_lifecycle.cancel(prepared.id)
         step.status = 'stopped'
         step.note = policy_violation

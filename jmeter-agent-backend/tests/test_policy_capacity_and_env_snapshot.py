@@ -504,15 +504,19 @@ async def test_verification_run_preview_binds_production_env_fingerprint(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_cancel_prepared_execution_scrubs_snapshot_secrets(tmp_path, monkeypatch):
+async def test_policy_stopped_prepared_step_scrubs_snapshot_secrets(tmp_path, monkeypatch):
     _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
-    run_dir = Path(settings.REPORTS_DIR) / "exec_cancel_scrub"
+    policy_path = _write_policy(tmp_path, max_threads=10, denied_hosts=["staging.example.com"])
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    run_dir = Path(settings.REPORTS_DIR) / "exec_policy_scrub"
     run_dir.mkdir(parents=True, exist_ok=True)
     snap = run_dir / "snapshot.jmx"
     snap.write_text(MINIMAL_JMX, encoding="utf-8")
 
-    execution = TestExecutionInfo(
-        id="exec_cancel_scrub",
+    prepared = TestExecutionInfo(
+        id="exec_policy_scrub",
         project_id=plan.project_id,
         test_plan_id=plan.id,
         status=TestExecutionStatus.PENDING,
@@ -521,20 +525,26 @@ async def test_cancel_prepared_execution_scrubs_snapshot_secrets(tmp_path, monke
         report_dir=str(run_dir),
         log_path=str(run_dir / "jmeter.log"),
     )
-    monkeypatch.setitem(store.executions, execution.id, execution)
-
     scrubbed: list[str] = []
-    monkeypatch.setattr("app.services.execution_lifecycle.environment_for_run.scrub", lambda p: scrubbed.append(p))
+    cancelled: list[str] = []
+    monkeypatch.setattr("app.services.jmeter.environment.scrub", lambda p: scrubbed.append(p))
 
-    async def fake_persist(ex, *, create=False):
-        return None
+    async def fake_cancel(eid):
+        cancelled.append(eid)
+        return True
 
-    async def fake_emit(ev, ex):
-        return None
+    monkeypatch.setattr(execution_lifecycle, "cancel", fake_cancel)
 
-    monkeypatch.setattr("app.services.execution_lifecycle.persist_execution", fake_persist)
-    monkeypatch.setattr(execution_lifecycle, "emit", fake_emit)
-
-    ok = await execution_lifecycle.cancel(execution.id)
-    assert ok is True
+    step = experiments.CapacityStep(threads=10)
+    search = experiments.CapacitySearch(
+        id="search_scrub",
+        plan_id=plan.id,
+        project_id=plan.project_id,
+        max_error_rate=1.0,
+        steps=[step],
+    )
+    ok = await experiments._run_step(search, plan, step, {}, prepared=prepared)
+    assert ok is False
+    assert step.status == "stopped"
     assert scrubbed == [str(snap)]
+    assert cancelled == ["exec_policy_scrub"]
