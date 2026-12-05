@@ -82,7 +82,7 @@ class LocalAccessMiddleware:
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
             path = scope.get('path', '')
-            exempt = path == SESSION_PATH or _REPORT_DASHBOARD.match(path)
+            exempt = settings.DEPLOY_MODE == 'local' and (path == SESSION_PATH or bool(_REPORT_DASHBOARD.match(path)))
             if _PROTECTED.match(path) and not exempt and not local_access.is_authorized(scope):
                 return await _deny(scope, receive, send, 401, 'Local access token required',
                                    code='local_access_required')

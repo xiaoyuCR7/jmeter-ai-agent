@@ -211,6 +211,9 @@ def validate_deployment_security():
         valid_tokens = [t.strip() for t in settings.MCP_API_TOKENS if isinstance(t, str) and t.strip()]
         if not valid_tokens:
             raise RuntimeError('Headless mode requires at least one non-empty token in MCP_API_TOKENS')
+        approval_token = settings.APPROVAL_API_TOKEN.strip()
+        if approval_token and approval_token in valid_tokens:
+            raise RuntimeError('APPROVAL_API_TOKEN must not overlap with MCP_API_TOKENS')
         if not settings.ALLOWED_HOSTS or any('*' in host for host in settings.ALLOWED_HOSTS):
             raise RuntimeError("Headless mode requires explicit ALLOWED_HOSTS without '*'")
     elif settings.HOST not in ('127.0.0.1', 'localhost', '::1'):

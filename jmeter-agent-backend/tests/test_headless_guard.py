@@ -100,3 +100,62 @@ def test_approval_authorization_rejects_regular_mcp_token_in_headless(monkeypatc
     assert local_access.is_authorized(mcp_scope) is True
     assert local_access.is_approval_authorized(mcp_scope) is False
     assert local_access.is_approval_authorized(approval_scope) is True
+
+
+def test_headless_rejects_overlapping_approval_and_mcp_tokens(monkeypatch):
+    monkeypatch.setattr(settings, 'DEPLOY_MODE', 'headless')
+    monkeypatch.setattr(settings, 'HOST', '0.0.0.0')
+    monkeypatch.setattr(settings, 'MCP_API_TOKENS', ['shared-token'])
+    monkeypatch.setattr(settings, 'APPROVAL_API_TOKEN', 'shared-token')
+    monkeypatch.setattr(settings, 'ALLOWED_HOSTS', ['mcp.internal.example'])
+    with pytest.raises(RuntimeError, match='overlap'):
+        validate_deployment_security()
+
+
+@pytest.mark.asyncio
+async def test_headless_requires_auth_for_report_dashboards(monkeypatch):
+    monkeypatch.setattr(settings, 'DEPLOY_MODE', 'headless')
+    monkeypatch.setattr(settings, 'MCP_API_TOKENS', ['mcp-token-abc'])
+
+    app = FastAPI()
+    app.add_api_route('/reports/run1/html/index.html', lambda: {'ok': True}, methods=['GET'])
+    app.add_middleware(LocalAccessMiddleware)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=['mcp.internal.example'])
+
+    transport = httpx.ASGITransport(app=app, client=('203.0.113.10', 44321))
+    async with httpx.AsyncClient(transport=transport, base_url='http://mcp.internal.example') as client:
+        unauth = await client.get('/reports/run1/html/index.html')
+        assert unauth.status_code == 401
+        auth = await client.get('/reports/run1/html/index.html', headers={'Authorization': 'Bearer mcp-token-abc'})
+        assert auth.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_headless_confirmation_decide_rejects_regular_mcp_token(monkeypatch):
+    from app.api.system_routes import decide_confirmation
+
+    monkeypatch.setattr(settings, 'DEPLOY_MODE', 'headless')
+    monkeypatch.setattr(settings, 'MCP_API_TOKENS', ['mcp-token-abc'])
+    monkeypatch.setattr(settings, 'APPROVAL_API_TOKEN', 'approval-token-xyz')
+
+    app = FastAPI()
+    app.add_api_route('/api/v1/confirmations/{confirmation_id}', decide_confirmation, methods=['POST'])
+    app.add_middleware(LocalAccessMiddleware)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=['mcp.internal.example'])
+
+    transport = httpx.ASGITransport(app=app, client=('203.0.113.10', 44321))
+    async with httpx.AsyncClient(transport=transport, base_url='http://mcp.internal.example') as client:
+        forbidden = await client.post(
+            '/api/v1/confirmations/nonexistent',
+            headers={'Authorization': 'Bearer mcp-token-abc'},
+            json={'approved': True},
+        )
+        assert forbidden.status_code == 403
+
+        # With privileged token, auth passes and reaches the confirmation lookup (409 for nonexistent)
+        allowed = await client.post(
+            '/api/v1/confirmations/nonexistent',
+            headers={'Authorization': 'Bearer approval-token-xyz'},
+            json={'approved': True},
+        )
+        assert allowed.status_code == 409
