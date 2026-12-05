@@ -1,12 +1,14 @@
 """Deterministic policy-as-code evaluator for headless and MCP tool execution."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import fnmatch
 import logging
-from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError
@@ -27,15 +29,26 @@ class PolicyConfig(BaseModel):
     max_threads: int = Field(default=500, ge=1)
     max_duration_seconds: int = Field(default=3600, ge=1)
     auto_approve_tools: list[str] = Field(
-        default_factory=lambda: ["execute_test", "trial_run", "start_capacity_search", "update_jmx"]
+        default_factory=lambda: ["execute_test", "start_capacity_search", "update_jmx"]
     )
     require_script_approval: bool = True
     ticket_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
 
 
+@dataclass
+class _PlanContext:
+    hosts: list[str] = field(default_factory=list)
+    threads: int | None = None
+    duration_seconds: int | None = None
+    has_unbounded_duration: bool = False
+    has_scripts: bool = False
+    is_production_env: bool = False
+    env_name: str | None = None
+
+
 def _normalize_host(raw: str) -> str | None:
     text = raw.strip()
-    if not text:
+    if not text or "${" in text:
         return None
     candidate = text if "://" in text else f"//{text}"
     try:
@@ -82,18 +95,22 @@ def _extract_hosts(arguments: dict[str, Any], details: dict[str, Any] | None) ->
 
 
 def _extract_int(arguments: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    values: list[int] = []
     for key in keys:
         val = arguments.get(key)
         if isinstance(val, bool):
             continue
         if isinstance(val, (int, float)) and val >= 0:
-            return int(val)
-    return None
+            values.append(int(val))
+    return max(values) if values else None
 
 
 def _has_unapproved_scripts(details: dict[str, Any] | None) -> bool:
     if not isinstance(details, dict):
         return False
+    runs_scripts = details.get("runs_scripts_on_this_machine")
+    if isinstance(runs_scripts, list) and len(runs_scripts) > 0:
+        return True
     scripts = details.get("scripts")
     if not isinstance(scripts, list):
         return False
@@ -104,6 +121,172 @@ def _has_unapproved_scripts(details: dict[str, Any] | None) -> bool:
         else:
             return True
     return False
+
+
+def _prop_text(element: ET.Element, name: str) -> str:
+    for child in element:
+        if child.get("name") == name:
+            return (child.text or "").strip()
+    return ""
+
+
+def _extract_jmx_hosts(root: ET.Element) -> list[str]:
+    hosts: list[str] = []
+    for element in root.iter():
+        if element.get("enabled") == "false":
+            continue
+        domain = _prop_text(element, "HTTPSampler.domain")
+        if domain:
+            normalized = _normalize_host(domain)
+            if normalized:
+                hosts.append(normalized)
+        path = _prop_text(element, "HTTPSampler.path")
+        if "://" in path:
+            normalized = _normalize_host(path)
+            if normalized:
+                hosts.append(normalized)
+    return list(dict.fromkeys(hosts))
+
+
+def _has_unbounded_loop(root: ET.Element) -> bool:
+    for group in root.iter("ThreadGroup"):
+        if group.get("enabled") == "false":
+            continue
+        scheduler = _prop_text(group, "ThreadGroup.scheduler").lower()
+        if scheduler == "true":
+            continue
+        for sub in group.iter():
+            if sub.get("name") == "LoopController.loops" and (sub.text or "").strip() == "-1":
+                return True
+            if sub.get("name") == "LoopController.continue_forever" and (sub.text or "").strip().lower() == "true":
+                return True
+    return False
+
+
+def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]:
+    """Resolve a safe on-disk .jmx path and optional TestPlan object from tool arguments."""
+    from app.core.config import safe_path, settings
+    from app.services.storage import store
+
+    plan = None
+    for key in ("plan_id", "test_plan_id"):
+        pid = arguments.get(key)
+        if isinstance(pid, str) and pid.strip():
+            plan = store.get_test_plan(pid.strip())
+            if plan is not None:
+                break
+
+    raw_path = arguments.get("jmx_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raw_path = plan.jmx_path if plan is not None else None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, plan
+
+    try:
+        resolved = safe_path(raw_path, allowed_dirs=[settings.TEST_PLANS_DIR])
+    except (ValueError, OSError):
+        return None, plan
+
+    if plan is None:
+        target = Path(resolved).resolve()
+        plan = next(
+            (p for p in store.test_plans.values() if Path(p.jmx_path).resolve() == target),
+            None,
+        )
+    return resolved, plan
+
+
+def _inspect_plan_context(arguments: dict[str, Any], details: dict[str, Any] | None) -> _PlanContext:
+    """Inspect real JMX file, active project environment, scripts, and load parameters."""
+    from app.core.config import settings
+    from app.services.execution_lifecycle import active_environment
+    from app.services.jmeter import environment as jmeter_env
+    from app.services.jmeter import jmx_lint, load_variants
+    from app.services.jmeter.script_risk import scan as scan_scripts
+    from app.services.storage import store
+
+    ctx = _PlanContext(
+        hosts=_extract_hosts(arguments, details),
+        threads=_extract_int(
+            arguments,
+            ("threads", "num_threads", "concurrency", "max_threads", "concurrent_users", "start_threads"),
+        ),
+        duration_seconds=_extract_int(arguments, ("duration", "duration_seconds", "hold_seconds")),
+        has_scripts=_has_unapproved_scripts(details),
+    )
+
+    resolved_path, plan = resolve_jmx_path(arguments)
+
+    project_id = arguments.get("project_id")
+    if not isinstance(project_id, str) or not project_id.strip():
+        project_id = plan.project_id if plan is not None else None
+    if not project_id and resolved_path:
+        try:
+            rel = Path(resolved_path).resolve().relative_to(Path(settings.TEST_PLANS_DIR).resolve())
+            if len(rel.parts) >= 2 and rel.parts[0] in store.projects:
+                project_id = rel.parts[0]
+        except ValueError:
+            pass
+
+    project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
+    _, active_env = active_environment(project)
+
+    if active_env is not None:
+        if active_env.kind == "production":
+            ctx.is_production_env = True
+            ctx.env_name = active_env.name
+        if active_env.base_url:
+            env_host = _normalize_host(active_env.base_url)
+            if env_host and env_host not in ctx.hosts:
+                ctx.hosts.append(env_host)
+
+    if resolved_path and os.path.isfile(resolved_path):
+        try:
+            raw_content = Path(resolved_path).read_bytes()
+        except OSError:
+            raw_content = None
+
+        if raw_content is not None:
+            effective_content = raw_content
+            if active_env is not None:
+                other_urls = [
+                    env.base_url
+                    for env in (project.environments.environments if project and project.environments else [])
+                    if env.id != active_env.id and env.base_url
+                ]
+                try:
+                    effective_content, _ = jmeter_env.apply(raw_content, active_env, other_urls)
+                except Exception as exc:
+                    logger.warning("Failed to apply active environment during policy inspection: %s", exc)
+
+            if scan_scripts(effective_content, os.path.dirname(resolved_path)):
+                ctx.has_scripts = True
+
+            try:
+                root = ET.fromstring(effective_content)
+                for host in _extract_jmx_hosts(root):
+                    if host not in ctx.hosts:
+                        ctx.hosts.append(host)
+                if _has_unbounded_loop(root):
+                    ctx.has_unbounded_duration = True
+            except ET.ParseError:
+                pass
+
+            try:
+                jmx_threads = max(
+                    load_variants.total_threads(effective_content),
+                    sum(group["threads"] for group in jmx_lint.planned_load(effective_content)),
+                )
+                if jmx_threads > 0:
+                    ctx.threads = max(ctx.threads or 0, jmx_threads)
+            except Exception:
+                pass
+
+            jmx_duration = load_variants.planned_seconds(effective_content)
+            if jmx_duration is not None:
+                ctx.duration_seconds = max(ctx.duration_seconds or 0, jmx_duration)
+
+    return ctx
 
 
 def _matches_patterns(host: str, patterns: list[str]) -> bool:
@@ -119,12 +302,17 @@ class PolicyEvaluator:
     def ticket_ttl_seconds(self) -> int:
         return self.config.ticket_ttl_seconds if self.config else 86400
 
+    @property
+    def require_script_approval(self) -> bool:
+        return self.config.require_script_approval if self.config else True
+
     def evaluate(
         self,
         tool_name: str,
         arguments: dict[str, Any],
         details: dict[str, Any] | None = None,
     ) -> PolicyDecision:
+        # 1. Fail-closed when no valid policy is loaded
         if self.config is None:
             return PolicyDecision(
                 action="require_approval",
@@ -132,8 +320,10 @@ class PolicyEvaluator:
                 matched_rule="policy_unavailable",
             )
 
-        hosts = _extract_hosts(arguments, details)
-        for host in hosts:
+        ctx = _inspect_plan_context(arguments, details)
+
+        # 2. Denied host blacklist (highest priority deny)
+        for host in ctx.hosts:
             if _matches_patterns(host, self.config.denied_hosts):
                 return PolicyDecision(
                     action="deny",
@@ -141,13 +331,23 @@ class PolicyEvaluator:
                     matched_rule="denied_host",
                 )
 
-        if self.config.require_script_approval and _has_unapproved_scripts(details):
+        # 3. Active environment marked production always requires explicit approval
+        if ctx.is_production_env:
             return PolicyDecision(
                 action="require_approval",
-                reason="Test plan contains unapproved Groovy/BeanShell scripts",
+                reason=f"Active project environment '{ctx.env_name or 'production'}' is marked as production",
+                matched_rule="production_environment",
+            )
+
+        # 4. Unapproved Groovy/BeanShell/JSR223 scripts or file access
+        if self.config.require_script_approval and ctx.has_scripts:
+            return PolicyDecision(
+                action="require_approval",
+                reason="Test plan contains unapproved Groovy/BeanShell scripts or file access",
                 matched_rule="unapproved_script",
             )
 
+        # 5. Tool allowlist
         if tool_name not in self.config.auto_approve_tools:
             return PolicyDecision(
                 action="require_approval",
@@ -155,30 +355,40 @@ class PolicyEvaluator:
                 matched_rule="tool_not_auto_approved",
             )
 
-        threads = _extract_int(arguments, ("threads", "num_threads", "concurrency", "max_threads"))
-        if threads is not None and threads > self.config.max_threads:
+        # 6. Thread budget
+        if ctx.threads is not None and ctx.threads > self.config.max_threads:
             return PolicyDecision(
                 action="require_approval",
-                reason=f"Requested threads ({threads}) exceeds policy max_threads ({self.config.max_threads})",
+                reason=f"Requested threads ({ctx.threads}) exceeds policy max_threads ({self.config.max_threads})",
                 matched_rule="threads_exceed_budget",
             )
 
-        duration = _extract_int(arguments, ("duration", "duration_seconds", "hold_seconds"))
-        if duration is not None and duration > self.config.max_duration_seconds:
+        # 7. Duration budget (including infinite loop without scheduler)
+        if ctx.has_unbounded_duration:
             return PolicyDecision(
                 action="require_approval",
-                reason=f"Requested duration ({duration}s) exceeds policy max_duration_seconds ({self.config.max_duration_seconds}s)",
+                reason="Test plan contains an unbounded loop without a finite scheduler duration",
+                matched_rule="duration_exceed_budget",
+            )
+        if ctx.duration_seconds is not None and ctx.duration_seconds > self.config.max_duration_seconds:
+            return PolicyDecision(
+                action="require_approval",
+                reason=(
+                    f"Requested duration ({ctx.duration_seconds}s) exceeds policy "
+                    f"max_duration_seconds ({self.config.max_duration_seconds}s)"
+                ),
                 matched_rule="duration_exceed_budget",
             )
 
-        if not hosts:
+        # 8. Target host whitelist (fail-closed when no host can be identified)
+        if not ctx.hosts:
             return PolicyDecision(
                 action="require_approval",
                 reason="No target host identified for whitelist verification",
                 matched_rule="host_not_whitelisted",
             )
 
-        for host in hosts:
+        for host in ctx.hosts:
             if not _matches_patterns(host, self.config.allowed_hosts):
                 return PolicyDecision(
                     action="require_approval",
@@ -186,6 +396,7 @@ class PolicyEvaluator:
                     matched_rule="host_not_whitelisted",
                 )
 
+        # 9. All guardrails passed
         return PolicyDecision(
             action="auto_approve",
             reason="Matched policy auto_approve rules within budget and host whitelist",
