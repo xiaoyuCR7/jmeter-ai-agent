@@ -461,13 +461,13 @@ async def test_verify_report_claims_uses_real_evidence_schema_and_table_units(tm
         },
     )
     try:
-        with patch.object(fact_ledger, "load", AsyncMock(return_value=fact)), \
-             patch("app.services.evidence.build_evidence", AsyncMock(return_value=fake_evidence)):
+        with patch.object(fact_ledger, "load", AsyncMock(return_value=fact)),              patch("app.services.evidence.build_evidence", AsyncMock(return_value=fake_evidence)):
             res = await verify_report_claims(
                 exec_id,
-                "Baseline P95 is 500 ms, requirement P95 limit is 200 ms, overall P95 is 120 ms.",
+                "Baseline P95 is 500 ms, requirement P95 is 200 ms, overall P95 is 120 ms.",
             )
             assert res["valid"] is True
+            assert res["checked_claims"] == 3
             assert res["mismatches"] == []
     finally:
         store.executions.pop(exec_id, None)
@@ -476,6 +476,8 @@ async def test_verify_report_claims_uses_real_evidence_schema_and_table_units(tm
 @pytest.mark.asyncio
 async def test_verify_report_claims_subject_scope_and_header_edge_cases(tmp_path):
     from app.services.ai.memory.validators import FactValidator
+    from app.services.evidence import ExecutionEvidence
+    from app.services.requirements import RequirementEvaluation, RequirementVerdict
 
     exec_id = "exec_verify_04"
     report_dir = tmp_path / "reports" / exec_id
@@ -504,45 +506,197 @@ async def test_verify_report_claims_subject_scope_and_header_edge_cases(tmp_path
         "requirement": {"overall": {"p95": [300.0]}, "labels": {}},
     }
 
+    # 1. Per-request baseline (500ms) must NOT validate run-wide Baseline cell (overall baseline is 200ms)
+    md_pool = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 500 ms | 120 ms |"
+    assert FactValidator().validate(md_pool, fact, extra_values=structured).is_valid is False
+
+    # 2. Previous-run value (800ms) must NOT validate Baseline cell
+    md_prev_as_base = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 800 ms | 120 ms |"
+    assert FactValidator().validate(md_prev_as_base, fact, extra_values=structured).is_valid is False
+
+    # 3. "Current (vs. baseline)" checks against current run (120ms), NOT baseline (200ms)
+    md_cur_vs = "| Metric | Current (vs. baseline) |\n| --- | --- |\n| P95 | 200 ms |"
+    assert FactValidator().validate(md_cur_vs, fact, extra_values=structured).is_valid is False
+    md_cur_vs_ok = "| Metric | Current (vs. baseline) |\n| --- | --- |\n| P95 | 120 ms |"
+    assert FactValidator().validate(md_cur_vs_ok, fact, extra_values=structured).is_valid is True
+
+    # 4. Non-metric column (Threads) is skipped when table declares Baseline/Current columns
+    md_threads = "| Metric | Baseline | Current | Threads |\n| --- | --- | --- | --- |\n| P95 | 200 ms | 120 ms | 10 |"
+    res_threads = FactValidator().validate(md_threads, fact, extra_values=structured)
+    assert res_threads.is_valid is True
+    assert len(res_threads.claims) == 2
+
+    # 5. Value-column declared unit: Baseline (s) | Current (s)
+    md_col_unit = "| Metric | Baseline (s) | Current (s) |\n| --- | --- | --- |\n| P95 | 0.2 | 0.12 |"
+    assert FactValidator().validate(md_col_unit, fact, extra_values=structured).is_valid is True
+
+    # 6. Current (overall) preserves overall scope (must reject endpoint-only 500ms)
+    md_overall_col = "| Metric | Current (overall) |\n| --- | --- |\n| P95 | 500 ms |"
+    assert FactValidator().validate(md_overall_col, fact, extra_values=structured).is_valid is False
+
+    # 7. Prose: "Baseline overall P95 is 200 ms." & "P95 was 200 ms in the baseline." pass,
+    #    while "Compared with the baseline, overall P95 is 200 ms." fails
+    assert FactValidator().validate("Baseline overall P95 is 200 ms.", fact, extra_values=structured).is_valid is True
+    assert FactValidator().validate("P95 was 200 ms in the baseline.", fact, extra_values=structured).is_valid is True
+    assert FactValidator().validate("Compared with the baseline, overall P95 is 200 ms.", fact, extra_values=structured).is_valid is False
+
+    # 8. Missing baseline evidence reports actual=None instead of current-run 120ms
+    empty_extra = {"baseline": {"overall": {}, "labels": {}}, "previous": {"overall": {}, "labels": {}}, "requirement": {"overall": {}, "labels": {}}}
+    res_missing = FactValidator().validate("Baseline P95 is 500 ms.", fact, extra_values=empty_extra)
+    assert res_missing.is_valid is False
+    assert res_missing.mismatches[0]["actual"] is None
+
+    store.executions.pop(exec_id, None)
+
+
+
+def test_validator_subject_reset_suffix_boundary_and_label_exclusion():
+    """Cover CodeRabbit round-4 edge cases: current reset, suffix stop at next claim, vs-baseline intro, label exclusion."""
+    from app.services.ai.memory.fact_ledger import FactSheet
+    from app.services.ai.memory.validators import FactValidator
+
+    fact = FactSheet(
+        execution_id="exec-r4",
+        module="m",
+        version="v1",
+        test_type="load",
+        jtl_path="x.jtl",
+        jtl_sha256="abc",
+        total_requests=100,
+        error_rate=0.0,
+        avg_response_time=60.0,
+        min_response_time=10.0,
+        max_response_time=250.0,
+        throughput=50.0,
+        percentiles={"p50": 50.0, "p90": 90.0, "p95": 120.0, "p99": 180.0},
+        per_label={
+            "Previous Orders": {"p95_response_time": 140.0, "avg_response_time": 70.0, "error_rate": 0.0, "count": 50},
+        },
+    )
+    comp = {
+        "baseline": {"overall": {"p95": [500.0]}, "labels": {}},
+        "previous": {"overall": {"p95": [800.0]}, "labels": {"Previous Orders": {"p95": [600.0]}}},
+        "requirement": {"overall": {"p95": [200.0]}, "labels": {}},
+    }
+    validator = FactValidator()
+
+    # 1. Explicit current subject resets attribution from earlier baseline mention.
+    res_reset = validator.validate("Baseline P95 is 500 ms and current P95 is 500 ms.", fact, extra_values=comp)
+    assert res_reset.is_valid is False
+    assert any(m["claimed"] == 500.0 and m["actual"] == 120.0 for m in res_reset.mismatches)
+
+    # 2. Suffix attribution stops before the next metric claim.
+    res_stop = validator.validate("P95 is 500 ms and baseline P95 is 500 ms.", fact, extra_values=comp)
+    assert res_stop.is_valid is False
+    assert any(m["claimed"] == 500.0 and m["actual"] == 120.0 for m in res_stop.mismatches)
+
+    # 3. "vs baseline P95 500 ms" preserves baseline subject for the second claim.
+    res_vs = validator.validate("Current P95 is 120 ms vs baseline P95 500 ms.", fact, extra_values=comp)
+    assert res_vs.is_valid is True
+
+    # 4. Sampler label containing "Previous" does not trigger previous-run subject.
+    res_lbl = validator.validate("Previous Orders P95 is 140 ms.", fact, extra_values=comp)
+    assert res_lbl.is_valid is True
+    res_lbl_prev = validator.validate("Previous Previous Orders P95 is 600 ms.", fact, extra_values=comp)
+    assert res_lbl_prev.is_valid is True
+
+
+@pytest.mark.asyncio
+async def test_verify_report_claims_uses_matched_labels_and_full_baseline_summary(monkeypatch):
+    """Verify matched_labels keying for requirements and full baseline summary per-label metrics."""
+    from types import SimpleNamespace
+    from app.models.schemas import DetailedTestSummary, TestExecutionInfo, TestExecutionStatus
+    from app.services.ai.agent.tools.evidence import verify_report_claims
+    from app.services.ai.memory.fact_ledger import FactSheet, fact_ledger
+    from app.services.storage import store
+
+    fact = FactSheet(
+        execution_id="exec-r4-ev",
+        module="m",
+        version="v1",
+        test_type="load",
+        jtl_path="x.jtl",
+        jtl_sha256="abc",
+        total_requests=100,
+        error_rate=0.0,
+        avg_response_time=60.0,
+        min_response_time=10.0,
+        max_response_time=250.0,
+        throughput=50.0,
+        percentiles={"p50": 50.0, "p90": 90.0, "p95": 120.0, "p99": 180.0},
+        per_label={
+            "GET /checkout": {"p95_response_time": 110.0, "avg_response_time": 55.0, "error_rate": 0.0, "count": 100},
+        },
+    )
+    bl_summary = DetailedTestSummary(
+        total_requests=100,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=60.0,
+        min_response_time=10.0,
+        max_response_time=200.0,
+        p50_response_time=50.0,
+        p90_response_time=90.0,
+        p95_response_time=115.0,
+        p99_response_time=170.0,
+        throughput=50.0,
+        received_bytes_per_sec=0.0,
+        sent_bytes_per_sec=0.0,
+        per_label={
+            "GET /checkout": {"p95_response_time": 105.0, "avg_response_time": 52.0, "error_rate": 0.0, "count": 100},
+        },
+    )
+    cur_exec = TestExecutionInfo(
+        id="exec-r4-ev",
+        project_id="proj-r4",
+        test_plan_id="plan-r4",
+        jmx_path="plan-r4.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        summary=bl_summary,
+    )
+    bl_exec = TestExecutionInfo(
+        id="exec-r4-bl",
+        project_id="proj-r4",
+        test_plan_id="plan-r4",
+        jmx_path="plan-r4.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        summary=bl_summary,
+    )
+    store.executions["exec-r4-ev"] = cur_exec
+    store.executions["exec-r4-bl"] = bl_exec
+    monkeypatch.setattr(fact_ledger, "load", AsyncMock(return_value=fact))
+
+    fake_evidence = SimpleNamespace(
+        requirements=SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    metric="p95_response_time",
+                    expected=250.0,
+                    transaction="checkout",
+                    matched_labels=["GET /checkout"],
+                )
+            ]
+        ),
+        throughput_cap=None,
+        baseline={
+            "baseline": {"execution_id": "exec-r4-bl", "deltas": [], "transactions": []},
+            "previous": None,
+        },
+    )
+    async def _fake_build(_exec, _summary):
+        return fake_evidence
+
+    import app.services.evidence as ev_mod
+    monkeypatch.setattr(ev_mod, "build_evidence", _fake_build)
     try:
-        # 1. Per-request baseline (500ms) must NOT validate run-wide Baseline cell (overall baseline is 200ms)
-        md_pool = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 500 ms | 120 ms |"
-        assert FactValidator().validate(md_pool, fact, extra_values=structured).is_valid is False
-
-        # 2. Previous-run value (800ms) must NOT validate Baseline cell
-        md_prev_as_base = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 800 ms | 120 ms |"
-        assert FactValidator().validate(md_prev_as_base, fact, extra_values=structured).is_valid is False
-
-        # 3. "Current (vs. baseline)" checks against current run (120ms), NOT baseline (200ms)
-        md_cur_vs = "| Metric | Current (vs. baseline) |\n| --- | --- |\n| P95 | 200 ms |"
-        assert FactValidator().validate(md_cur_vs, fact, extra_values=structured).is_valid is False
-        md_cur_vs_ok = "| Metric | Current (vs. baseline) |\n| --- | --- |\n| P95 | 120 ms |"
-        assert FactValidator().validate(md_cur_vs_ok, fact, extra_values=structured).is_valid is True
-
-        # 4. Non-metric column (Threads) is skipped when table declares Baseline/Current columns
-        md_threads = "| Metric | Baseline | Current | Threads |\n| --- | --- | --- | --- |\n| P95 | 200 ms | 120 ms | 10 |"
-        res_threads = FactValidator().validate(md_threads, fact, extra_values=structured)
-        assert res_threads.is_valid is True
-        assert len(res_threads.claims) == 2
-
-        # 5. Value-column declared unit: Baseline (s) | Current (s)
-        md_col_unit = "| Metric | Baseline (s) | Current (s) |\n| --- | --- | --- |\n| P95 | 0.2 | 0.12 |"
-        assert FactValidator().validate(md_col_unit, fact, extra_values=structured).is_valid is True
-
-        # 6. Current (overall) preserves overall scope (must reject endpoint-only 500ms)
-        md_overall_col = "| Metric | Current (overall) |\n| --- | --- |\n| P95 | 500 ms |"
-        assert FactValidator().validate(md_overall_col, fact, extra_values=structured).is_valid is False
-
-        # 7. Prose: "Baseline overall P95 is 200 ms." & "P95 was 200 ms in the baseline." pass,
-        #    while "Compared with the baseline, overall P95 is 200 ms." fails
-        assert FactValidator().validate("Baseline overall P95 is 200 ms.", fact, extra_values=structured).is_valid is True
-        assert FactValidator().validate("P95 was 200 ms in the baseline.", fact, extra_values=structured).is_valid is True
-        assert FactValidator().validate("Compared with the baseline, overall P95 is 200 ms.", fact, extra_values=structured).is_valid is False
-
-        # 8. Missing baseline evidence reports actual=None instead of current-run 120ms
-        empty_extra = {"baseline": {"overall": {}, "labels": {}}, "previous": {"overall": {}, "labels": {}}, "requirement": {"overall": {}, "labels": {}}}
-        res_missing = FactValidator().validate("Baseline P95 is 500 ms.", fact, extra_values=empty_extra)
-        assert res_missing.is_valid is False
-        assert res_missing.mismatches[0]["actual"] is None
+        report = (
+            "GET /checkout target P95 is 250 ms. "
+            "GET /checkout baseline P95 is 105 ms. "
+            "GET /checkout P95 is 110 ms."
+        )
+        res = await verify_report_claims("exec-r4-ev", report)
+        assert res["valid"] is True, res
+        assert res["checked_claims"] == 3
     finally:
-        store.executions.pop(exec_id, None)
+        store.executions.pop("exec-r4-ev", None)
+        store.executions.pop("exec-r4-bl", None)

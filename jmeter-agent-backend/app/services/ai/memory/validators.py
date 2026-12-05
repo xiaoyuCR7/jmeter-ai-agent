@@ -41,29 +41,42 @@ _COMPARISON = re.compile(
     r"|threshold|limit|expected|goal", re.IGNORECASE)
 _OVERALL = re.compile(r"整体|总体|全部请求|所有请求|全局|overall|in\s+total|all\s+requests", re.IGNORECASE)
 _SEGMENT_END = re.compile(r"[，,、]")
+_AFTER_CONJUNCTION = re.compile(r"\b(?:and|but|while|whereas|versus|vs\.?)\b|而|但|且|以及|对比|相比", re.I)
 _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|其中|整体|总体))")
+
 
 _SUBJECT_BASELINE = re.compile(r"基线|\bbaseline\b", re.I)
 _SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:previous|prior|earlier|last\s+run|history)\b", re.I)
 _SUBJECT_REQUIREMENT = re.compile(r"需求|目标|阈值|要求|限值|上限|预期|\b(?:target|requirement|threshold|limit|expected|goal|sla)\b", re.I)
 _SUBJECT_CURRENT = re.compile(r"本次|当前|实测|实际|\b(?:current|actual|measured|this\s+run)\b", re.I)
-_COMPARISON_INTRO = re.compile(r"(?:对比|相比|较|比|compared\s+(?:with|to)|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)", re.I)
+_COMPARISON_INTRO = re.compile(
+    r"(?:对比|相比|较|比|compared\s+(?:with|to)|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)"
+    r"(?=\s*[,，]|\s+(?:整体|总体|全部请求|所有请求|全局|本次|当前|实测|实际|overall|current|actual|measured|this\s+run)\b)",
+    re.I,
+)
 
 
 def _detect_subject(text: str) -> Optional[str]:
-    """Identify the comparison subject ('baseline'|'previous'|'requirement') owning a phrase, or None."""
+    """Identify the comparison subject ('baseline'|'previous'|'requirement') owning a phrase, or None for current."""
     if not text:
         return None
-    # Strip introductory comparison phrases like "Compared with the baseline" that do not own a following claim.
+    # Strip introductory comparison phrases like "Compared with the baseline, ..." that qualify a current claim,
+    # while preserving "vs baseline P95 500 ms" where "baseline" introduces another measurement.
     cleaned = _COMPARISON_INTRO.sub("", text)
     hits: list[tuple[int, str]] = []
-    for pat, subj in ((_SUBJECT_BASELINE, "baseline"), (_SUBJECT_PREVIOUS, "previous"), (_SUBJECT_REQUIREMENT, "requirement")):
+    for pat, subj in (
+        (_SUBJECT_BASELINE, "baseline"),
+        (_SUBJECT_PREVIOUS, "previous"),
+        (_SUBJECT_REQUIREMENT, "requirement"),
+        (_SUBJECT_CURRENT, "current"),
+    ):
         for m in pat.finditer(cleaned):
             hits.append((m.end(), subj))
     if not hits:
         return None
     hits.sort(key=lambda item: item[0])
-    return hits[-1][1]
+    latest = hits[-1][1]
+    return None if latest == "current" else latest
 
 
 @dataclass
@@ -156,6 +169,7 @@ class MetricClaimExtractor:
         r"^\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)?\s*$",
         re.I,
     )
+
     _DECLARED_UNIT_RE = re.compile(
         r"\s*\((ms|毫秒|seconds?|s|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)\)\s*$",
         re.I,
@@ -489,9 +503,14 @@ class FactValidator:
                 continue
 
             before, clause = self._clause(analysis_text, span)
-            after_in_clause = clause[len(before) + (span.end - span.start):]
+            clause_end = span.start - len(before) + len(clause)
+            next_span_start = min((other.start for other in spans if other.start >= span.end), default=clause_end)
+            after_in_clause = analysis_text[span.end:min(clause_end, next_span_start)]
             after_seg_end = _SEGMENT_END.search(after_in_clause)
             after_segment = after_in_clause[:after_seg_end.start()] if after_seg_end else after_in_clause
+            conj_end = _AFTER_CONJUNCTION.search(after_segment)
+            if conj_end:
+                after_segment = after_segment[:conj_end.start()]
             label = self._named_label(fact, before)
             segment = before[max((m.end() for m in _SEGMENT_END.finditer(before)), default=0):]
             listed = label is not None and self._named_label(fact, segment) is None
@@ -520,7 +539,13 @@ class FactValidator:
             elif span.table_subject == "current":
                 comparison_subject = None
             else:
-                comparison_subject = _detect_subject(segment) or _detect_subject(after_segment)
+                subj_before = segment
+                subj_after = after_segment
+                if label:
+                    label_pat = re.compile(re.escape(label), re.I)
+                    subj_before = label_pat.sub("", subj_before)
+                    subj_after = label_pat.sub("", subj_after)
+                comparison_subject = _detect_subject(subj_before) or _detect_subject(subj_after)
                 if comparison_subject is not None:
                     strict_comparison = True
 
