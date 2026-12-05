@@ -251,6 +251,24 @@ def _drop_unused_plan_storage(connection):
                 logger.info("Unused column test_plans.jmx_content kept: %s", error)
 
 
+class ApprovalTicketRow(Base):
+    """Persisted approval tickets for headless and remote MCP tool invocations."""
+    __tablename__ = "approval_tickets"
+
+    ticket_id = Column(String(64), primary_key=True)
+    tool_name = Column(String(128), nullable=False)
+    arguments_json = Column(Text, nullable=False)
+    details_json = Column(Text, nullable=True)
+    request_hash = Column(String(64), nullable=False, index=True)
+    source = Column(String(32), nullable=False, default="mcp")
+    project = Column(String(256), nullable=True)
+    status = Column(String(32), nullable=False, default="pending", index=True)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    expires_at = Column(DateTime, nullable=False)
+    decided_at = Column(DateTime, nullable=True)
+
+
 MIGRATIONS = (
     (1, "drop the tables of the multi-user, scheduling and cross-process versions", _drop_multi_user_tables),
     (2, "drop the unused environments table and test_plans.jmx_content", _drop_unused_plan_storage),

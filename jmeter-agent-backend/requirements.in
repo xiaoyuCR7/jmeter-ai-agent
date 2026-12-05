@@ -11,3 +11,4 @@ sqlalchemy[asyncio]==2.0.36
 aiosqlite==0.20.0
 python-multipart==0.0.31
 jsonschema==4.25.1
+pyyaml==6.0.3
