@@ -219,7 +219,8 @@ class MetricClaimExtractor:
                 return ("previous", declared_unit, is_overall)
             if _SUBJECT_REQUIREMENT.search(primary):
                 return ("requirement", declared_unit, is_overall)
-            if re.search(r"^(?:value|数值|值|实测值?)$|\b(?:actual|measured)\b|实测|实际", primary, re.I):
+            role_only = _OVERALL.sub("", primary).strip()
+            if re.match(r"^(?:value|actual|measured|数值|值|实测值?|实际值?)$", role_only, re.I):
                 return ("current", declared_unit, is_overall)
             return None
 
@@ -518,6 +519,10 @@ class FactValidator:
             segment = before[seg_rel_start:]
             own_before_start = max(clause_start + seg_rel_start, prev_span_end)
             own_before = analysis_text[own_before_start:span.start]
+            if prev_span_end > clause_start + seg_rel_start:
+                conj_matches = list(_AFTER_CONJUNCTION.finditer(own_before))
+                if conj_matches:
+                    own_before = own_before[conj_matches[-1].end():]
             listed = label is not None and self._named_label(fact, segment) is None
             explicit_overall = bool(_OVERALL.search(before)) or span.table_overall
 
@@ -531,12 +536,10 @@ class FactValidator:
                 comparison_subject = None
             else:
                 subj_own_before = own_before
-                subj_before = segment
                 subj_after = after_segment
                 if label:
                     label_pat = re.compile(re.escape(label), re.I)
                     subj_own_before = label_pat.sub("", subj_own_before)
-                    subj_before = label_pat.sub("", subj_before)
                     subj_after = label_pat.sub("", subj_after)
                 own_before_subj = _detect_subject(subj_own_before)
                 if own_before_subj == "current":
@@ -549,11 +552,6 @@ class FactValidator:
                     if after_subj in ("baseline", "previous", "requirement"):
                         comparison_subject = after_subj
                         strict_comparison = True
-                    else:
-                        seg_before_subj = _detect_subject(subj_before)
-                        if seg_before_subj in ("baseline", "previous", "requirement"):
-                            comparison_subject = seg_before_subj
-                            strict_comparison = True
 
             if label is not None and listed:
                 scope = label

@@ -461,7 +461,8 @@ async def test_verify_report_claims_uses_real_evidence_schema_and_table_units(tm
         },
     )
     try:
-        with patch.object(fact_ledger, "load", AsyncMock(return_value=fact)),              patch("app.services.evidence.build_evidence", AsyncMock(return_value=fake_evidence)):
+        with patch.object(fact_ledger, "load", AsyncMock(return_value=fact)), \
+             patch("app.services.evidence.build_evidence", AsyncMock(return_value=fake_evidence)):
             res = await verify_report_claims(
                 exec_id,
                 "Baseline P95 is 500 ms, requirement P95 is 200 ms, overall P95 is 120 ms.",
@@ -547,7 +548,6 @@ async def test_verify_report_claims_subject_scope_and_header_edge_cases(tmp_path
     assert res_missing.mismatches[0]["actual"] is None
 
     store.executions.pop(exec_id, None)
-
 
 
 def test_validator_subject_reset_suffix_boundary_and_label_exclusion():
@@ -796,3 +796,53 @@ def test_fact_validator_earlier_current_does_not_override_later_baseline_suffix(
     assert len(res_wrong.claims) == 2
     assert len(res_wrong.mismatches) == 1
     assert res_wrong.mismatches[0]["metric"] == "p99"
+
+
+def test_fact_validator_preceding_suffix_and_auxiliary_actual_threads_header():
+    """Preceding claim's suffix must not leak as next claim's prefix, and 'Actual Threads' is skipped."""
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.ai.memory.fact_ledger import FactSheet
+
+    fact = FactSheet(
+        execution_id="exec-r6",
+        test_plan_id="plan-1",
+        total_requests=1000,
+        error_rate=0.0,
+        avg_response_time=45.0,
+        throughput=120.0,
+        percentiles={"p95": 110.0, "p99": 200.0},
+        per_label={},
+    )
+    comp = {
+        "baseline": {"overall": {"p95": [500.0], "p99": [900.0]}, "labels": {}},
+        "previous": {"overall": {"p99": [350.0]}, "labels": {}},
+    }
+    validator = FactValidator()
+
+    # Preceding claim's "in the baseline" suffix does not leak into P99 (current 200 ms)
+    res_cur = validator.validate(
+        "P95 was 500 ms in the baseline and P99 is 200 ms.",
+        fact,
+        extra_values=comp,
+    )
+    assert res_cur.is_valid is True
+    assert len(res_cur.claims) == 2
+
+    # Explicit prefix "and previous P99" still works
+    res_prev = validator.validate(
+        "P95 was 500 ms in the baseline and previous P99 was 350 ms.",
+        fact,
+        extra_values=comp,
+    )
+    assert res_prev.is_valid is True
+    assert len(res_prev.claims) == 2
+
+    # Auxiliary column "Actual Threads" is ignored while "Actual (ms)" is checked
+    table = (
+        "| Metric | Actual (ms) | Actual Threads |\n"
+        "| --- | --- | --- |\n"
+        "| P95 | 110 | 50 |\n"
+    )
+    res_tbl = validator.validate(table, fact, extra_values=comp)
+    assert res_tbl.is_valid is True
+    assert len(res_tbl.claims) == 1
