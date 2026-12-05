@@ -381,6 +381,28 @@ def _inspect_plan_context(
             if jmx_duration is not None:
                 ctx.duration_seconds = max(ctx.duration_seconds or 0, jmx_duration)
 
+    if tool_name == "execute_distributed":
+        raw_engines = arguments.get("remote_engines")
+        engine_list: list[str] = []
+        if isinstance(raw_engines, str) and raw_engines.strip():
+            engine_list = [e.strip() for e in raw_engines.split(",") if e.strip()]
+        else:
+            try:
+                from app.services.jmeter.distributed_executor import dist_executor
+
+                engine_list = list(dist_executor.get_engines() or [])
+            except Exception:
+                ctx.has_unresolved_host = True
+        if not engine_list:
+            ctx.has_unresolved_host = True
+        for engine in engine_list:
+            worker_host = _normalize_host(engine)
+            if worker_host:
+                if worker_host not in ctx.hosts:
+                    ctx.hosts.append(worker_host)
+            else:
+                ctx.has_unresolved_host = True
+
     return ctx
 
 

@@ -316,3 +316,43 @@ auto_approve_tools:
     d_threads = evaluator.evaluate("execute_test", {"jmx_path": str(var_threads_jmx)})
     assert d_threads.action == "require_approval"
     assert d_threads.matched_rule == "threads_exceed_budget"
+
+
+def test_execute_distributed_checks_remote_worker_hosts(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(tmp_path))
+    jmx_path = _write_real_jmx(
+        tmp_path,
+        "dist.jmx",
+        "https://api.staging.internal/health",
+        users=20,
+        duration=30,
+    )
+    p = _write_policy(
+        tmp_path,
+        """
+auto_approve_tools:
+  - execute_distributed
+allowed_hosts:
+  - "*.staging.internal"
+denied_hosts:
+  - "*.prod.internal"
+max_threads: 100
+max_duration_seconds: 300
+""",
+    )
+    evaluator = load_policy(p)
+
+    # Disallowed remote worker must fail-closed even though JMX target host is allowed.
+    d_bad_worker = evaluator.evaluate(
+        "execute_distributed",
+        {"jmx_path": str(jmx_path), "remote_engines": "evil-worker.external:1099"},
+    )
+    assert d_bad_worker.action == "require_approval"
+    assert "allowed_hosts" in d_bad_worker.reason
+
+    # Allowed remote worker + allowed JMX target host may auto-approve.
+    d_good_worker = evaluator.evaluate(
+        "execute_distributed",
+        {"jmx_path": str(jmx_path), "remote_engines": "worker1.staging.internal:1099"},
+    )
+    assert d_good_worker.action == "auto_approve"
