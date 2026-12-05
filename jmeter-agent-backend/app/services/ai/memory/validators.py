@@ -111,7 +111,139 @@ class MetricClaimExtractor:
                     unit=unit,
                     context=text[max(0, match.start() - 20):match.end() + 20],
                 ), match.start(), match.end()))
+        existing_ranges = [(s.start, s.end) for s in spans]
+        for tspan in self._table_spans(text, code, existing_ranges):
+            spans.append(tspan)
         return sorted(spans, key=lambda span: span.start)
+
+    _TABLE_METRIC_CELLS = (
+        (re.compile(r"^(?:p99(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p99", "ms"),
+        (re.compile(r"^(?:p95(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p95", "ms"),
+        (re.compile(r"^(?:p90(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p90", "ms"),
+        (re.compile(r"^(?:(?:p50|median)(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p50", "ms"),
+        (re.compile(r"^(?:平均(?:响应时间|延迟|耗时)|(?:average|avg|mean)\s*(?:response\s*times?|latency))$", re.I), "avg_response_time", "ms"),
+        (re.compile(r"^(?:最大(?:响应时间|延迟|耗时)|(?:max|maximum|peak)\s*(?:response\s*times?|latency))$", re.I), "max_response_time", "ms"),
+        (re.compile(r"^(?:吞吐量?|throughput|tps|rps)$", re.I), "throughput", "req/s"),
+        (re.compile(r"^(?:错误率|(?:error|failure)\s*rate)$", re.I), "error_rate", "%"),
+        (re.compile(r"^(?:总请求数?|total\s*(?:of\s*)?requests)$", re.I), "total_requests", ""),
+    )
+    _TABLE_SEP_ROW = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+    _CELL_VALUE_RE = re.compile(
+        r"^\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)?\s*$",
+        re.I,
+    )
+
+    def _match_table_metric_name(self, cell_text: str):
+        cleaned = re.sub(r"[*_`]", "", cell_text).strip()
+        cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip()
+        for pat, canonical, default_unit in self._TABLE_METRIC_CELLS:
+            if pat.match(cleaned):
+                return canonical, default_unit
+        return None
+
+    def _table_spans(self, text: str, code: list[tuple[int, int]], existing_ranges: list[tuple[int, int]]) -> list[_Span]:
+        """Extract metric claims from same-row Markdown table cells without crossing newlines."""
+        spans: list[_Span] = []
+        col_headers: dict[int, tuple[str, str]] = {}
+        pending_headers: dict[int, tuple[str, str]] | None = None
+        offset = 0
+
+        def _overlaps(start: int, end: int) -> bool:
+            return any(not (end <= s or start >= e) for s, e in existing_ranges)
+
+        for line in text.splitlines(keepends=True):
+            line_start = offset
+            offset += len(line)
+            stripped = line.strip()
+            if "|" not in stripped:
+                col_headers = {}
+                pending_headers = None
+                continue
+            if self._TABLE_SEP_ROW.match(stripped):
+                if pending_headers is not None:
+                    col_headers = pending_headers
+                pending_headers = None
+                continue
+
+            # Split row into (cell_text, cell_start, cell_end)
+            cells: list[tuple[str, int, int]] = []
+            parts = line.rstrip("\r\n").split("|")
+            cursor = line_start
+            raw_cells = []
+            for part in parts:
+                raw_cells.append((part, cursor, cursor + len(part)))
+                cursor += len(part) + 1
+            if raw_cells and not raw_cells[0][0].strip():
+                raw_cells = raw_cells[1:]
+            if raw_cells and not raw_cells[-1][0].strip():
+                raw_cells = raw_cells[:-1]
+            cells = raw_cells
+
+            # Check if this row looks like a header row defining metric columns
+            header_map: dict[int, tuple[str, str]] = {}
+            for idx, (cell_text, _, _) in enumerate(cells):
+                matched = self._match_table_metric_name(cell_text)
+                if matched:
+                    header_map[idx] = matched
+
+            # Key-value row: | Metric | Value | (same row, metric in col i, value in col i+1)
+            row_emitted_cols: set[int] = set()
+            for idx in range(len(cells) - 1):
+                matched = self._match_table_metric_name(cells[idx][0])
+                if not matched:
+                    continue
+                val_text, val_start, val_end = cells[idx + 1]
+                cleaned_val = re.sub(r"[*_]", "", val_text).strip()
+                m = self._CELL_VALUE_RE.match(cleaned_val)
+                if not m:
+                    continue
+                if any(s <= val_start < e for s, e in code) or _overlaps(cells[idx][1], val_end):
+                    continue
+                canonical, default_unit = matched
+                value = float(m.group(1))
+                unit = self._normalize_unit(m.group(2)) if m.group(2) else default_unit
+                if unit == "s" and canonical in RESPONSE_TIME_METRICS:
+                    value *= 1000
+                    unit = "ms"
+                span_start, span_end = cells[idx][1], val_end
+                existing_ranges.append((span_start, span_end))
+                row_emitted_cols.add(idx + 1)
+                spans.append(_Span(MetricClaim(
+                    metric_name=canonical,
+                    claimed_value=value,
+                    unit=unit,
+                    context=text[max(0, span_start - 10):min(len(text), span_end + 10)],
+                ), span_start, span_end))
+
+            # Columnar data row: header defined metric columns above a separator row
+            if col_headers:
+                for col_idx, (canonical, default_unit) in col_headers.items():
+                    if col_idx in row_emitted_cols or col_idx >= len(cells):
+                        continue
+                    val_text, val_start, val_end = cells[col_idx]
+                    cleaned_val = re.sub(r"[*_]", "", val_text).strip()
+                    m = self._CELL_VALUE_RE.match(cleaned_val)
+                    if not m:
+                        continue
+                    if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
+                        continue
+                    value = float(m.group(1))
+                    unit = self._normalize_unit(m.group(2)) if m.group(2) else default_unit
+                    if unit == "s" and canonical in RESPONSE_TIME_METRICS:
+                        value *= 1000
+                        unit = "ms"
+                    existing_ranges.append((val_start, val_end))
+                    spans.append(_Span(MetricClaim(
+                        metric_name=canonical,
+                        claimed_value=value,
+                        unit=unit,
+                        context=text[max(0, line_start):min(len(text), val_end + 10)],
+                    ), val_start, val_end))
+
+            # If this row had metric header names and no key-value numbers were emitted, stage as pending header
+            pending_headers = header_map if (header_map and not row_emitted_cols) else None
+
+        return spans
 
     @staticmethod
     def _normalize_unit(unit_str: str) -> str:
@@ -234,12 +366,18 @@ class FactValidator:
         return best if best_at >= 0 else None
 
     def validate(self, analysis_text: str, fact: FactSheet,
-                 extra_values: Iterable[float] = ()) -> ValidationResult:
+                 extra_values: Iterable[float] | dict[str, Iterable[float]] = ()) -> ValidationResult:
         """Validate all numeric claims in analysis_text against fact.
 
         ``extra_values`` are measurements of other runs or requirement limits the text may quote.
+        May be a flat iterable (legacy) or a dict keyed by canonical metric name.
         """
-        extra_values = list(extra_values)
+        extra_by_metric: dict[str, list[float]] | None = None
+        if isinstance(extra_values, dict):
+            extra_by_metric = {k: list(v) for k, v in extra_values.items()}
+            flat_extra: list[float] = []
+        else:
+            flat_extra = list(extra_values)
         spans = self.extractor.spans(analysis_text)
         mismatches = []
         missing_fields = []
@@ -272,8 +410,19 @@ class FactValidator:
             else:
                 unbound += 1
                 scope, known = "", [actual, *self._also_measured(fact, claim.metric_name)]
-            if _COMPARISON.search(clause):
-                known += extra_values
+            # Only accept baseline/previous/target extra values when the claim's own local segment
+            # attributes the value to that comparison subject (not when a comparison clause merely
+            # introduces a current-run overall claim like "Compared with the baseline, overall P95 is 500 ms").
+            comp_matches = list(_COMPARISON.finditer(segment))
+            overall_matches = list(_OVERALL.finditer(segment))
+            attributed_to_comparison = bool(comp_matches) and (
+                not overall_matches or comp_matches[-1].start() > overall_matches[-1].start()
+            )
+            if attributed_to_comparison:
+                if extra_by_metric is not None:
+                    known += extra_by_metric.get(claim.metric_name, [])
+                else:
+                    known += flat_extra
             if not any(self._matches(
                 claimed=claim.claimed_value,
                 actual=value,

@@ -99,6 +99,9 @@ def trial_copy(content: bytes) -> bytes:
         # each request runs once whatever came before, so one trial shows every one that fails.
         elif element.tag == 'ResultAction':
             element.set('enabled', 'false')
+        elif element.tag == 'LoopController':
+            _set(element, 'stringProp', 'LoopController.loops', '1')
+            _set(element, 'boolProp', 'LoopController.continue_forever', 'false')
         elif _is_group(element):
             _set(element, 'stringProp', 'ThreadGroup.on_sample_error', 'continue')
         # Every request once: a share of iterations, or one child picked at random, would skip some.

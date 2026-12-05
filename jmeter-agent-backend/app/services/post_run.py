@@ -358,6 +358,8 @@ def _has_usable_llm_config(ai_model=None) -> bool:
     from app.services.ai.providers import AZURE_OPENAI, needs_key
 
     configs = get_all_model_configs()
+    if not isinstance(configs, list):
+        return False
     config_map = {c["id"]: c for c in configs if isinstance(c, dict) and c.get("id")}
     model = ai_model or settings.DEFAULT_AI_MODEL
     cfg = config_map.get(model)
@@ -366,7 +368,10 @@ def _has_usable_llm_config(ai_model=None) -> bool:
     if not cfg or not cfg.get("enabled", True):
         return False
     api_key = resolve_api_key(cfg.get("api_key"))
-    if not api_key and needs_key(cfg):
+    try:
+        if not api_key and needs_key(cfg):
+            return False
+    except ValueError:
         return False
     if cfg.get("adapter_type") == AZURE_OPENAI and not cfg.get("api_base"):
         return False

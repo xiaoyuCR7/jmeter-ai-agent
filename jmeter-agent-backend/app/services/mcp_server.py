@@ -258,23 +258,34 @@ class MCPServer:
         tasks = list(session.pending.values())
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        session.pending.clear()
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            session.pending.clear()
+            session.seen_ids.clear()
+            while not session.queue.empty():
+                session.queue.get_nowait()
 
-    def receive_session_message(self, session: MCPSession, raw_body: str):
-        """Queue one JSON-RPC message on a legacy SSE session; replies go through the stream."""
+    def submit(self, session: MCPSession, raw_body):
+        """Accept work without awaiting a tool. Only the owning SSE stream gets replies."""
+        if session.closed:
+            raise MCPTransportError(404, "MCP session not found")
         body, error = self._parse_request(raw_body)
         if body is not None and "id" not in body:
-            method = body["method"]
+            method, params = body["method"], body.get("params", {})
             if method == "notifications/initialized" and session.phase == "initialized":
                 session.phase = "ready"
             elif method == "notifications/cancelled":
-                request_id = body.get("params", {}).get("requestId")
-                task = session.pending.get(request_id) if type(request_id) in (str, int) else None
-                if task:
-                    task.cancel()
+                req_id = params.get("requestId")
+                if type(req_id) in (str, int) and session.phase != "initializing":
+                    task = session.pending.get(req_id)
+                    if task:
+                        task.cancel()
             return
+        if body is None and error is None:
+            return
+        # Reserve a response slot for every pending request, so no result is dropped.
         if (session.queue.qsize() + len(session.pending) >= self.RESPONSE_QUEUE_SIZE
                 or len(session.pending) >= self.MAX_PENDING_REQUESTS):
             raise MCPTransportError(429, "MCP session busy; consume responses before retrying")

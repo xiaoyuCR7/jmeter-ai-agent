@@ -290,3 +290,96 @@ async def test_trial_run_plan_mcp_registration_and_execution(tmp_path, monkeypat
     finally:
         store.test_plans.pop(plan.id, None)
         store.projects.pop("proj_s1", None)
+
+
+@pytest.mark.asyncio
+async def test_has_usable_llm_config_handles_non_list_and_malformed_api_base(monkeypatch):
+    monkeypatch.setattr("app.core.config.get_all_model_configs", lambda: None)
+    assert _has_usable_llm_config() is False
+
+    monkeypatch.setattr(
+        "app.core.config.get_all_model_configs",
+        lambda: [{"id": "bad", "model": "bad", "adapter_type": "openai_compatible", "api_base": "http://[::1", "enabled": True}],
+    )
+    monkeypatch.setattr("app.core.config.resolve_api_key", lambda key: "")
+    assert _has_usable_llm_config("bad") is False
+
+
+def test_trial_copy_bounds_nested_loop_controllers():
+    from app.services.trial_run import trial_copy
+    import xml.etree.ElementTree as ET
+
+    xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2">
+  <hashTree>
+    <TestPlan testname="P" enabled="true"/>
+    <hashTree>
+      <ThreadGroup testname="TG" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">50</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="LoopController">
+          <boolProp name="LoopController.continue_forever">false</boolProp>
+          <stringProp name="LoopController.loops">10</stringProp>
+        </elementProp>
+      </ThreadGroup>
+      <hashTree>
+        <LoopController testname="NestedForever" enabled="true">
+          <boolProp name="LoopController.continue_forever">true</boolProp>
+          <stringProp name="LoopController.loops">-1</stringProp>
+        </LoopController>
+        <hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>"""
+    out = trial_copy(xml)
+    root = ET.fromstring(out)
+    nested = root.find(".//LoopController[@testname='NestedForever']")
+    assert nested is not None
+    props = {child.get("name"): child.text for child in nested}
+    assert props["LoopController.loops"] == "1"
+    assert props["LoopController.continue_forever"] == "false"
+
+
+@pytest.mark.asyncio
+async def test_verify_report_claims_catches_markdown_tables_and_baseline_confusion(tmp_path):
+    from app.services.ai.memory.validators import FactValidator
+
+    exec_id = "exec_verify_02"
+    report_dir = tmp_path / "reports" / exec_id
+    report_dir.mkdir(parents=True)
+    jtl_path = report_dir / "result.jtl"
+    jtl_path.write_text("timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success\n", encoding="utf-8")
+
+    summary = _make_summary()
+    fact = fact_ledger.compute_from_summary(
+        summary=summary, execution_id=exec_id, jtl_path=str(jtl_path), module="plan_verify", version="v1"
+    )
+
+    # 1. Markdown key-value table with wrong P95 must be caught
+    md_kv = "| Metric | Value |\n| --- | --- |\n| P95 | 999 ms |\n| Throughput | 82.5 req/s |"
+    res_kv = FactValidator().validate(md_kv, fact)
+    assert res_kv.is_valid is False
+    assert len(res_kv.claims) == 2
+    assert any(m["metric"] == "p95" and m["claimed"] == 999.0 for m in res_kv.mismatches)
+
+    # 2. Markdown columnar table with wrong P95 must be caught
+    md_col = "| Endpoint | P95 | Throughput |\n| --- | --- | --- |\n| GET /api | 999 ms | 82.5 req/s |"
+    res_col = FactValidator().validate(md_col, fact)
+    assert res_col.is_valid is False
+    assert any(m["metric"] == "p95" and m["claimed"] == 999.0 for m in res_col.mismatches)
+
+    # 3. Current-run overall claim in a comparison sentence must NOT be validated by baseline 500ms
+    wrong_current = "Compared with the baseline, overall P95 is 500 ms."
+    res_wrong = FactValidator().validate(wrong_current, fact, extra_values={"p95": [500.0]})
+    assert res_wrong.is_valid is False
+    assert any(m["metric"] == "p95" and m["claimed"] == 500.0 for m in res_wrong.mismatches)
+
+    # 4. Explicitly attributed baseline claim IS accepted when metric matches
+    good_baseline = "Baseline P95 is 500 ms, overall P95 is 120 ms."
+    res_good = FactValidator().validate(good_baseline, fact, extra_values={"p95": [500.0]})
+    assert res_good.is_valid is True
+
+    # 5. Cross-metric baseline value (throughput=500) must NOT validate baseline P95=500ms
+    cross_metric = "Baseline P95 is 500 ms, overall P95 is 120 ms."
+    res_cross = FactValidator().validate(cross_metric, fact, extra_values={"throughput": [500.0]})
+    assert res_cross.is_valid is False

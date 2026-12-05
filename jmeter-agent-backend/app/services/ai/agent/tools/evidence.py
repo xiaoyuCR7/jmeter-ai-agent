@@ -46,7 +46,6 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
     import os
     from app.services.ai.memory import fact_ledger
     from app.services.ai.memory.validators import FactValidator
-    from app.services.post_run import analysis_evidence
     from app.services.storage import store
 
     validate_id(execution_id)
@@ -69,11 +68,27 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
             test_type=config.get('test_type', ''),
         )
 
-    extra_values = []
+    extra_by_metric: dict[str, list[float]] = {}
     if execution is not None and execution.summary and execution.summary.total_requests:
-        _, _, extra_values = await analysis_evidence(execution)
+        from app.services.evidence import build_evidence
+        try:
+            evidence = await build_evidence(execution, execution.summary)
+            for item in evidence.requirements.items:
+                extra_by_metric.setdefault(item.metric, []).append(item.threshold)
+            for comp in (evidence.baseline, evidence.previous_run):
+                if not comp or not comp.available:
+                    continue
+                for m_name, delta in (comp.overall or {}).items():
+                    if delta.baseline is not None:
+                        extra_by_metric.setdefault(m_name, []).append(delta.baseline)
+                for row in comp.transactions or []:
+                    for m_name, delta in (row.metrics or {}).items():
+                        if delta.baseline is not None:
+                            extra_by_metric.setdefault(m_name, []).append(delta.baseline)
+        except Exception:
+            pass
 
-    result = FactValidator().validate(report_text, fact, extra_values=extra_values)
+    result = FactValidator().validate(report_text, fact, extra_values=extra_by_metric)
     mismatches = [
         {
             'metric_name': m.get('metric'),
