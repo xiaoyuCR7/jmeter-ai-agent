@@ -16,6 +16,7 @@ logo
 **/reports
 **/backups
 **/test_data
+**/capacity_searches
 **/*.db
 **/*.db-wal
 **/*.db-shm
