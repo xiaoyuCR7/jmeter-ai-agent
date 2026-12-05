@@ -742,3 +742,51 @@ async def test_consume_ticket_blocks_newly_denied_host(tmp_path, monkeypatch):
     )
     assert outcome.status == "denied"
     assert "denied_hosts" in outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_execution_lifecycle_blocks_denied_host_at_launch_after_queue_wait(tmp_path, monkeypatch):
+    """If a host is added to denied_hosts after prepare/queueing, run must refuse before launching JMeter."""
+    import hashlib
+    from unittest.mock import AsyncMock
+    from app.services import execution_lifecycle as el_mod
+
+    _project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    policy_path = _write_policy(tmp_path, max_threads=100, denied_hosts=["prod.*"])
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    run_dir = Path(settings.REPORTS_DIR) / "exec_launch_deny"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    snap = run_dir / "snapshot.jmx"
+    snap.write_text(MINIMAL_JMX, encoding="utf-8")
+    snap_sha = hashlib.sha256(snap.read_bytes()).hexdigest()
+
+    execution = TestExecutionInfo(
+        id="exec_launch_deny",
+        project_id=plan.project_id,
+        test_plan_id=plan.id,
+        status=TestExecutionStatus.PENDING,
+        jmx_path=str(snap),
+        source_jmx_path=plan.jmx_path,
+        source_sha256=snap_sha,
+        report_dir=str(run_dir),
+        log_path=str(run_dir / "jmeter.log"),
+    )
+
+    # Host is newly denied right before launch (e.g., during queue/resource wait)
+    _write_policy(tmp_path, max_threads=100, denied_hosts=["staging.example.com"])
+
+    fake_executor = SimpleNamespace(execute=AsyncMock())
+    monkeypatch.setattr(el_mod, "persist_execution", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "_persist_owned_state", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "emit", AsyncMock())
+
+    monkeypatch.setitem(store.executions, execution.id, execution)
+    with pytest.raises(ValueError, match="denied_hosts"):
+        await execution_lifecycle.run(
+            execution.id,
+            wait_for_resources=False,
+            executor=fake_executor,
+        )
+    fake_executor.execute.assert_not_awaited()

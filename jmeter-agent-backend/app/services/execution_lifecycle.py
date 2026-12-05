@@ -475,8 +475,21 @@ class ExecutionLifecycle:
                 await persist_execution(execution)
                 await self.emit('finished', execution)
                 return execution
-            if hashlib.sha256(Path(execution.jmx_path).read_bytes()).hexdigest() != execution.source_sha256:
+            snapshot_bytes = Path(execution.jmx_path).read_bytes()
+            if hashlib.sha256(snapshot_bytes).hexdigest() != execution.source_sha256:
                 raise ValueError('Execution snapshot changed after registration')
+            if settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip()):
+                import xml.etree.ElementTree as ET
+                from app.services.policy import _extract_jmx_hosts, _matches_patterns, load_policy
+                evaluator = load_policy(settings.POLICY_FILE)
+                if evaluator.config is not None:
+                    try:
+                        snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
+                    except ET.ParseError:
+                        snap_hosts = []
+                    for host in snap_hosts:
+                        if _matches_patterns(host, evaluator.config.denied_hosts):
+                            raise ValueError(f"Target host '{host}' matches denied_hosts policy")
             execution.status = TestExecutionStatus.RUNNING
             execution.start_time = datetime.now()
             await persist_execution(execution)
