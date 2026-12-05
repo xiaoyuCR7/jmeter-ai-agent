@@ -24,9 +24,11 @@ async def _with_script_approval(run, tool_name: str, jmx_path: str, *args, **kwa
 
     Approving the tool call alone does not show what the plan does, so the user is asked
     again with the list. The approval covers exactly the bytes that were listed; the model
-    can never grant it itself.
+    can never grant it itself. In headless/policy mode, unapproved script or production runs
+    fail fast instead of blocking on a 120-second local UI confirmation dialog.
     """
     from app.services.confirmations import approved_details, confirmations
+    headless_or_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
     for _ in range(3):  # Scripts, then a production environment: each asked once.
         try:
             return await run(jmx_path, *args, **kwargs)
@@ -34,16 +36,22 @@ async def _with_script_approval(run, tool_name: str, jmx_path: str, *args, **kwa
             shown = approved_details.get() or {}
             # The call's own confirmation listed these scripts for these exact bytes: that was the approval.
             if shown.get('plan_sha256') != error.sha256:
+                if headless_or_policy:
+                    raise ValueError(f'{error} Explicit approval ticket is required in headless/policy mode.') from error
                 decision = await confirmations.ask(tool_name, {'jmx_path': jmx_path},
                                                    {'runs_scripts_on_this_machine': error.findings})
                 if decision != 'approved':
                     raise ValueError(f'{error} {_UNAPPROVED[decision]}') from error
             kwargs['approved_sha256'] = error.sha256
         except ProductionRunNeedsConfirmation as error:
-            decision = await confirmations.ask(tool_name, {'jmx_path': jmx_path}, {
-                'production_environment': error.environment, 'base_url': error.base_url, 'threads': error.threads})
-            if decision != 'approved':
-                raise ValueError(f'{error} {_UNAPPROVED[decision]}') from error
+            shown = approved_details.get() or {}
+            if shown.get('production_approved') is not True:
+                if headless_or_policy:
+                    raise ValueError(f'{error} Explicit approval ticket is required in headless/policy mode.') from error
+                decision = await confirmations.ask(tool_name, {'jmx_path': jmx_path}, {
+                    'production_environment': error.environment, 'base_url': error.base_url, 'threads': error.threads})
+                if decision != 'approved':
+                    raise ValueError(f'{error} {_UNAPPROVED[decision]}') from error
             kwargs['confirm_production'] = True
     return await run(jmx_path, *args, **kwargs)
 
