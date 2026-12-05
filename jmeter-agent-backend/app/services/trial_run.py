@@ -245,7 +245,12 @@ def _public(samples: list[dict]) -> list[dict]:
 
 # ── Running it ──────────────────────────────────────────────
 
-async def run(plan, approved_sha256: Optional[str] = None, confirm_production: bool = False) -> dict:
+async def run(
+    plan,
+    approved_sha256: Optional[str] = None,
+    confirm_production: bool = False,
+    expected_env_fingerprint: Optional[dict] = None,
+) -> dict:
     from app.services.execution_lifecycle import active_environment, check_environment_limits
     from app.services.jmeter.executor import get_executor
     from app.services.storage import store
@@ -259,7 +264,17 @@ async def run(plan, approved_sha256: Optional[str] = None, confirm_production: b
             raise ScriptApprovalRequired(findings, digest)
     run_content = trial_copy(content)
     project = store.get_project(plan.project_id)
-    _, active = active_environment(project)
+    env_id, active = active_environment(project)
+    if expected_env_fingerprint is not None:
+        live_env_fp = (
+            {'id': env_id, 'kind': active.kind, 'base_url': active.base_url or ''}
+            if active is not None
+            else None
+        )
+        if live_env_fp != expected_env_fingerprint:
+            raise ValueError(
+                'Active project environment changed after approval; re-approval is required.'
+            )
     secrets: list[str] = []
     if active is not None:
         revealed = active.revealed()

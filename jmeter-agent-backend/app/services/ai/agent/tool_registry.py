@@ -174,18 +174,34 @@ class ToolRegistry:
                     merged = dict(details) if isinstance(details, dict) else {}
                     if outcome.plan_sha256:
                         merged['plan_sha256'] = outcome.plan_sha256
-                    merged['production_approved'] = True
+                    merged['via_ticket'] = True
+                    if outcome.env_fingerprint is not None:
+                        merged['env_fingerprint'] = outcome.env_fingerprint
+                        if outcome.env_fingerprint.get('kind') == 'production':
+                            merged['production_approved'] = True
                     approved_details.set(merged)
                 elif outcome.allow_scripts_without_approval:
                     merged = dict(details) if isinstance(details, dict) else {}
                     if outcome.plan_sha256:
                         merged['plan_sha256'] = outcome.plan_sha256
+                    if outcome.env_fingerprint is not None:
+                        merged['env_fingerprint'] = outcome.env_fingerprint
                     approved_details.set(merged)
                 elif not use_policy:
-                    approved_details.set(details)
+                    if outcome.env_fingerprint is not None:
+                        merged = dict(details) if isinstance(details, dict) else {}
+                        merged['env_fingerprint'] = outcome.env_fingerprint
+                        approved_details.set(merged)
+                    else:
+                        approved_details.set(details)
                 else:
-                    # Policy auto_approve never silently grants script or production approval.
-                    approved_details.set(None)
+                    # Policy auto_approve never silently grants script or production approval,
+                    # but still binds execution to the approved environment snapshot.
+                    approved_details.set(
+                        {'env_fingerprint': outcome.env_fingerprint}
+                        if outcome.env_fingerprint is not None
+                        else None
+                    )
             result = await tool.handler(**args)
             duration = (time.time() - start) * 1000
 

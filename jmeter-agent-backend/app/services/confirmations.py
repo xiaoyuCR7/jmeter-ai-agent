@@ -47,6 +47,7 @@ class ConfirmationOutcome:
     via_ticket: bool = False
     plan_sha256: str | None = None
     allow_scripts_without_approval: bool = False
+    env_fingerprint: dict | None = None
 
 
 def _utc_now_naive() -> datetime:
@@ -68,12 +69,16 @@ def resolve_plan_sha256(arguments: dict, details: dict | None = None) -> str | N
     return None
 
 
+_UNSET = object()
+
+
 def compute_request_hash(
     tool_name: str,
     arguments: dict,
     details: dict | None = None,
     *,
     plan_sha256: str | None = None,
+    env_fingerprint: dict | None | object = _UNSET,
 ) -> str:
     """Canonical SHA-256 fingerprint binding an approval ticket to exact arguments, scripts, and JMX bytes."""
     scripts = None
@@ -81,12 +86,14 @@ def compute_request_hash(
         scripts = details.get('runs_scripts_on_this_machine') or details.get('scripts')
     if plan_sha256 is None:
         plan_sha256 = resolve_plan_sha256(arguments, details)
+    if env_fingerprint is _UNSET:
+        env_fingerprint = resolve_active_environment_fingerprint(arguments)
     payload = {
         'tool': tool_name,
         'arguments': arguments,
         'scripts': scripts,
         'plan_sha256': plan_sha256,
-        'environment': resolve_active_environment_fingerprint(arguments),
+        'environment': env_fingerprint,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
@@ -165,18 +172,21 @@ class ConfirmationManager:
         use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
         if not use_policy:
             decision = await self.ask(tool_name, arguments, details)
-            return ConfirmationOutcome(status=decision)
+            env_fp = resolve_active_environment_fingerprint(arguments) if decision == 'approved' else None
+            return ConfirmationOutcome(status=decision, env_fingerprint=env_fp)
 
         evaluator = load_policy(settings.POLICY_FILE)
         policy_decision = evaluator.evaluate(tool_name, arguments, details)
         if policy_decision.action == 'auto_approve':
             allow_scripts = not evaluator.require_script_approval
+            env_fp = resolve_active_environment_fingerprint(arguments)
             return ConfirmationOutcome(
                 status='approved',
                 reason=policy_decision.reason,
                 via_ticket=False,
                 plan_sha256=resolve_plan_sha256(arguments, details) if allow_scripts else None,
                 allow_scripts_without_approval=allow_scripts,
+                env_fingerprint=env_fp,
             )
         if policy_decision.action == 'deny':
             return ConfirmationOutcome(status='denied', reason=policy_decision.reason)
@@ -234,7 +244,10 @@ class ConfirmationManager:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
         plan_sha256 = resolve_plan_sha256(arguments, details)
-        expected_hash = compute_request_hash(tool_name, arguments, details, plan_sha256=plan_sha256)
+        env_fp = resolve_active_environment_fingerprint(arguments)
+        expected_hash = compute_request_hash(
+            tool_name, arguments, details, plan_sha256=plan_sha256, env_fingerprint=env_fp
+        )
 
         async with get_session_factory()() as session:
             # Atomic conditional UPDATE prevents concurrent double-spend/replay races.
@@ -257,6 +270,7 @@ class ConfirmationManager:
                     ticket_id=ticket_id,
                     via_ticket=True,
                     plan_sha256=plan_sha256,
+                    env_fingerprint=env_fp,
                 )
 
             row = await session.get(ApprovalTicketRow, ticket_id)
