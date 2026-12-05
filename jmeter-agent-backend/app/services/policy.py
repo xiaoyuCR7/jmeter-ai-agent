@@ -29,7 +29,7 @@ class PolicyConfig(BaseModel):
     max_threads: int = Field(default=500, ge=1)
     max_duration_seconds: int = Field(default=3600, ge=1)
     auto_approve_tools: list[str] = Field(
-        default_factory=lambda: ["execute_test", "start_capacity_search", "update_jmx"]
+        default_factory=lambda: ["execute_test", "start_capacity_search", "update_jmx", "trial_run_plan"]
     )
     require_script_approval: bool = True
     ticket_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
@@ -380,6 +380,14 @@ def _inspect_plan_context(
             jmx_duration = load_variants.planned_seconds(effective_content)
             if jmx_duration is not None:
                 ctx.duration_seconds = max(ctx.duration_seconds or 0, jmx_duration)
+
+    # trial_run_plan always runs trial_copy() with 1 thread and 1 iteration (no scheduler/timers),
+    # while still enforcing host blacklists/whitelists, production env, and script approval checks.
+    if tool_name == "trial_run_plan":
+        ctx.threads = 1
+        ctx.has_unresolved_threads = False
+        ctx.duration_seconds = None
+        ctx.has_unbounded_duration = False
 
     if tool_name == "execute_distributed":
         raw_engines = arguments.get("remote_engines")

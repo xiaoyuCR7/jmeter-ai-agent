@@ -352,15 +352,44 @@ def is_capacity_step(execution) -> bool:
     return purpose.get('kind') == 'capacity'
 
 
+def _has_usable_llm_config(ai_model=None) -> bool:
+    """Return True when a configured, enabled AI model has the credentials it needs."""
+    from app.core.config import get_all_model_configs, resolve_api_key
+    from app.services.ai.providers import AZURE_OPENAI, needs_key
+
+    configs = get_all_model_configs()
+    config_map = {c["id"]: c for c in configs if isinstance(c, dict) and c.get("id")}
+    model = ai_model or settings.DEFAULT_AI_MODEL
+    cfg = config_map.get(model)
+    if not cfg and not ai_model:
+        cfg = next((c for c in configs if isinstance(c, dict) and c.get("enabled", True)), None)
+    if not cfg or not cfg.get("enabled", True):
+        return False
+    api_key = resolve_api_key(cfg.get("api_key"))
+    if not api_key and needs_key(cfg):
+        return False
+    if cfg.get("adapter_type") == AZURE_OPENAI and not cfg.get("api_base"):
+        return False
+    return True
+
+
 async def finish_run(execution: TestExecutionInfo, ai_model=None):
     """AUTO_ANALYSIS_ENABLED saves the model calls; the measured history is kept either way.
 
     A capacity step gets no report of its own: the search writes one when it ends, on the step that decided it.
+    In headless Zero-LLM-Key deployments, post-run LLM analysis is skipped cleanly without marking
+    report_status as failed, while deterministic fact recording still runs.
     """
     if execution.status != TestExecutionStatus.COMPLETED or not execution.summary:
         return
     if settings.AUTO_ANALYSIS_ENABLED and not is_capacity_step(execution):
-        await _write_analysis(execution, ai_model)
+        if settings.DEPLOY_MODE == 'headless' and not _has_usable_llm_config(ai_model):
+            logger.info(
+                "Zero-LLM-Key mode skipped backend post-run LLM analysis for %s; external MCP client handles analysis.",
+                execution.id,
+            )
+        else:
+            await _write_analysis(execution, ai_model)
     try:
         await record_facts(execution)
     except Exception as error:

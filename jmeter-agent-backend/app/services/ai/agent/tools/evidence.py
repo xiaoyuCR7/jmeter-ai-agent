@@ -40,6 +40,62 @@ async def save_performance_requirements(project_id: str, requirements: dict) -> 
     return {'project_id': project_id, 'saved': True, 'requirements': saved.model_dump()}
 
 
+async def verify_report_claims(execution_id: str, report_text: str) -> dict:
+    """Verify every numeric metric claim in a draft report against the execution's FactSheet."""
+    import asyncio
+    import os
+    from app.services.ai.memory import fact_ledger
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.post_run import analysis_evidence
+    from app.services.storage import store
+
+    validate_id(execution_id)
+    execution = store.executions.get(execution_id)
+    fact = await fact_ledger.load(execution_id)
+    if fact is None:
+        if execution is None:
+            return {'error': f'Execution not found: {execution_id}'}
+        if not execution.summary or not execution.summary.total_requests:
+            return {'error': 'Execution has no usable parsed report yet'}
+        jtl_path = os.path.join(execution.report_dir or '', 'result.jtl')
+        config = (execution.context_snapshot or {}).get('test_config') or {}
+        fact = await asyncio.to_thread(
+            fact_ledger.compute_from_summary,
+            summary=execution.summary,
+            execution_id=execution.id,
+            jtl_path=jtl_path,
+            module=execution.test_plan_id,
+            version='unknown',
+            test_type=config.get('test_type', ''),
+        )
+
+    extra_values = []
+    if execution is not None and execution.summary and execution.summary.total_requests:
+        _, _, extra_values = await analysis_evidence(execution)
+
+    result = FactValidator().validate(report_text, fact, extra_values=extra_values)
+    mismatches = [
+        {
+            'metric_name': m.get('metric'),
+            'claimed_value': m.get('claimed'),
+            'actual_value': m.get('actual'),
+            'unit': m.get('unit', ''),
+            'scope': m.get('scope', ''),
+            'context': m.get('context', ''),
+        }
+        for m in result.mismatches
+    ]
+    return {
+        'execution_id': execution_id,
+        'valid': result.is_valid,
+        'checked_claims': len(result.claims),
+        'mismatches': mismatches,
+        'missing_fields': result.missing_fields,
+        'unbound_count': result.unbound_claims,
+        'facts_summary': result.corrected_summary,
+    }
+
+
 async def get_execution_evidence(execution_id: str) -> dict:
     from app.services.evidence import build_evidence, format_for_prompt
     from app.services.storage import store
@@ -151,6 +207,21 @@ evidence_tools = [
         }, 'required': ['project_id', 'requirements']},
         handler=save_performance_requirements,
         risk='write',
+    ),
+    Tool(
+        name='verify_report_claims',
+        description=('Verify all numeric performance claims (P50/P90/P95/P99, avg/max latency, TPS, error rate, '
+                     "total requests) in a draft report against the execution's ground-truth FactSheet. "
+                     'Call this before publishing a performance report to guarantee zero hallucinated numbers.'),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'execution_id': {'type': 'string', 'description': 'Finished execution ID to verify claims against'},
+                'report_text': {'type': 'string', 'description': 'Draft performance report or summary text to check'},
+            },
+            'required': ['execution_id', 'report_text'],
+        },
+        handler=verify_report_claims,
     ),
     Tool(
         name='get_execution_evidence',

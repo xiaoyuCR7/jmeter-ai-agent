@@ -1,0 +1,292 @@
+"""Tests for Zero-LLM-Key headless mode and new MCP tools (trial_run_plan, verify_report_claims)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.core.config import settings
+from app.models.schemas import (
+    APIEndpoint,
+    DetailedTestSummary,
+    ProjectInfo,
+    TestConfig as LoadConfig,
+    TestExecutionInfo,
+    TestExecutionStatus,
+    TestPlanInfo,
+)
+from app.services.ai.agent.tools.evidence import verify_report_claims
+from app.services.ai.agent.tools.jmeter import plan_run_preview, trial_run_plan
+from app.services.ai.memory import fact_ledger
+from app.services.jmeter.jmx_generator import JMXGenerator
+from app.services.mcp_server import MCPServer
+from app.services.policy import PolicyConfig, PolicyEvaluator
+from app.services.post_run import _has_usable_llm_config, finish_run
+from app.services.storage import store
+
+
+def _make_summary() -> DetailedTestSummary:
+    return DetailedTestSummary(
+        total_requests=1000,
+        avg_response_time=45.0,
+        min_response_time=10.0,
+        max_response_time=300.0,
+        error_rate=0.5,
+        throughput=82.5,
+        received_bytes_per_sec=10240.0,
+        sent_bytes_per_sec=2048.0,
+        percentiles={"p50": 40.0, "p90": 85.0, "p95": 120.0, "p99": 210.0},
+    )
+
+
+def _create_plan(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    host: str = "staging.example.com",
+    threads: int = 800,
+    with_script: bool = False,
+) -> TestPlanInfo:
+    plans_dir = tmp_path / "test_plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(plans_dir))
+
+    xml_text = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name="GET /health", method="GET", path="/health")],
+        LoadConfig(test_type="baseline", concurrent_users=threads, duration_seconds=30),
+        f"http://{host}",
+    )
+    if with_script:
+        snippet = (
+            '<JSR223PreProcessor guiclass="TestBeanGUI" testclass="JSR223PreProcessor" '
+            'testname="Sign" enabled="true">'
+            '<stringProp name="script">println("hi")</stringProp>'
+            '</JSR223PreProcessor><hashTree/>'
+        )
+        idx = xml_text.rfind("</hashTree>")
+        assert idx > 0
+        xml_text = xml_text[:idx] + snippet + xml_text[idx:]
+
+    plan_id = f"plan_{host.replace('.', '_')}_{threads}"
+    jmx_path = plans_dir / f"{plan_id}.jmx"
+    jmx_path.write_text(xml_text, encoding="utf-8")
+
+    now = datetime.now(timezone.utc)
+    proj = ProjectInfo(id="proj_s1", name="Stage1", created_at=now, updated_at=now)
+    store.projects[proj.id] = proj
+    plan = TestPlanInfo(
+        id=plan_id,
+        project_id=proj.id,
+        name="Checkout Plan",
+        jmx_path=str(jmx_path),
+        test_config=LoadConfig(test_type="baseline", concurrent_users=threads, duration_seconds=30),
+        endpoints_count=1,
+        created_at=now,
+    )
+    store.test_plans[plan.id] = plan
+    return plan
+
+
+# ── 1. Zero-LLM-Key headless graceful skip ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_finish_run_skips_llm_cleanly_in_headless_zero_key_mode(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "AUTO_ANALYSIS_ENABLED", True)
+    monkeypatch.setattr("app.core.config.get_all_model_configs", lambda: [])
+
+    assert _has_usable_llm_config() is False
+
+    execution = TestExecutionInfo(
+        id="exec_zero_llm_1",
+        test_plan_id="plan_1",
+        jmx_path="plan_1.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        summary=_make_summary(),
+    )
+
+    write_mock = AsyncMock()
+    record_mock = AsyncMock()
+    monkeypatch.setattr("app.services.post_run._write_analysis", write_mock)
+    monkeypatch.setattr("app.services.post_run.record_facts", record_mock)
+
+    with caplog.at_level(logging.INFO, logger="app.services.post_run"):
+        await finish_run(execution)
+
+    write_mock.assert_not_awaited()
+    record_mock.assert_awaited_once_with(execution)
+    assert execution.report_status != "failed"
+    assert execution.report_error is None
+    assert "Zero-LLM-Key mode skipped backend post-run LLM analysis" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_finish_run_runs_llm_in_headless_when_key_configured(monkeypatch):
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "AUTO_ANALYSIS_ENABLED", True)
+    monkeypatch.setattr(
+        "app.core.config.get_all_model_configs",
+        lambda: [{"id": "gpt-4o", "model": "gpt-4o", "adapter_type": "openai", "api_key": "sk-test", "enabled": True}],
+    )
+    monkeypatch.setattr("app.core.config.resolve_api_key", lambda key: key or "")
+
+    assert _has_usable_llm_config("gpt-4o") is True
+
+    execution = TestExecutionInfo(
+        id="exec_with_llm_1",
+        test_plan_id="plan_1",
+        jmx_path="plan_1.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        summary=_make_summary(),
+    )
+
+    write_mock = AsyncMock()
+    record_mock = AsyncMock()
+    monkeypatch.setattr("app.services.post_run._write_analysis", write_mock)
+    monkeypatch.setattr("app.services.post_run.record_facts", record_mock)
+
+    await finish_run(execution, ai_model="gpt-4o")
+
+    write_mock.assert_awaited_once_with(execution, "gpt-4o")
+    record_mock.assert_awaited_once_with(execution)
+
+
+def test_dockerfile_sets_auto_analysis_disabled():
+    dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile"
+    content = dockerfile.read_text(encoding="utf-8")
+    assert 'AUTO_ANALYSIS_ENABLED="false"' in content
+
+
+# ── 2. verify_report_claims MCP tool ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_verify_report_claims_catches_hallucination_and_passes_truth(tmp_path):
+    exec_id = "exec_verify_01"
+    report_dir = tmp_path / "reports" / exec_id
+    report_dir.mkdir(parents=True)
+    jtl_path = report_dir / "result.jtl"
+    jtl_path.write_text("timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success\n", encoding="utf-8")
+
+    summary = _make_summary()
+    execution = TestExecutionInfo(
+        id=exec_id,
+        test_plan_id="plan_verify",
+        jmx_path="plan_verify.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        report_dir=str(report_dir),
+        summary=summary,
+    )
+    store.executions[exec_id] = execution
+    try:
+        fact = fact_ledger.compute_from_summary(
+            summary=summary, execution_id=exec_id, jtl_path=str(jtl_path), module="plan_verify", version="v1"
+        )
+        with patch.object(fact_ledger, "load", AsyncMock(return_value=fact)):
+            good_report = "整体 P95 为 120ms，P99 210ms，吞吐量 82.5 req/s，错误率 0.5%。"
+            good_res = await verify_report_claims(exec_id, good_report)
+            assert good_res["valid"] is True
+            assert good_res["checked_claims"] >= 4
+            assert good_res["mismatches"] == []
+
+            bad_report = "整体 P95 为 50ms，吞吐量 500 req/s，错误率 0.5%。"
+            bad_res = await verify_report_claims(exec_id, bad_report)
+            assert bad_res["valid"] is False
+            mismatch_metrics = {m["metric_name"] for m in bad_res["mismatches"]}
+            assert "p95" in mismatch_metrics
+            assert "throughput" in mismatch_metrics
+    finally:
+        store.executions.pop(exec_id, None)
+
+
+# ── 3. trial_run_plan MCP tool + policy.py integration ──────────────────
+
+
+def test_policy_trial_run_plan_allows_high_thread_staging_and_blocks_prod_or_scripts(tmp_path, monkeypatch):
+    staging_plan = _create_plan(tmp_path, monkeypatch, host="staging.example.com", threads=1200)
+    prod_plan = _create_plan(tmp_path, monkeypatch, host="prod.example.com", threads=10)
+    script_plan = _create_plan(tmp_path, monkeypatch, host="staging.example.com", threads=10, with_script=True)
+
+    evaluator = PolicyEvaluator(
+        PolicyConfig(
+            allowed_hosts=["staging.*"],
+            denied_hosts=["prod.*"],
+            max_threads=500,
+            require_script_approval=True,
+        )
+    )
+    try:
+        # 1200-thread staging plan is auto-approved for trial_run_plan (clamped to 1 thread / 1 iter)
+        d_staging = evaluator.evaluate("trial_run_plan", {"plan_id": staging_plan.id})
+        assert d_staging.action == "auto_approve", d_staging.reason
+
+        # prod host is still hard-denied
+        d_prod = evaluator.evaluate("trial_run_plan", {"plan_id": prod_plan.id})
+        assert d_prod.action == "deny"
+        assert d_prod.matched_rule == "denied_host"
+
+        # unapproved JSR223 script still requires explicit approval
+        d_script = evaluator.evaluate("trial_run_plan", {"plan_id": script_plan.id})
+        assert d_script.action == "require_approval"
+        assert d_script.matched_rule == "unapproved_script"
+    finally:
+        for pid in (staging_plan.id, prod_plan.id, script_plan.id):
+            store.test_plans.pop(pid, None)
+        store.projects.pop("proj_s1", None)
+
+
+@pytest.mark.asyncio
+async def test_trial_run_plan_mcp_registration_and_execution(tmp_path, monkeypatch):
+    plan = _create_plan(tmp_path, monkeypatch, host="staging.example.com", threads=100)
+    server = MCPServer()
+    server.register_all_agent_tools()
+
+    assert "trial_run_plan" in server._tools
+    assert server._tools["trial_run_plan"].risk == "execute"
+    assert "verify_report_claims" in server._tools
+    assert server._tools["verify_report_claims"].risk == "read"
+
+    # Verify initialize instructions reference both new tools
+    init_resp = await server.handle_request(
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1.0"},
+            },
+        })
+    )
+    instructions = init_resp["result"]["instructions"]
+    assert "trial_run_plan" in instructions
+    assert "verify_report_claims" in instructions
+
+    fake_trial = {
+        "status": "passed",
+        "error": None,
+        "duration_seconds": 0.4,
+        "environment": "staging",
+        "passed": 1,
+        "failed": 0,
+        "samples": [{"label": "GET /health", "code": "200", "success": True, "elapsed_ms": 22}],
+    }
+    try:
+        with patch("app.services.trial_run.run", AsyncMock(return_value=fake_trial)):
+            res = await trial_run_plan(plan.id)
+        assert res["plan_id"] == plan.id
+        assert res["status"] == "passed"
+        assert res["passed"] == 1
+        assert len(res["samples"]) == 1
+
+        # Preview returns None when no scripts are present
+        assert await plan_run_preview({"plan_id": plan.id}) is None
+    finally:
+        store.test_plans.pop(plan.id, None)
+        store.projects.pop("proj_s1", None)

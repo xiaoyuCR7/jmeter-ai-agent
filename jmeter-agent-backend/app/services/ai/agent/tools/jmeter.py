@@ -91,6 +91,40 @@ async def _start(tool_name: str, jmx_path: str, execution_id: str, **kwargs) -> 
             "next": "The run continues in the background. Call get_execution_status with this execution_id."}
 
 
+async def plan_run_preview(args: dict) -> Optional[dict]:
+    """Preview scripts for a plan_id-based run (such as trial_run_plan) for confirmation & policy checks."""
+    from app.services.policy import resolve_jmx_path
+    resolved_path, _ = resolve_jmx_path(args)
+    if not resolved_path:
+        return None
+    return await run_preview({'jmx_path': resolved_path})
+
+
+async def trial_run_plan(plan_id: str) -> dict:
+    """Run a single-user, single-iteration trial of a test plan without leaving run history or changing the plan."""
+    from app.services import trial_run
+    from app.services.execution_lifecycle import validate_id
+    from app.services.storage import store
+
+    try:
+        validate_id(plan_id)
+    except ValueError as error:
+        return {"error": str(error), "plan_id": plan_id}
+
+    plan = store.get_test_plan(plan_id)
+    if plan is None:
+        return {"error": f"Test plan not found: {plan_id}", "plan_id": plan_id}
+
+    async def _run_trial(_jmx_path: str, **kw):
+        return await trial_run.run(plan, **kw)
+
+    try:
+        result = await _with_script_approval(_run_trial, 'trial_run_plan', plan.jmx_path)
+    except (ValueError, FileNotFoundError, FileExistsError) as error:
+        return {"error": str(error), "plan_id": plan_id}
+    return {"plan_id": plan_id, **result}
+
+
 async def start_test(jmx_path: str, execution_id: str = "", skip_resource_check: bool = False) -> dict:
     """Start a JMeter test plan in the background, after a check of the machine's load."""
     return await _start('execute_test', jmx_path, execution_id, wait_for_resources=not skip_resource_check)
@@ -223,6 +257,25 @@ _BACKGROUND_NOTE = (" Returns as soon as the run has started; it continues in th
                     "Poll get_execution_status with the returned execution_id.")
 
 jmeter_tools = [
+    Tool(
+        name="trial_run_plan",
+        description=(
+            "Run a 1-user, 1-iteration trial of a saved test plan under the project's active environment "
+            "(timers and schedules disabled) and return masked request/response samples and assertion outcomes. "
+            "Does not modify the .jmx file or pollute run history/baselines. Use this to verify extractors, "
+            "auth, and assertions before launching sustained load."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "string", "description": "ID of the saved test plan to trial-run"},
+            },
+            "required": ["plan_id"],
+        },
+        handler=trial_run_plan,
+        risk='execute',
+        preview=plan_run_preview,
+    ),
     Tool(
         name="execute_test",
         description="Start a JMeter test plan (.jmx file)." + _BACKGROUND_NOTE,
