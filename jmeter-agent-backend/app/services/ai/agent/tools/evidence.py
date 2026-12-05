@@ -70,23 +70,42 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
 
     extra_by_metric: dict[str, list[float]] = {}
     if execution is not None and execution.summary and execution.summary.total_requests:
+        import logging
         from app.services.evidence import build_evidence
+        canonical_map = {
+            'p50_response_time': 'p50',
+            'p90_response_time': 'p90',
+            'p95_response_time': 'p95',
+            'p99_response_time': 'p99',
+            'count': 'total_requests',
+        }
         try:
             evidence = await build_evidence(execution, execution.summary)
             for item in evidence.requirements.items:
-                extra_by_metric.setdefault(item.metric, []).append(item.threshold)
-            for comp in (evidence.baseline, evidence.previous_run):
-                if not comp or not comp.available:
+                m_key = canonical_map.get(item.metric, item.metric)
+                if isinstance(item.expected, (int, float)):
+                    extra_by_metric.setdefault(m_key, []).append(float(item.expected))
+            if isinstance(evidence.throughput_cap, (int, float)):
+                extra_by_metric.setdefault('throughput', []).append(float(evidence.throughput_cap))
+            baseline_data = evidence.baseline if isinstance(evidence.baseline, dict) else {}
+            for comp in (baseline_data.get('baseline'), baseline_data.get('previous')):
+                if not isinstance(comp, dict):
                     continue
-                for m_name, delta in (comp.overall or {}).items():
-                    if delta.baseline is not None:
-                        extra_by_metric.setdefault(m_name, []).append(delta.baseline)
-                for row in comp.transactions or []:
-                    for m_name, delta in (row.metrics or {}).items():
-                        if delta.baseline is not None:
-                            extra_by_metric.setdefault(m_name, []).append(delta.baseline)
-        except Exception:
-            pass
+                for row in [*(comp.get('deltas') or []), *(comp.get('transactions') or [])]:
+                    if not isinstance(row, dict):
+                        continue
+                    raw_metric = row.get('metric')
+                    if not isinstance(raw_metric, str) or not raw_metric:
+                        continue
+                    m_key = canonical_map.get(raw_metric, raw_metric)
+                    for field in ('baseline', 'target'):
+                        val = row.get(field)
+                        if isinstance(val, (int, float)):
+                            extra_by_metric.setdefault(m_key, []).append(float(val))
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "Comparison evidence enrichment failed for %s: %s", execution_id, error
+            )
 
     result = FactValidator().validate(report_text, fact, extra_values=extra_by_metric)
     mismatches = [

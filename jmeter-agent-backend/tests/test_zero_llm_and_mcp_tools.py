@@ -383,3 +383,91 @@ async def test_verify_report_claims_catches_markdown_tables_and_baseline_confusi
     cross_metric = "Baseline P95 is 500 ms, overall P95 is 120 ms."
     res_cross = FactValidator().validate(cross_metric, fact, extra_values={"throughput": [500.0]})
     assert res_cross.is_valid is False
+
+
+@pytest.mark.asyncio
+async def test_verify_report_claims_uses_real_evidence_schema_and_table_units(tmp_path):
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.evidence import ExecutionEvidence
+    from app.services.requirements import RequirementVerdict, RequirementEvaluation
+
+    exec_id = "exec_verify_03"
+    report_dir = tmp_path / "reports" / exec_id
+    report_dir.mkdir(parents=True)
+    jtl_path = report_dir / "result.jtl"
+    jtl_path.write_text("timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success\n", encoding="utf-8")
+
+    summary = _make_summary()
+    execution = TestExecutionInfo(
+        id=exec_id,
+        test_plan_id="plan_verify",
+        jmx_path="plan_verify.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        report_dir=str(report_dir),
+        summary=summary,
+    )
+    store.executions[exec_id] = execution
+    fact = fact_ledger.compute_from_summary(
+        summary=summary, execution_id=exec_id, jtl_path=str(jtl_path), module="plan_verify", version="v1"
+    )
+
+    # 1. Declared unit in metric cell: | P95 (s) | 0.12 | matches 120 ms
+    md_sec = "| Metric | Value |\n| --- | --- |\n| P95 (s) | 0.12 |"
+    res_sec = FactValidator().validate(md_sec, fact)
+    assert res_sec.is_valid is True
+    assert len(res_sec.claims) == 1
+
+    # 2. Baseline | Current table validates baseline cell against baseline and current cell against fact
+    md_cmp = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 500 ms | 120 ms |"
+    res_cmp_ok = FactValidator().validate(md_cmp, fact, extra_values={"p95": [500.0]})
+    assert res_cmp_ok.is_valid is True
+    assert len(res_cmp_ok.claims) == 2
+
+    md_cmp_bad = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 500 ms | 999 ms |"
+    res_cmp_bad = FactValidator().validate(md_cmp_bad, fact, extra_values={"p95": [500.0]})
+    assert res_cmp_bad.is_valid is False
+    assert any(m["metric"] == "p95" and m["claimed"] == 999.0 for m in res_cmp_bad.mismatches)
+
+    # 3. End-to-end verify_report_claims reads ExecutionEvidence.baseline['baseline']['deltas'] & requirements.items.expected
+    fake_evidence = ExecutionEvidence(
+        execution_id=exec_id,
+        project_id="default",
+        requirements=RequirementEvaluation(
+            verdict="pass",
+            passed=1,
+            failed=0,
+            missing=0,
+            items=[
+                RequirementVerdict(
+                    id="R1",
+                    scope="global",
+                    metric="p95",
+                    operator="lte",
+                    expected=200.0,
+                    actual=120.0,
+                    status="pass",
+                    description="P95 <= 200ms",
+                    source="P95 <= 200ms",
+                )
+            ],
+        ),
+        baseline={
+            "baseline": {
+                "verdict": "improved",
+                "deltas": [{"metric": "p95_response_time", "baseline": 500.0, "target": 120.0}],
+                "transactions": [],
+            },
+            "previous": None,
+        },
+    )
+    try:
+        with patch.object(fact_ledger, "load", AsyncMock(return_value=fact)), \
+             patch("app.services.evidence.build_evidence", AsyncMock(return_value=fake_evidence)):
+            res = await verify_report_claims(
+                exec_id,
+                "Baseline P95 is 500 ms, requirement P95 limit is 200 ms, overall P95 is 120 ms.",
+            )
+            assert res["valid"] is True
+            assert res["mismatches"] == []
+    finally:
+        store.executions.pop(exec_id, None)

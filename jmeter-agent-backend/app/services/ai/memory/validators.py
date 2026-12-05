@@ -49,6 +49,7 @@ class _Span:
     claim: MetricClaim
     start: int
     end: int
+    table_role: Optional[str] = None  # 'comparison' | 'current' | None
 
 
 class MetricClaimExtractor:
@@ -132,24 +133,44 @@ class MetricClaimExtractor:
         r"^\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)?\s*$",
         re.I,
     )
+    _DECLARED_UNIT_RE = re.compile(
+        r"\s*\((ms|毫秒|seconds?|s|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)\)\s*$",
+        re.I,
+    )
 
     def _match_table_metric_name(self, cell_text: str):
         cleaned = re.sub(r"[*_`]", "", cell_text).strip()
-        cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip()
+        declared_unit = None
+        unit_match = self._DECLARED_UNIT_RE.search(cleaned)
+        if unit_match:
+            declared_unit = self._normalize_unit(unit_match.group(1))
+            cleaned = cleaned[:unit_match.start()].strip()
+        else:
+            cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip()
         for pat, canonical, default_unit in self._TABLE_METRIC_CELLS:
             if pat.match(cleaned):
-                return canonical, default_unit
+                return canonical, (declared_unit or default_unit)
         return None
 
     def _table_spans(self, text: str, code: list[tuple[int, int]], existing_ranges: list[tuple[int, int]]) -> list[_Span]:
         """Extract metric claims from same-row Markdown table cells without crossing newlines."""
         spans: list[_Span] = []
         col_headers: dict[int, tuple[str, str]] = {}
+        col_roles: dict[int, str] = {}  # col_idx -> 'comparison' | 'current'
         pending_headers: dict[int, tuple[str, str]] | None = None
+        pending_roles: dict[int, str] | None = None
         offset = 0
 
         def _overlaps(start: int, end: int) -> bool:
             return any(not (end <= s or start >= e) for s, e in existing_ranges)
+
+        def _column_role(header_text: str) -> Optional[str]:
+            cleaned = re.sub(r"[*_`]", "", header_text).strip()
+            if _COMPARISON.search(cleaned):
+                return "comparison"
+            if re.search(r"current|actual|measured|this\s+run|本次|当前|实测|实际", cleaned, re.I):
+                return "current"
+            return None
 
         for line in text.splitlines(keepends=True):
             line_start = offset
@@ -157,12 +178,17 @@ class MetricClaimExtractor:
             stripped = line.strip()
             if "|" not in stripped:
                 col_headers = {}
+                col_roles = {}
                 pending_headers = None
+                pending_roles = None
                 continue
             if self._TABLE_SEP_ROW.match(stripped):
                 if pending_headers is not None:
                     col_headers = pending_headers
+                if pending_roles is not None:
+                    col_roles = pending_roles
                 pending_headers = None
+                pending_roles = None
                 continue
 
             # Split row into (cell_text, cell_start, cell_end)
@@ -179,41 +205,50 @@ class MetricClaimExtractor:
                 raw_cells = raw_cells[:-1]
             cells = raw_cells
 
-            # Check if this row looks like a header row defining metric columns
+            # Check if this row looks like a header row defining metric columns or column subjects
             header_map: dict[int, tuple[str, str]] = {}
+            role_map: dict[int, str] = {}
             for idx, (cell_text, _, _) in enumerate(cells):
                 matched = self._match_table_metric_name(cell_text)
                 if matched:
                     header_map[idx] = matched
+                role = _column_role(cell_text)
+                if role:
+                    role_map[idx] = role
 
-            # Key-value row: | Metric | Value | (same row, metric in col i, value in col i+1)
+            # Key-value row: | Metric | Value | or | Metric | Baseline | Current |
             row_emitted_cols: set[int] = set()
             for idx in range(len(cells) - 1):
                 matched = self._match_table_metric_name(cells[idx][0])
                 if not matched:
                     continue
-                val_text, val_start, val_end = cells[idx + 1]
-                cleaned_val = re.sub(r"[*_]", "", val_text).strip()
-                m = self._CELL_VALUE_RE.match(cleaned_val)
-                if not m:
-                    continue
-                if any(s <= val_start < e for s, e in code) or _overlaps(cells[idx][1], val_end):
-                    continue
                 canonical, default_unit = matched
-                value = float(m.group(1))
-                unit = self._normalize_unit(m.group(2)) if m.group(2) else default_unit
-                if unit == "s" and canonical in RESPONSE_TIME_METRICS:
-                    value *= 1000
-                    unit = "ms"
-                span_start, span_end = cells[idx][1], val_end
-                existing_ranges.append((span_start, span_end))
-                row_emitted_cols.add(idx + 1)
-                spans.append(_Span(MetricClaim(
-                    metric_name=canonical,
-                    claimed_value=value,
-                    unit=unit,
-                    context=text[max(0, span_start - 10):min(len(text), span_end + 10)],
-                ), span_start, span_end))
+                # Check all subsequent value cells on this row until another metric name cell is hit
+                for val_idx in range(idx + 1, len(cells)):
+                    if self._match_table_metric_name(cells[val_idx][0]):
+                        break
+                    val_text, val_start, val_end = cells[val_idx]
+                    cleaned_val = re.sub(r"[*_]", "", val_text).strip()
+                    m = self._CELL_VALUE_RE.match(cleaned_val)
+                    if not m:
+                        continue
+                    if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
+                        continue
+                    value = float(m.group(1))
+                    unit = self._normalize_unit(m.group(2)) if m.group(2) else default_unit
+                    if unit == "s" and canonical in RESPONSE_TIME_METRICS:
+                        value *= 1000
+                        unit = "ms"
+                    existing_ranges.append((val_start, val_end))
+                    row_emitted_cols.add(val_idx)
+                    spans.append(_Span(MetricClaim(
+                        metric_name=canonical,
+                        claimed_value=value,
+                        unit=unit,
+                        context=text[max(0, line_start):min(len(text), val_end + 10)],
+                    ), val_start, val_end, table_role=col_roles.get(val_idx)))
+                    if not col_roles:
+                        break
 
             # Columnar data row: header defined metric columns above a separator row
             if col_headers:
@@ -238,10 +273,15 @@ class MetricClaimExtractor:
                         claimed_value=value,
                         unit=unit,
                         context=text[max(0, line_start):min(len(text), val_end + 10)],
-                    ), val_start, val_end))
+                    ), val_start, val_end, table_role=col_roles.get(col_idx)))
 
-            # If this row had metric header names and no key-value numbers were emitted, stage as pending header
-            pending_headers = header_map if (header_map and not row_emitted_cols) else None
+            # Stage header metadata if no numeric claims were emitted on this row
+            if not row_emitted_cols:
+                pending_headers = header_map if header_map else None
+                pending_roles = role_map if role_map else None
+            else:
+                pending_headers = None
+                pending_roles = None
 
         return spans
 
@@ -411,18 +451,26 @@ class FactValidator:
                 unbound += 1
                 scope, known = "", [actual, *self._also_measured(fact, claim.metric_name)]
             # Only accept baseline/previous/target extra values when the claim's own local segment
-            # attributes the value to that comparison subject (not when a comparison clause merely
-            # introduces a current-run overall claim like "Compared with the baseline, overall P95 is 500 ms").
-            comp_matches = list(_COMPARISON.finditer(segment))
-            overall_matches = list(_OVERALL.finditer(segment))
-            attributed_to_comparison = bool(comp_matches) and (
-                not overall_matches or comp_matches[-1].start() > overall_matches[-1].start()
-            )
-            if attributed_to_comparison:
-                if extra_by_metric is not None:
-                    known += extra_by_metric.get(claim.metric_name, [])
-                else:
-                    known += flat_extra
+            # or table column header attributes the value to that comparison subject.
+            if span.table_role == "comparison":
+                known = (
+                    list(extra_by_metric.get(claim.metric_name, []))
+                    if extra_by_metric is not None
+                    else list(flat_extra)
+                )
+            elif span.table_role == "current":
+                pass
+            else:
+                comp_matches = list(_COMPARISON.finditer(segment))
+                overall_matches = list(_OVERALL.finditer(segment))
+                attributed_to_comparison = bool(comp_matches) and (
+                    not overall_matches or comp_matches[-1].start() > overall_matches[-1].start()
+                )
+                if attributed_to_comparison:
+                    if extra_by_metric is not None:
+                        known += extra_by_metric.get(claim.metric_name, [])
+                    else:
+                        known += flat_extra
             if not any(self._matches(
                 claimed=claim.claimed_value,
                 actual=value,
@@ -433,7 +481,7 @@ class FactValidator:
                 mismatches.append({
                     "metric": claim.metric_name,
                     "claimed": claim.claimed_value,
-                    "actual": known[0],
+                    "actual": known[0] if known else actual,
                     "unit": claim.unit or "",
                     "scope": scope,
                     "context": claim.context,
