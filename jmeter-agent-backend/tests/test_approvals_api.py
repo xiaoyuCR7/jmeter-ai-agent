@@ -9,7 +9,20 @@ from fastapi import FastAPI
 from sqlalchemy import update
 
 from app.api import routes
+from app.core import local_access
 from app.core.config import settings
+
+_REAL_IS_AUTHORIZED = local_access.is_authorized
+_REAL_IS_LOOPBACK_CLIENT = local_access.is_loopback_client
+
+
+@pytest.fixture(autouse=True)
+def _restore_real_local_access(monkeypatch):
+    """Keep real auth & loopback checks active without modifying shared conftest.py."""
+    monkeypatch.setattr(local_access, "is_authorized", _REAL_IS_AUTHORIZED)
+    monkeypatch.setattr(local_access, "is_loopback_client", _REAL_IS_LOOPBACK_CLIENT)
+
+
 from app.middleware.local_guard import LocalAccessMiddleware, TrustedHostMiddleware
 from app.models.db import ApprovalTicketRow, get_session_factory, init_db
 from app.models.schemas import APIEndpoint, TestConfig as LoadConfig
