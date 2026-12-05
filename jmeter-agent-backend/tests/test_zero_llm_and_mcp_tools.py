@@ -581,14 +581,23 @@ def test_validator_subject_reset_suffix_boundary_and_label_exclusion():
     validator = FactValidator()
 
     # 1. Explicit current subject resets attribution from earlier baseline mention.
-    res_reset = validator.validate("Baseline P95 is 500 ms and current P95 is 500 ms.", fact, extra_values=comp)
+    res_reset = validator.validate("Baseline P95 is 500 ms and current P95 is 777 ms.", fact, extra_values=comp)
     assert res_reset.is_valid is False
-    assert any(m["claimed"] == 500.0 and m["actual"] == 120.0 for m in res_reset.mismatches)
+    assert len(res_reset.claims) == 2
+    assert len(res_reset.mismatches) == 1
+    assert res_reset.mismatches[0]["claimed"] == 777.0 and res_reset.mismatches[0]["actual"] == 120.0
 
     # 2. Suffix attribution stops before the next metric claim.
-    res_stop = validator.validate("P95 is 500 ms and baseline P95 is 500 ms.", fact, extra_values=comp)
+    res_stop = validator.validate("P95 is 777 ms and baseline P95 is 500 ms.", fact, extra_values=comp)
     assert res_stop.is_valid is False
-    assert any(m["claimed"] == 500.0 and m["actual"] == 120.0 for m in res_stop.mismatches)
+    assert len(res_stop.claims) == 2
+    assert len(res_stop.mismatches) == 1
+    assert res_stop.mismatches[0]["claimed"] == 777.0 and res_stop.mismatches[0]["actual"] == 120.0
+
+    # 2b. "Baseline measured P95 is 500 ms" keeps baseline subject; comma-free "Compared with the baseline P95 is 500 ms" fails.
+    assert validator.validate("Baseline measured P95 is 500 ms.", fact, extra_values=comp).is_valid is True
+    assert validator.validate("Compared with the baseline P95 is 500 ms.", fact, extra_values=comp).is_valid is False
+    assert validator.validate("Current P95 is 500 ms vs baseline.", fact, extra_values=comp).is_valid is False
 
     # 3. "vs baseline P95 500 ms" preserves baseline subject for the second claim.
     res_vs = validator.validate("Current P95 is 120 ms vs baseline P95 500 ms.", fact, extra_values=comp)
@@ -628,22 +637,34 @@ async def test_verify_report_claims_uses_matched_labels_and_full_baseline_summar
             "GET /checkout": {"p95_response_time": 110.0, "avg_response_time": 55.0, "error_rate": 0.0, "count": 100},
         },
     )
-    bl_summary = DetailedTestSummary(
+    cur_summary = DetailedTestSummary(
         total_requests=100,
         failed_requests=0,
         error_rate=0.0,
         avg_response_time=60.0,
         min_response_time=10.0,
         max_response_time=200.0,
-        p50_response_time=50.0,
-        p90_response_time=90.0,
-        p95_response_time=115.0,
-        p99_response_time=170.0,
+        percentiles={"p50": 50.0, "p90": 90.0, "p95": 120.0, "p99": 180.0},
         throughput=50.0,
         received_bytes_per_sec=0.0,
         sent_bytes_per_sec=0.0,
         per_label={
-            "GET /checkout": {"p95_response_time": 105.0, "avg_response_time": 52.0, "error_rate": 0.0, "count": 100},
+            "GET /checkout": {"p95_response_time": 110.0, "avg_response_time": 55.0, "error_rate": 0.0, "count": 100},
+        },
+    )
+    bl_summary = DetailedTestSummary(
+        total_requests=100,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=80.0,
+        min_response_time=10.0,
+        max_response_time=350.0,
+        percentiles={"p50": 70.0, "p90": 150.0, "p95": 240.0, "p99": 320.0},
+        throughput=40.0,
+        received_bytes_per_sec=0.0,
+        sent_bytes_per_sec=0.0,
+        per_label={
+            "GET /checkout": {"p95_response_time": 210.0, "avg_response_time": 95.0, "error_rate": 0.0, "count": 100},
         },
     )
     cur_exec = TestExecutionInfo(
@@ -652,7 +673,7 @@ async def test_verify_report_claims_uses_matched_labels_and_full_baseline_summar
         test_plan_id="plan-r4",
         jmx_path="plan-r4.jmx",
         status=TestExecutionStatus.COMPLETED,
-        summary=bl_summary,
+        summary=cur_summary,
     )
     bl_exec = TestExecutionInfo(
         id="exec-r4-bl",
@@ -691,7 +712,7 @@ async def test_verify_report_claims_uses_matched_labels_and_full_baseline_summar
     try:
         report = (
             "GET /checkout target P95 is 250 ms. "
-            "GET /checkout baseline P95 is 105 ms. "
+            "GET /checkout baseline P95 is 210 ms. "
             "GET /checkout P95 is 110 ms."
         )
         res = await verify_report_claims("exec-r4-ev", report)

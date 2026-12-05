@@ -48,19 +48,20 @@ _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|�
 _SUBJECT_BASELINE = re.compile(r"基线|\bbaseline\b", re.I)
 _SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:previous|prior|earlier|last\s+run|history)\b", re.I)
 _SUBJECT_REQUIREMENT = re.compile(r"需求|目标|阈值|要求|限值|上限|预期|\b(?:target|requirement|threshold|limit|expected|goal|sla)\b", re.I)
-_SUBJECT_CURRENT = re.compile(r"本次|当前|实测|实际|\b(?:current|actual|measured|this\s+run)\b", re.I)
+_SUBJECT_CURRENT = re.compile(r"本次|当前|\b(?:current|this\s+run)\b", re.I)
 _COMPARISON_INTRO = re.compile(
-    r"(?:对比|相比|较|比|compared\s+(?:with|to)|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)"
-    r"(?=\s*[,，]|\s+(?:整体|总体|全部请求|所有请求|全局|本次|当前|实测|实际|overall|current|actual|measured|this\s+run)\b)",
+    r"(?:(?:对比|相比|compared\s+(?:with|to))\s+(?:the\s+)?(?:基线|上次|baseline|previous))"
+    r"|(?:(?:较|比|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)"
+    r"(?=\s*[,，]|\s+(?:整体|总体|全部请求|所有请求|全局|本次|当前|overall|current|this\s+run)\b))",
     re.I,
 )
 
 
 def _detect_subject(text: str) -> Optional[str]:
-    """Identify the comparison subject ('baseline'|'previous'|'requirement') owning a phrase, or None for current."""
+    """Identify the run subject ('baseline'|'previous'|'requirement'|'current') owning a phrase, or None."""
     if not text:
         return None
-    # Strip introductory comparison phrases like "Compared with the baseline, ..." that qualify a current claim,
+    # Strip introductory comparison phrases like "Compared with the baseline ..." that qualify a current claim,
     # while preserving "vs baseline P95 500 ms" where "baseline" introduces another measurement.
     cleaned = _COMPARISON_INTRO.sub("", text)
     hits: list[tuple[int, str]] = []
@@ -75,8 +76,7 @@ def _detect_subject(text: str) -> Optional[str]:
     if not hits:
         return None
     hits.sort(key=lambda item: item[0])
-    latest = hits[-1][1]
-    return None if latest == "current" else latest
+    return hits[-1][1]
 
 
 @dataclass
@@ -516,21 +516,7 @@ class FactValidator:
             listed = label is not None and self._named_label(fact, segment) is None
             explicit_overall = bool(_OVERALL.search(before)) or span.table_overall
 
-            if label is not None and listed:
-                scope = label
-                known = [*self._label_values(fact, label, claim.metric_name), actual,
-                         *self._also_measured(fact, claim.metric_name)]
-            elif label is not None:
-                scope, known = label, self._label_values(fact, label, claim.metric_name)
-                if not known:  # The run did not measure this metric for the request; nothing to check.
-                    continue
-            elif explicit_overall:
-                scope, known = "overall", [actual, *self._overall_values(fact, claim.metric_name)]
-            else:
-                unbound += 1
-                scope, known = "", [actual, *self._also_measured(fact, claim.metric_name)]
-
-            # Resolve run subject separately from metric scope (overall vs label).
+            # Resolve run subject separately from metric scope (overall vs label) before deciding whether to skip.
             comparison_subject: Optional[str] = None
             strict_comparison = False
             if span.table_subject in ("baseline", "previous", "requirement"):
@@ -545,9 +531,31 @@ class FactValidator:
                     label_pat = re.compile(re.escape(label), re.I)
                     subj_before = label_pat.sub("", subj_before)
                     subj_after = label_pat.sub("", subj_after)
-                comparison_subject = _detect_subject(subj_before) or _detect_subject(subj_after)
-                if comparison_subject is not None:
+                before_subj = _detect_subject(subj_before)
+                if before_subj == "current":
+                    comparison_subject = None
+                elif before_subj in ("baseline", "previous", "requirement"):
+                    comparison_subject = before_subj
                     strict_comparison = True
+                else:
+                    after_subj = _detect_subject(subj_after)
+                    if after_subj in ("baseline", "previous", "requirement"):
+                        comparison_subject = after_subj
+                        strict_comparison = True
+
+            if label is not None and listed:
+                scope = label
+                known = [*self._label_values(fact, label, claim.metric_name), actual,
+                         *self._also_measured(fact, claim.metric_name)]
+            elif label is not None:
+                scope, known = label, self._label_values(fact, label, claim.metric_name)
+                if not known and comparison_subject is None:
+                    continue
+            elif explicit_overall:
+                scope, known = "overall", [actual, *self._overall_values(fact, claim.metric_name)]
+            else:
+                unbound += 1
+                scope, known = "", [actual, *self._also_measured(fact, claim.metric_name)]
 
             if comparison_subject is not None:
                 comp_vals = _comparison_candidates(comparison_subject, claim.metric_name, label, explicit_overall)

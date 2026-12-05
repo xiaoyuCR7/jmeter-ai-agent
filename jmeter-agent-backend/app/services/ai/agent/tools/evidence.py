@@ -109,6 +109,9 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                     val = getattr(summary_obj, attr, None)
                     if isinstance(val, (int, float)):
                         _add_val(target['overall'], m_key, float(val))
+                for p_key, p_val in (getattr(summary_obj, 'percentiles', None) or {}).items():
+                    if isinstance(p_key, str) and isinstance(p_val, (int, float)):
+                        _add_val(target['overall'], canonical_map.get(p_key, p_key), float(p_val))
                 for lbl, metrics in (getattr(summary_obj, 'per_label', None) or {}).items():
                     if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
                         continue
@@ -183,7 +186,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                 "Comparison evidence enrichment failed for %s: %s", execution_id, error
             )
 
-    result = FactValidator().validate(report_text, fact, extra_values=comparison_evidence)
+    result = await asyncio.to_thread(FactValidator().validate, report_text, fact, comparison_evidence)
     mismatches = [
         {
             'metric_name': m.get('metric'),
@@ -320,9 +323,10 @@ evidence_tools = [
     ),
     Tool(
         name='verify_report_claims',
-        description=('Verify all numeric performance claims (P50/P90/P95/P99, avg/max latency, TPS, error rate, '
-                     'total requests) in a draft report against the execution\'s ground-truth FactSheet. '
-                     'Call this before publishing a performance report to guarantee zero hallucinated numbers.'),
+        description=('Check recognized numeric performance claims (P50/P90/P95/P99, avg/max latency, TPS, error rate, '
+                     'total requests) in a draft report against the execution\'s FactSheet within configured tolerance. '
+                     'Call this before publishing a report and ensure checked_claims > 0; valid=true means no mismatch '
+                     'was found among recognized claims.'),
         parameters={
             'type': 'object',
             'properties': {
