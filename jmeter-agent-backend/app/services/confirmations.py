@@ -58,7 +58,7 @@ def resolve_plan_sha256(arguments: dict, details: dict | None = None) -> str | N
     """Compute the current on-disk SHA-256 digest of a referenced .jmx file to prevent TOCTOU tampering."""
     from app.services.jmeter.script_risk import content_hash
 
-    resolved_path, _ = resolve_jmx_path(arguments)
+    resolved_path, _ = resolve_jmx_path(arguments, details)
     if resolved_path and os.path.isfile(resolved_path):
         try:
             return content_hash(Path(resolved_path).read_bytes())
@@ -87,7 +87,7 @@ def compute_request_hash(
     if plan_sha256 is None:
         plan_sha256 = resolve_plan_sha256(arguments, details)
     if env_fingerprint is _UNSET:
-        env_fingerprint = resolve_active_environment_fingerprint(arguments)
+        env_fingerprint = resolve_active_environment_fingerprint(arguments, details)
     payload = {
         'tool': tool_name,
         'arguments': arguments,
@@ -171,15 +171,18 @@ class ConfirmationManager:
 
         use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
         if not use_policy:
+            env_fp = resolve_active_environment_fingerprint(arguments, details)
             decision = await self.ask(tool_name, arguments, details)
-            env_fp = resolve_active_environment_fingerprint(arguments) if decision == 'approved' else None
-            return ConfirmationOutcome(status=decision, env_fingerprint=env_fp)
+            return ConfirmationOutcome(
+                status=decision,
+                env_fingerprint=env_fp if decision == 'approved' else None,
+            )
 
         evaluator = load_policy(settings.POLICY_FILE)
         policy_decision = evaluator.evaluate(tool_name, arguments, details)
         if policy_decision.action == 'auto_approve':
             allow_scripts = not evaluator.require_script_approval
-            env_fp = resolve_active_environment_fingerprint(arguments)
+            env_fp = resolve_active_environment_fingerprint(arguments, details)
             return ConfirmationOutcome(
                 status='approved',
                 reason=policy_decision.reason,
@@ -244,7 +247,7 @@ class ConfirmationManager:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
         plan_sha256 = resolve_plan_sha256(arguments, details)
-        env_fp = resolve_active_environment_fingerprint(arguments)
+        env_fp = resolve_active_environment_fingerprint(arguments, details)
         expected_hash = compute_request_hash(
             tool_name, arguments, details, plan_sha256=plan_sha256, env_fingerprint=env_fp
         )

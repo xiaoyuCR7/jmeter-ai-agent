@@ -201,20 +201,29 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
     return total_threads, has_unresolved_threads, max_scheduled, has_unbounded_duration, enabled_groups
 
 
-def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]:
-    """Resolve a safe on-disk .jmx path and optional TestPlan object from tool arguments."""
+def resolve_jmx_path(
+    arguments: dict[str, Any],
+    details: dict[str, Any] | None = None,
+) -> tuple[str | None, Any | None]:
+    """Resolve a safe on-disk .jmx path and optional TestPlan object from tool arguments or preview details."""
     from app.core.config import safe_path, settings
     from app.services.storage import store
 
     plan = None
-    for key in ("plan_id", "test_plan_id"):
-        pid = arguments.get(key)
-        if isinstance(pid, str) and pid.strip():
-            plan = store.get_test_plan(pid.strip())
-            if plan is not None:
-                break
+    sources = (arguments, details) if isinstance(details, dict) else (arguments,)
+    for src in sources:
+        for key in ("plan_id", "test_plan_id"):
+            pid = src.get(key)
+            if isinstance(pid, str) and pid.strip():
+                plan = store.get_test_plan(pid.strip())
+                if plan is not None:
+                    break
+        if plan is not None:
+            break
 
     raw_path = arguments.get("jmx_path")
+    if (not isinstance(raw_path, str) or not raw_path.strip()) and isinstance(details, dict):
+        raw_path = details.get("jmx_path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         raw_path = plan.jmx_path if plan is not None else None
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -224,6 +233,18 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
     try:
         resolved = safe_path(raw_path, allowed_dirs=allowed_dirs)
     except (ValueError, OSError):
+        # Allow already-registered plans whose path lives outside the default test-plan roots
+        # (matches execution_lifecycle._validate_source).
+        try:
+            candidate = Path(raw_path).expanduser().resolve(strict=True)
+        except OSError:
+            return None, plan
+        matched = plan if (plan is not None and Path(plan.jmx_path).expanduser().resolve() == candidate) else next(
+            (p for p in store.test_plans.values() if Path(p.jmx_path).expanduser().resolve() == candidate),
+            None,
+        )
+        if matched is not None:
+            return str(candidate), matched
         return None, plan
 
     if plan is None:
@@ -236,14 +257,19 @@ def resolve_jmx_path(arguments: dict[str, Any]) -> tuple[str | None, Any | None]
 
 
 
-def resolve_active_environment_fingerprint(arguments: dict[str, Any]) -> dict[str, Any] | None:
+def resolve_active_environment_fingerprint(
+    arguments: dict[str, Any],
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Return canonical active environment identity (id, kind, base_url) for ticket binding."""
     from app.core.config import settings
     from app.services.execution_lifecycle import active_environment
     from app.services.storage import store
 
-    resolved_path, plan = resolve_jmx_path(arguments)
+    resolved_path, plan = resolve_jmx_path(arguments, details)
     project_id = arguments.get("project_id")
+    if (not isinstance(project_id, str) or not project_id.strip()) and isinstance(details, dict):
+        project_id = details.get("project_id")
     if not isinstance(project_id, str) or not project_id.strip():
         project_id = plan.project_id if plan is not None else None
     if not project_id and resolved_path:
@@ -289,9 +315,11 @@ def _inspect_plan_context(
         has_scripts=_has_unapproved_scripts(details),
     )
 
-    resolved_path, plan = resolve_jmx_path(arguments)
+    resolved_path, plan = resolve_jmx_path(arguments, details)
 
     project_id = arguments.get("project_id")
+    if (not isinstance(project_id, str) or not project_id.strip()) and isinstance(details, dict):
+        project_id = details.get("project_id")
     if not isinstance(project_id, str) or not project_id.strip():
         project_id = plan.project_id if plan is not None else None
     if not project_id and resolved_path:
@@ -389,6 +417,14 @@ def _inspect_plan_context(
         ctx.duration_seconds = None
         ctx.has_unbounded_duration = False
 
+    # start_capacity_search scales threads via load_variants.scale_threads() to the requested
+    # step/max load, so evaluate the validated scaled load rather than the saved plan's raw thread count.
+    if tool_name == "start_capacity_search":
+        scaled_threads = _extract_int(arguments, ("step_threads", "max_threads", "threads"))
+        if scaled_threads is not None:
+            ctx.threads = scaled_threads
+            ctx.has_unresolved_threads = False
+
     if tool_name == "execute_distributed":
         raw_engines = arguments.get("remote_engines")
         engine_list: list[str] = []
@@ -397,7 +433,6 @@ def _inspect_plan_context(
         else:
             try:
                 from app.services.jmeter.distributed_executor import dist_executor
-
                 engine_list = list(dist_executor.get_engines() or [])
             except Exception:
                 ctx.has_unresolved_host = True

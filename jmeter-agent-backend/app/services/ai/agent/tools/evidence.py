@@ -297,6 +297,32 @@ async def get_capacity_search(search_id: str) -> dict:
     return search.model_dump(mode='json')
 
 
+async def verification_run_preview(args: dict) -> dict | None:
+    """Resolve the hypothesis's plan and scripts so policy/ticket checks bind to its real environment."""
+    from app.services.ai.agent.tools.jmeter import run_preview
+    from app.services.ai.memory import hypothesis_ledger
+    from app.services.storage import store
+
+    hyp_id = args.get('hypothesis_id')
+    if not isinstance(hyp_id, str) or not hyp_id.strip():
+        return None
+    hyp = await hypothesis_ledger.get(hyp_id.strip())
+    if hyp is None:
+        return None
+    plan = store.get_test_plan(hyp.module)
+    if plan is None:
+        return None
+    preview: dict = {
+        'plan_id': plan.id,
+        'project_id': plan.project_id,
+        'jmx_path': plan.jmx_path,
+    }
+    script_info = await run_preview({'jmx_path': plan.jmx_path})
+    if isinstance(script_info, dict):
+        preview.update(script_info)
+    return preview
+
+
 async def start_verification_run(hypothesis_id: str) -> dict:
     from app.services.confirmations import approved_details
     from app.services.experiments import start_verification
@@ -407,5 +433,6 @@ evidence_tools = [
         parameters={'type': 'object', 'properties': {'hypothesis_id': {'type': 'string'}}, 'required': ['hypothesis_id']},
         handler=start_verification_run,
         risk='execute',
+        preview=verification_run_preview,
     ),
 ]

@@ -52,7 +52,8 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
             plan_id, start_threads=request.start_threads, max_threads=request.max_threads, factor=request.factor,
             max_error_rate=request.max_error_rate, confirm_stop=request.confirm_stop,
             refine_steps=request.refine_steps, approved_sha256=approved_sha256,
-            confirm_production=confirm_production)
+            confirm_production=confirm_production,
+            via_ticket=True, approved_max_threads=request.max_threads)
     except (ProductionRunNeedsConfirmation, ScriptApprovalRequired, LookupError, ValueError,
             RuntimeError, FileExistsError) as error:
         raise _refusal(error) from error
