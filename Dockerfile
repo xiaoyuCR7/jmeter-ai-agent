@@ -1,10 +1,11 @@
 # Multi-stage headless JMeter AI Agent image (Java 17 + Apache JMeter 5.6.3 + FastAPI MCP backend)
+# Prerequisite: requires the headless security & approval backend (PR #2-#4) to run with DEPLOY_MODE=headless and HOST=0.0.0.0.
 # syntax=docker/dockerfile:1
 
 FROM python:3.11.11-slim-bookworm AS builder
 
 ARG JMETER_VERSION=5.6.3
-ARG JMETER_SHA512=5978a1a35edb5a7d428e270564ff49d2b1b257a65e17a759d259a9283fc17093e522fe46f474a043864aea69109634640453887495479199c7029c4a6b903227
+ARG JMETER_SHA512=5978a1a35edb5a7d428e270564ff49d2b1b257a65e17a759d259a9283fc17093e522fe46f474a043864aea6910683486340706d745fcdf3db1505fd71e689083
 
 WORKDIR /build
 
@@ -13,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Download and verify Apache JMeter 5.6.3
+# Download and verify Apache JMeter 5.6.3 against Apache's published SHA-512 checksum
 RUN curl -fsSL "https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-${JMETER_VERSION}.tgz" -o /tmp/jmeter.tgz \
     && echo "${JMETER_SHA512}  /tmp/jmeter.tgz" | sha512sum -c - \
     && mkdir -p /opt/jmeter \
@@ -53,6 +54,9 @@ COPY --chown=jmeter:jmeter jmeter-agent-backend /app
 
 RUN mkdir -p /app/data /app/reports /app/test_plans \
     && chown -R jmeter:jmeter /app/data /app/reports /app/test_plans
+
+# Mount persistent volumes for SQLite DB, reports, and test plans across container replacements
+VOLUME ["/app/data", "/app/reports", "/app/test_plans"]
 
 USER jmeter
 

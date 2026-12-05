@@ -1,8 +1,11 @@
 .git
 .github
 .gitignore
-.env
-.env.*
+**/.env
+**/.env.*
+**/.local_access_token
+**/ai_models_config.json
+**/paths_config.json
 jmeter-agent-frontend
 docs
 logo
@@ -14,4 +17,3 @@ logo
 **/backups
 **/*.db
 **/*.jtl
-.local_access_token
