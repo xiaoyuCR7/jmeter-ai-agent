@@ -38,10 +38,11 @@ ENVIRONMENT_FILE = 'environment.json'  # Which environment a run used, next to i
 
 def active_environment(project):
     """(id, config) of the project's active environment; ('legacy', None) for a project from before environments."""
-    if not project or not project.environments or not project.environments.active_id:
+    envs = getattr(project, 'environments', None)
+    active_id = getattr(envs, 'active_id', None) if envs else None
+    if not project or not envs or not active_id:
         return 'legacy', None
-    active_id = project.environments.active_id
-    return active_id, next((env for env in project.environments.environments if env.id == active_id), None)
+    return active_id, next((env for env in envs.environments if env.id == active_id), None)
 
 
 def default_environments(environment):
