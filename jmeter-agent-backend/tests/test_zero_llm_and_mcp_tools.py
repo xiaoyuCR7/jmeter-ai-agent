@@ -721,3 +721,78 @@ async def test_verify_report_claims_uses_matched_labels_and_full_baseline_summar
     finally:
         store.executions.pop("exec-r4-ev", None)
         store.executions.pop("exec-r4-bl", None)
+
+
+def test_fact_validator_measured_and_actual_table_headers():
+    """Measured and Actual column headers still map to current-run values while Baseline Measured stays baseline."""
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.ai.memory.fact_ledger import FactSheet
+
+    fact = FactSheet(
+        execution_id="exec-table-hdr",
+        test_plan_id="plan-1",
+        total_requests=1000,
+        error_rate=0.0,
+        avg_response_time=45.0,
+        throughput=120.0,
+        percentiles={"p95": 110.0, "p99": 200.0},
+        per_label={},
+    )
+    comp = {"baseline": {"overall": {"p95": [300.0]}, "labels": {}}}
+    validator = FactValidator()
+
+    ok_table = (
+        "| Metric | Measured (ms) | Actual (ms) | Baseline Measured (ms) |\n"
+        "| --- | --- | --- | --- |\n"
+        "| P95 | 110 | 110 | 300 |\n"
+    )
+    res_ok = validator.validate(ok_table, fact, extra_values=comp)
+    assert res_ok.is_valid is True
+    assert len(res_ok.claims) == 3
+
+    bad_table = (
+        "| Metric | Measured (ms) | Actual (ms) | Baseline Measured (ms) |\n"
+        "| --- | --- | --- | --- |\n"
+        "| P95 | 300 | 300 | 300 |\n"
+    )
+    res_bad = validator.validate(bad_table, fact, extra_values=comp)
+    assert res_bad.is_valid is False
+    assert len(res_bad.claims) == 3
+    assert len(res_bad.mismatches) == 2
+
+
+def test_fact_validator_earlier_current_does_not_override_later_baseline_suffix():
+    """An earlier 'Current' marker must not prevent a later claim from honoring its 'in the baseline' suffix."""
+    from app.services.ai.memory.validators import FactValidator
+    from app.services.ai.memory.fact_ledger import FactSheet
+
+    fact = FactSheet(
+        execution_id="exec-later-suffix",
+        test_plan_id="plan-1",
+        total_requests=1000,
+        error_rate=0.0,
+        avg_response_time=45.0,
+        throughput=120.0,
+        percentiles={"p95": 110.0, "p99": 200.0},
+        per_label={},
+    )
+    comp = {"baseline": {"overall": {"p95": [300.0], "p99": [500.0]}, "labels": {}}}
+    validator = FactValidator()
+
+    res = validator.validate(
+        "Current P95 is 110 ms and P99 was 500 ms in the baseline.",
+        fact,
+        extra_values=comp,
+    )
+    assert res.is_valid is True
+    assert len(res.claims) == 2
+
+    res_wrong = validator.validate(
+        "Current P95 is 110 ms and P99 was 200 ms in the baseline.",
+        fact,
+        extra_values=comp,
+    )
+    assert res_wrong.is_valid is False
+    assert len(res_wrong.claims) == 2
+    assert len(res_wrong.mismatches) == 1
+    assert res_wrong.mismatches[0]["metric"] == "p99"
