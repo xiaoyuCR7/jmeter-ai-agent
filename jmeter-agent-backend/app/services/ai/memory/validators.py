@@ -43,13 +43,36 @@ _OVERALL = re.compile(r"整体|总体|全部请求|所有请求|全局|overall|i
 _SEGMENT_END = re.compile(r"[，,、]")
 _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|其中|整体|总体))")
 
+_SUBJECT_BASELINE = re.compile(r"基线|\bbaseline\b", re.I)
+_SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:previous|prior|earlier|last\s+run|history)\b", re.I)
+_SUBJECT_REQUIREMENT = re.compile(r"需求|目标|阈值|要求|限值|上限|预期|\b(?:target|requirement|threshold|limit|expected|goal|sla)\b", re.I)
+_SUBJECT_CURRENT = re.compile(r"本次|当前|实测|实际|\b(?:current|actual|measured|this\s+run)\b", re.I)
+_COMPARISON_INTRO = re.compile(r"(?:对比|相比|较|比|compared\s+(?:with|to)|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)", re.I)
+
+
+def _detect_subject(text: str) -> Optional[str]:
+    """Identify the comparison subject ('baseline'|'previous'|'requirement') owning a phrase, or None."""
+    if not text:
+        return None
+    # Strip introductory comparison phrases like "Compared with the baseline" that do not own a following claim.
+    cleaned = _COMPARISON_INTRO.sub("", text)
+    hits: list[tuple[int, str]] = []
+    for pat, subj in ((_SUBJECT_BASELINE, "baseline"), (_SUBJECT_PREVIOUS, "previous"), (_SUBJECT_REQUIREMENT, "requirement")):
+        for m in pat.finditer(cleaned):
+            hits.append((m.end(), subj))
+    if not hits:
+        return None
+    hits.sort(key=lambda item: item[0])
+    return hits[-1][1]
+
 
 @dataclass
 class _Span:
     claim: MetricClaim
     start: int
     end: int
-    table_role: Optional[str] = None  # 'comparison' | 'current' | None
+    table_subject: Optional[str] = None  # 'baseline' | 'previous' | 'requirement' | 'current' | None
+    table_overall: bool = False
 
 
 class MetricClaimExtractor:
@@ -156,20 +179,34 @@ class MetricClaimExtractor:
         """Extract metric claims from same-row Markdown table cells without crossing newlines."""
         spans: list[_Span] = []
         col_headers: dict[int, tuple[str, str]] = {}
-        col_roles: dict[int, str] = {}  # col_idx -> 'comparison' | 'current'
+        # col_idx -> (subject, declared_unit, is_overall)
+        col_meta: dict[int, tuple[str, Optional[str], bool]] = {}
         pending_headers: dict[int, tuple[str, str]] | None = None
-        pending_roles: dict[int, str] | None = None
+        pending_meta: dict[int, tuple[str, Optional[str], bool]] | None = None
         offset = 0
 
         def _overlaps(start: int, end: int) -> bool:
             return any(not (end <= s or start >= e) for s, e in existing_ranges)
 
-        def _column_role(header_text: str) -> Optional[str]:
+        def _parse_column_meta(header_text: str) -> Optional[tuple[str, Optional[str], bool]]:
             cleaned = re.sub(r"[*_`]", "", header_text).strip()
-            if _COMPARISON.search(cleaned):
-                return "comparison"
-            if re.search(r"current|actual|measured|this\s+run|本次|当前|实测|实际", cleaned, re.I):
-                return "current"
+            declared_unit = None
+            unit_match = self._DECLARED_UNIT_RE.search(cleaned)
+            if unit_match:
+                declared_unit = self._normalize_unit(unit_match.group(1))
+            is_overall = bool(_OVERALL.search(cleaned))
+            # Classify the primary subject outside parenthetical qualifiers so "Current (vs. baseline)" -> "current".
+            primary = re.sub(r"\([^)]*\)", "", cleaned).strip()
+            if _SUBJECT_CURRENT.search(primary):
+                return ("current", declared_unit, is_overall)
+            if _SUBJECT_BASELINE.search(primary):
+                return ("baseline", declared_unit, is_overall)
+            if _SUBJECT_PREVIOUS.search(primary):
+                return ("previous", declared_unit, is_overall)
+            if _SUBJECT_REQUIREMENT.search(primary):
+                return ("requirement", declared_unit, is_overall)
+            if re.match(r"^(?:value|数值|值|实测值)$", primary, re.I):
+                return ("current", declared_unit, is_overall)
             return None
 
         for line in text.splitlines(keepends=True):
@@ -178,21 +215,20 @@ class MetricClaimExtractor:
             stripped = line.strip()
             if "|" not in stripped:
                 col_headers = {}
-                col_roles = {}
+                col_meta = {}
                 pending_headers = None
-                pending_roles = None
+                pending_meta = None
                 continue
             if self._TABLE_SEP_ROW.match(stripped):
                 if pending_headers is not None:
                     col_headers = pending_headers
-                if pending_roles is not None:
-                    col_roles = pending_roles
+                if pending_meta is not None:
+                    col_meta = pending_meta
                 pending_headers = None
-                pending_roles = None
+                pending_meta = None
                 continue
 
             # Split row into (cell_text, cell_start, cell_end)
-            cells: list[tuple[str, int, int]] = []
             parts = line.rstrip("\r\n").split("|")
             cursor = line_start
             raw_cells = []
@@ -205,16 +241,15 @@ class MetricClaimExtractor:
                 raw_cells = raw_cells[:-1]
             cells = raw_cells
 
-            # Check if this row looks like a header row defining metric columns or column subjects
             header_map: dict[int, tuple[str, str]] = {}
-            role_map: dict[int, str] = {}
+            meta_map: dict[int, tuple[str, Optional[str], bool]] = {}
             for idx, (cell_text, _, _) in enumerate(cells):
                 matched = self._match_table_metric_name(cell_text)
                 if matched:
                     header_map[idx] = matched
-                role = _column_role(cell_text)
-                if role:
-                    role_map[idx] = role
+                meta = _parse_column_meta(cell_text)
+                if meta:
+                    meta_map[idx] = meta
 
             # Key-value row: | Metric | Value | or | Metric | Baseline | Current |
             row_emitted_cols: set[int] = set()
@@ -222,11 +257,14 @@ class MetricClaimExtractor:
                 matched = self._match_table_metric_name(cells[idx][0])
                 if not matched:
                     continue
-                canonical, default_unit = matched
-                # Check all subsequent value cells on this row until another metric name cell is hit
+                canonical, metric_unit = matched
                 for val_idx in range(idx + 1, len(cells)):
                     if self._match_table_metric_name(cells[val_idx][0]):
                         break
+                    # When the table header declares explicit value columns (e.g. Baseline, Current),
+                    # skip unrelated numeric columns such as Threads.
+                    if col_meta and val_idx not in col_meta:
+                        continue
                     val_text, val_start, val_end = cells[val_idx]
                     cleaned_val = re.sub(r"[*_]", "", val_text).strip()
                     m = self._CELL_VALUE_RE.match(cleaned_val)
@@ -234,8 +272,9 @@ class MetricClaimExtractor:
                         continue
                     if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
                         continue
+                    col_subj, col_unit, col_overall = col_meta.get(val_idx, (None, None, False))
                     value = float(m.group(1))
-                    unit = self._normalize_unit(m.group(2)) if m.group(2) else default_unit
+                    unit = self._normalize_unit(m.group(2)) if m.group(2) else (col_unit or metric_unit)
                     if unit == "s" and canonical in RESPONSE_TIME_METRICS:
                         value *= 1000
                         unit = "ms"
@@ -246,13 +285,13 @@ class MetricClaimExtractor:
                         claimed_value=value,
                         unit=unit,
                         context=text[max(0, line_start):min(len(text), val_end + 10)],
-                    ), val_start, val_end, table_role=col_roles.get(val_idx)))
-                    if not col_roles:
+                    ), val_start, val_end, table_subject=col_subj, table_overall=col_overall))
+                    if not col_meta:
                         break
 
             # Columnar data row: header defined metric columns above a separator row
             if col_headers:
-                for col_idx, (canonical, default_unit) in col_headers.items():
+                for col_idx, (canonical, metric_unit) in col_headers.items():
                     if col_idx in row_emitted_cols or col_idx >= len(cells):
                         continue
                     val_text, val_start, val_end = cells[col_idx]
@@ -262,8 +301,9 @@ class MetricClaimExtractor:
                         continue
                     if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
                         continue
+                    col_subj, col_unit, col_overall = col_meta.get(col_idx, (None, None, False))
                     value = float(m.group(1))
-                    unit = self._normalize_unit(m.group(2)) if m.group(2) else default_unit
+                    unit = self._normalize_unit(m.group(2)) if m.group(2) else (col_unit or metric_unit)
                     if unit == "s" and canonical in RESPONSE_TIME_METRICS:
                         value *= 1000
                         unit = "ms"
@@ -273,15 +313,14 @@ class MetricClaimExtractor:
                         claimed_value=value,
                         unit=unit,
                         context=text[max(0, line_start):min(len(text), val_end + 10)],
-                    ), val_start, val_end, table_role=col_roles.get(col_idx)))
+                    ), val_start, val_end, table_subject=col_subj, table_overall=col_overall))
 
-            # Stage header metadata if no numeric claims were emitted on this row
             if not row_emitted_cols:
                 pending_headers = header_map if header_map else None
-                pending_roles = role_map if role_map else None
+                pending_meta = meta_map if meta_map else None
             else:
                 pending_headers = None
-                pending_roles = None
+                pending_meta = None
 
         return spans
 
@@ -412,12 +451,31 @@ class FactValidator:
         ``extra_values`` are measurements of other runs or requirement limits the text may quote.
         May be a flat iterable (legacy) or a dict keyed by canonical metric name.
         """
+        structured_extra: dict[str, dict] | None = None
         extra_by_metric: dict[str, list[float]] | None = None
+        flat_extra: list[float] = []
         if isinstance(extra_values, dict):
-            extra_by_metric = {k: list(v) for k, v in extra_values.items()}
-            flat_extra: list[float] = []
+            if any(k in extra_values for k in ("baseline", "previous", "requirement")) and all(
+                isinstance(v, dict) for v in extra_values.values()
+            ):
+                structured_extra = extra_values
+            else:
+                extra_by_metric = {k: list(v) for k, v in extra_values.items()}
         else:
             flat_extra = list(extra_values)
+
+        def _comparison_candidates(subject: str, metric_name: str, lbl: Optional[str], is_overall_scope: bool) -> list[float]:
+            if structured_extra is not None:
+                subj_data = structured_extra.get(subject) or {}
+                if lbl is not None:
+                    return list(((subj_data.get("labels") or {}).get(lbl) or {}).get(metric_name) or [])
+                if is_overall_scope:
+                    return list((subj_data.get("overall") or {}).get(metric_name) or [])
+                return list((subj_data.get("overall") or {}).get(metric_name) or [])
+            if extra_by_metric is not None:
+                return list(extra_by_metric.get(metric_name, []))
+            return list(flat_extra)
+
         spans = self.extractor.spans(analysis_text)
         mismatches = []
         missing_fields = []
@@ -431,12 +489,14 @@ class FactValidator:
                 continue
 
             before, clause = self._clause(analysis_text, span)
+            after_in_clause = clause[len(before) + (span.end - span.start):]
+            after_seg_end = _SEGMENT_END.search(after_in_clause)
+            after_segment = after_in_clause[:after_seg_end.start()] if after_seg_end else after_in_clause
             label = self._named_label(fact, before)
-            # A request named in this part of the sentence owns the number. One named only in an
-            # earlier part may belong to an earlier item of a list: "search P95 392ms，下单接口 P95 246ms，
-            # 稳态吞吐 194 TPS" once had both later numbers checked against search and "corrected".
             segment = before[max((m.end() for m in _SEGMENT_END.finditer(before)), default=0):]
             listed = label is not None and self._named_label(fact, segment) is None
+            explicit_overall = bool(_OVERALL.search(before)) or span.table_overall
+
             if label is not None and listed:
                 scope = label
                 known = [*self._label_values(fact, label, claim.metric_name), actual,
@@ -445,32 +505,32 @@ class FactValidator:
                 scope, known = label, self._label_values(fact, label, claim.metric_name)
                 if not known:  # The run did not measure this metric for the request; nothing to check.
                     continue
-            elif _OVERALL.search(before):
+            elif explicit_overall:
                 scope, known = "overall", [actual, *self._overall_values(fact, claim.metric_name)]
             else:
                 unbound += 1
                 scope, known = "", [actual, *self._also_measured(fact, claim.metric_name)]
-            # Only accept baseline/previous/target extra values when the claim's own local segment
-            # or table column header attributes the value to that comparison subject.
-            if span.table_role == "comparison":
-                known = (
-                    list(extra_by_metric.get(claim.metric_name, []))
-                    if extra_by_metric is not None
-                    else list(flat_extra)
-                )
-            elif span.table_role == "current":
-                pass
+
+            # Resolve run subject separately from metric scope (overall vs label).
+            comparison_subject: Optional[str] = None
+            strict_comparison = False
+            if span.table_subject in ("baseline", "previous", "requirement"):
+                comparison_subject = span.table_subject
+                strict_comparison = True
+            elif span.table_subject == "current":
+                comparison_subject = None
             else:
-                comp_matches = list(_COMPARISON.finditer(segment))
-                overall_matches = list(_OVERALL.finditer(segment))
-                attributed_to_comparison = bool(comp_matches) and (
-                    not overall_matches or comp_matches[-1].start() > overall_matches[-1].start()
-                )
-                if attributed_to_comparison:
-                    if extra_by_metric is not None:
-                        known += extra_by_metric.get(claim.metric_name, [])
-                    else:
-                        known += flat_extra
+                comparison_subject = _detect_subject(segment) or _detect_subject(after_segment)
+                if comparison_subject is not None:
+                    strict_comparison = True
+
+            if comparison_subject is not None:
+                comp_vals = _comparison_candidates(comparison_subject, claim.metric_name, label, explicit_overall)
+                if strict_comparison:
+                    known = comp_vals
+                else:
+                    known += comp_vals
+
             if not any(self._matches(
                 claimed=claim.claimed_value,
                 actual=value,
@@ -478,12 +538,13 @@ class FactValidator:
                 absolute_ms=self.absolute_ms,
                 tolerance=self.tolerance,
             ) for value in known):
+                actual_for_report = known[0] if known else (None if strict_comparison else actual)
                 mismatches.append({
                     "metric": claim.metric_name,
                     "claimed": claim.claimed_value,
-                    "actual": known[0] if known else actual,
+                    "actual": actual_for_report,
                     "unit": claim.unit or "",
-                    "scope": scope,
+                    "scope": comparison_subject or scope,
                     "context": claim.context,
                 })
 
@@ -494,7 +555,10 @@ class FactValidator:
             lines = ["以下数字声明与原始 JTL 计算结果不符："]
             for m in mismatches:
                 where = f"（{m['scope']}）" if m["scope"] else ""
-                lines.append(f"- {m['metric']}{where}: LLM 声明 {m['claimed']}{m['unit']}，实际 {m['actual']}{m['unit']}")
+                if m["actual"] is None:
+                    lines.append(f"- {m['metric']}{where}: LLM 声明 {m['claimed']}{m['unit']}，未找到对应的参考实测值")
+                else:
+                    lines.append(f"- {m['metric']}{where}: LLM 声明 {m['claimed']}{m['unit']}，实际 {m['actual']}{m['unit']}")
             corrected_summary = "\n".join(lines)
 
         return ValidationResult(

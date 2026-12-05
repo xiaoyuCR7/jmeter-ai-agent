@@ -471,3 +471,78 @@ async def test_verify_report_claims_uses_real_evidence_schema_and_table_units(tm
             assert res["mismatches"] == []
     finally:
         store.executions.pop(exec_id, None)
+
+
+@pytest.mark.asyncio
+async def test_verify_report_claims_subject_scope_and_header_edge_cases(tmp_path):
+    from app.services.ai.memory.validators import FactValidator
+
+    exec_id = "exec_verify_04"
+    report_dir = tmp_path / "reports" / exec_id
+    report_dir.mkdir(parents=True)
+    jtl_path = report_dir / "result.jtl"
+    jtl_path.write_text("timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success\n", encoding="utf-8")
+
+    summary = _make_summary()
+    execution = TestExecutionInfo(
+        id=exec_id,
+        test_plan_id="plan_verify",
+        jmx_path="plan_verify.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        report_dir=str(report_dir),
+        summary=summary,
+    )
+    store.executions[exec_id] = execution
+    fact = fact_ledger.compute_from_summary(
+        summary=summary, execution_id=exec_id, jtl_path=str(jtl_path), module="plan_verify", version="v1"
+    )
+    fact.per_label = {"GET /slow": {"p95_response_time": 500.0}}
+
+    structured = {
+        "baseline": {"overall": {"p95": [200.0]}, "labels": {"GET /slow": {"p95": [500.0]}}},
+        "previous": {"overall": {"p95": [800.0]}, "labels": {}},
+        "requirement": {"overall": {"p95": [300.0]}, "labels": {}},
+    }
+
+    try:
+        # 1. Per-request baseline (500ms) must NOT validate run-wide Baseline cell (overall baseline is 200ms)
+        md_pool = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 500 ms | 120 ms |"
+        assert FactValidator().validate(md_pool, fact, extra_values=structured).is_valid is False
+
+        # 2. Previous-run value (800ms) must NOT validate Baseline cell
+        md_prev_as_base = "| Metric | Baseline | Current |\n| --- | --- | --- |\n| P95 | 800 ms | 120 ms |"
+        assert FactValidator().validate(md_prev_as_base, fact, extra_values=structured).is_valid is False
+
+        # 3. "Current (vs. baseline)" checks against current run (120ms), NOT baseline (200ms)
+        md_cur_vs = "| Metric | Current (vs. baseline) |\n| --- | --- |\n| P95 | 200 ms |"
+        assert FactValidator().validate(md_cur_vs, fact, extra_values=structured).is_valid is False
+        md_cur_vs_ok = "| Metric | Current (vs. baseline) |\n| --- | --- |\n| P95 | 120 ms |"
+        assert FactValidator().validate(md_cur_vs_ok, fact, extra_values=structured).is_valid is True
+
+        # 4. Non-metric column (Threads) is skipped when table declares Baseline/Current columns
+        md_threads = "| Metric | Baseline | Current | Threads |\n| --- | --- | --- | --- |\n| P95 | 200 ms | 120 ms | 10 |"
+        res_threads = FactValidator().validate(md_threads, fact, extra_values=structured)
+        assert res_threads.is_valid is True
+        assert len(res_threads.claims) == 2
+
+        # 5. Value-column declared unit: Baseline (s) | Current (s)
+        md_col_unit = "| Metric | Baseline (s) | Current (s) |\n| --- | --- | --- |\n| P95 | 0.2 | 0.12 |"
+        assert FactValidator().validate(md_col_unit, fact, extra_values=structured).is_valid is True
+
+        # 6. Current (overall) preserves overall scope (must reject endpoint-only 500ms)
+        md_overall_col = "| Metric | Current (overall) |\n| --- | --- |\n| P95 | 500 ms |"
+        assert FactValidator().validate(md_overall_col, fact, extra_values=structured).is_valid is False
+
+        # 7. Prose: "Baseline overall P95 is 200 ms." & "P95 was 200 ms in the baseline." pass,
+        #    while "Compared with the baseline, overall P95 is 200 ms." fails
+        assert FactValidator().validate("Baseline overall P95 is 200 ms.", fact, extra_values=structured).is_valid is True
+        assert FactValidator().validate("P95 was 200 ms in the baseline.", fact, extra_values=structured).is_valid is True
+        assert FactValidator().validate("Compared with the baseline, overall P95 is 200 ms.", fact, extra_values=structured).is_valid is False
+
+        # 8. Missing baseline evidence reports actual=None instead of current-run 120ms
+        empty_extra = {"baseline": {"overall": {}, "labels": {}}, "previous": {"overall": {}, "labels": {}}, "requirement": {"overall": {}, "labels": {}}}
+        res_missing = FactValidator().validate("Baseline P95 is 500 ms.", fact, extra_values=empty_extra)
+        assert res_missing.is_valid is False
+        assert res_missing.mismatches[0]["actual"] is None
+    finally:
+        store.executions.pop(exec_id, None)

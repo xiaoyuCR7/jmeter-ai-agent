@@ -68,7 +68,11 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
             test_type=config.get('test_type', ''),
         )
 
-    extra_by_metric: dict[str, list[float]] = {}
+    comparison_evidence: dict[str, dict] = {
+        'baseline': {'overall': {}, 'labels': {}},
+        'previous': {'overall': {}, 'labels': {}},
+        'requirement': {'overall': {}, 'labels': {}},
+    }
     if execution is not None and execution.summary and execution.summary.total_requests:
         import logging
         from app.services.evidence import build_evidence
@@ -83,31 +87,47 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
             evidence = await build_evidence(execution, execution.summary)
             for item in evidence.requirements.items:
                 m_key = canonical_map.get(item.metric, item.metric)
-                if isinstance(item.expected, (int, float)):
-                    extra_by_metric.setdefault(m_key, []).append(float(item.expected))
+                if not isinstance(item.expected, (int, float)):
+                    continue
+                txn = getattr(item, 'transaction', None)
+                if txn:
+                    lbl_bucket = comparison_evidence['requirement']['labels'].setdefault(txn, {})
+                    lbl_bucket.setdefault(m_key, []).append(float(item.expected))
+                else:
+                    comparison_evidence['requirement']['overall'].setdefault(m_key, []).append(float(item.expected))
             if isinstance(evidence.throughput_cap, (int, float)):
-                extra_by_metric.setdefault('throughput', []).append(float(evidence.throughput_cap))
+                comparison_evidence['requirement']['overall'].setdefault('throughput', []).append(
+                    float(evidence.throughput_cap)
+                )
             baseline_data = evidence.baseline if isinstance(evidence.baseline, dict) else {}
-            for comp in (baseline_data.get('baseline'), baseline_data.get('previous')):
+            for subject_key in ('baseline', 'previous'):
+                comp = baseline_data.get(subject_key)
                 if not isinstance(comp, dict):
                     continue
-                for row in [*(comp.get('deltas') or []), *(comp.get('transactions') or [])]:
+                for row in comp.get('deltas') or []:
                     if not isinstance(row, dict):
                         continue
                     raw_metric = row.get('metric')
-                    if not isinstance(raw_metric, str) or not raw_metric:
+                    val = row.get('baseline')
+                    if isinstance(raw_metric, str) and raw_metric and isinstance(val, (int, float)):
+                        m_key = canonical_map.get(raw_metric, raw_metric)
+                        comparison_evidence[subject_key]['overall'].setdefault(m_key, []).append(float(val))
+                for row in comp.get('transactions') or []:
+                    if not isinstance(row, dict):
                         continue
-                    m_key = canonical_map.get(raw_metric, raw_metric)
-                    for field in ('baseline', 'target'):
-                        val = row.get(field)
-                        if isinstance(val, (int, float)):
-                            extra_by_metric.setdefault(m_key, []).append(float(val))
+                    label = row.get('label') or row.get('transaction')
+                    raw_metric = row.get('metric')
+                    val = row.get('baseline')
+                    if isinstance(label, str) and label and isinstance(raw_metric, str) and raw_metric and isinstance(val, (int, float)):
+                        m_key = canonical_map.get(raw_metric, raw_metric)
+                        lbl_bucket = comparison_evidence[subject_key]['labels'].setdefault(label, {})
+                        lbl_bucket.setdefault(m_key, []).append(float(val))
         except Exception as error:
             logging.getLogger(__name__).warning(
                 "Comparison evidence enrichment failed for %s: %s", execution_id, error
             )
 
-    result = FactValidator().validate(report_text, fact, extra_values=extra_by_metric)
+    result = FactValidator().validate(report_text, fact, extra_values=comparison_evidence)
     mismatches = [
         {
             'metric_name': m.get('metric'),
