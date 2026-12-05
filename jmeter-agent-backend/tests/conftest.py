@@ -48,7 +48,7 @@ config.PATHS_CONFIG_FILE = str(_DATA / 'paths_config.json')
 @pytest.fixture(autouse=True)
 def _trusted_caller(request, monkeypatch):
     """Tests call the app directly; test_local_access.py is where the access checks are tested."""
-    if request.module.__name__ not in ('test_local_access', 'test_headless_guard'):
+    if request.module.__name__ not in ('test_local_access', 'test_headless_guard', 'test_approvals_api'):
         monkeypatch.setattr(local_access, 'is_authorized', lambda scope: True)
         monkeypatch.setattr(local_access, 'is_loopback_client', lambda scope: True)
 

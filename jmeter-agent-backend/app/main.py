@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import routes, shared
+from app.api.approvals import router as approvals_router
 from app.api.mcp_routes import init_mcp_server
 from app.core import local_access
 from app.core.config import settings, validate_deployment_security
@@ -143,6 +144,7 @@ async def health_check():
     return {"status": "healthy"}
 
 
+app.include_router(approvals_router)
 app.include_router(routes.router, prefix="/api/v1")
 
 
