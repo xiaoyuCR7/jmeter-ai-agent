@@ -156,6 +156,39 @@ async def get_execution_junit(execution_id: str):
     return Response(content, media_type="application/xml")
 
 
+@router.get("/executions/{execution_id}/pr-comment")
+async def get_execution_pr_comment(
+    execution_id: str,
+    test_plan_id: Optional[str] = Query(None, description="Optional test plan ID override for idempotent PR marker"),
+):
+    """生成用于 GitHub PR 评论区的幂等性能门禁报告（含基线对比、需求结论、Git 归因与 FactValidator 核验）"""
+    from app.services import pr_reporter
+    from app.services.confirmations import confirmations
+    exe = store.get_execution(execution_id)
+    proj = store.get_project(exe.project_id) if exe else None
+    allowed_projects = {v for v in (exe.project_id if exe else None, proj.name if proj else None) if v}
+    try:
+        all_pending = await confirmations.list_tickets(status="pending")
+        pending_tickets = [
+            tk for tk in all_pending
+            if not allowed_projects or tk.get("project") in allowed_projects
+        ]
+    except Exception:
+        pending_tickets = []
+    try:
+        return await pr_reporter.build_pr_comment(
+            execution_id,
+            test_plan_id=test_plan_id,
+            pending_tickets=pending_tickets,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if 'parsed report' in msg.lower() else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+
+
 LIVE_PUSH_SECONDS = 2.0   # How often the stream looks for something new to send.
 LIVE_KEEPALIVE_SECONDS = 15.0
 
