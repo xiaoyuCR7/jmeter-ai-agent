@@ -7,18 +7,11 @@ import xml.etree.ElementTree as ET
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-_SENSITIVE_HEADER_TOKENS = ("authorization", "api-key", "apikey", "token", "secret", "cookie", "password")
-
 
 def _prop(parent: ET.Element, tag: str, name: str, text: str = "") -> ET.Element:
     el = ET.SubElement(parent, tag, {"name": name})
     el.text = text
     return el
-
-
-def _is_sensitive_header(name: str) -> bool:
-    low = (name or "").strip().lower()
-    return any(tok in low for tok in _SENSITIVE_HEADER_TOKENS)
 
 
 def _add_header_manager(parent_tree: ET.Element, headers: list[tuple[str, str]], name: str = "MCP Headers") -> None:
@@ -171,8 +164,8 @@ def generate_mcp_jmx(
 ) -> str:
     """Generate a zero-Groovy, jmx_lint-clean JMeter JMX plan for MCP Streamable-HTTP load testing.
 
-    Sensitive headers (Authorization, x-api-key, Cookie, etc.) are never hardcoded into the JMX;
-    instead they are parameterized via ``${__P(mcp_header_...,)}`` so no credential ever touches disk.
+    All caller-provided custom headers are parameterized via ``${__P(mcp_header_...,)}`` so no
+    credential ever touches disk.
     """
     if not isinstance(tool_calls, list) or not tool_calls:
         raise ValueError("tool_calls must be a non-empty list")
