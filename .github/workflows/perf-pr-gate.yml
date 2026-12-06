@@ -11,12 +11,20 @@ on:
         description: 'Pull request number to comment on'
         required: false
         type: string
+      approval_ticket_id:
+        description: 'Approved ticket ID to resume a previously gated execution via _meta.approval_ticket_id'
+        required: false
+        type: string
   pull_request:
     types: [labeled, synchronize, reopened]
 
 permissions:
   contents: read
   pull-requests: write
+
+concurrency:
+  group: perf-pr-gate-${{ inputs.pr_number || github.event.pull_request.number || github.ref }}-${{ inputs.test_plan_id || vars.JMETER_PERF_PLAN_ID || 'default' }}
+  cancel-in-progress: false
 
 jobs:
   perf-gate:
@@ -47,6 +55,7 @@ jobs:
           JMETER_AGENT_URL: ${{ secrets.JMETER_AGENT_URL }}
           JMETER_AGENT_MCP_TOKEN: ${{ secrets.JMETER_AGENT_MCP_TOKEN }}
           TEST_PLAN_ID: ${{ inputs.test_plan_id || vars.JMETER_PERF_PLAN_ID }}
+          APPROVAL_TICKET_ID: ${{ inputs.approval_ticket_id || '' }}
           REPO_SLUG: ${{ github.repository }}
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -62,9 +71,15 @@ jobs:
           import urllib.parse
           import urllib.request
 
-          base_url = os.environ['JMETER_AGENT_URL'].rstrip('/')
+          base_url = os.environ['JMETER_AGENT_URL'].strip().rstrip('/')
+          parsed_base = urllib.parse.urlsplit(base_url)
+          if parsed_base.scheme != 'https' or not parsed_base.netloc:
+              print('::error::JMETER_AGENT_URL must use an explicit https:// origin before sending MCP bearer credentials.')
+              sys.exit(1)
+
           token = os.environ['JMETER_AGENT_MCP_TOKEN']
           plan_ref = os.environ.get('TEST_PLAN_ID', '').strip()
+          approval_ticket_id = os.environ.get('APPROVAL_TICKET_ID', '').strip()
           if not plan_ref:
               print('::error::TEST_PLAN_ID / vars.JMETER_PERF_PLAN_ID is required.')
               sys.exit(1)
@@ -97,8 +112,11 @@ jobs:
                   sys.exit(1)
               return resp.get('result', {})
 
-          def mcp_tool(name, arguments):
-              result = mcp_call('tools/call', {'name': name, 'arguments': arguments})
+          def mcp_tool(name, arguments, meta=None):
+              params = {'name': name, 'arguments': arguments}
+              if meta:
+                  params['_meta'] = meta
+              result = mcp_call('tools/call', params)
               text = ''
               contents = result.get('content') or []
               if contents and isinstance(contents[0], dict):
@@ -145,15 +163,21 @@ jobs:
           if pr_raw.isdigit():
               git_context['pr_number'] = int(pr_raw)
 
-          # 4. Trigger execution via MCP execute_test
+          # 4. Trigger execution via MCP execute_test (pass _meta.approval_ticket_id when resuming)
           exec_args = {'jmx_path': jmx_path}
           if git_context:
               exec_args['git_context'] = git_context
-          is_error, start_data = mcp_tool('execute_test', exec_args)
+          exec_meta = {'approval_ticket_id': approval_ticket_id} if approval_ticket_id else None
+          is_error, start_data = mcp_tool('execute_test', exec_args, meta=exec_meta)
           if is_error or 'error' in start_data or not start_data.get('execution_id'):
               nested = start_data.get('data') if isinstance(start_data, dict) else None
               if isinstance(nested, dict) and nested.get('status') == 'approval_required':
-                  print(f"::error::Approval required (ticket_id={nested.get('ticket_id')}): {nested.get('reason')}")
+                  tid = nested.get('ticket_id')
+                  print(
+                      f"::error::Approval required (ticket_id={tid}): {nested.get('reason')}. "
+                      f"After an operator approves ticket {tid} via POST /api/v1/approvals/{tid}/decide, "
+                      f"re-run this workflow via workflow_dispatch with approval_ticket_id={tid} and the same test_plan_id."
+                  )
               else:
                   print(f'::error::Failed to start remote JMeter execution: {start_data}')
               sys.exit(1)
@@ -215,7 +239,15 @@ jobs:
             }
             const { owner, repo } = context.repo;
             const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
-            const existing = marker ? comments.find((c) => c.body && c.body.includes(marker)) : undefined;
+            const existing = marker
+              ? comments.find(
+                  (c) =>
+                    c.user &&
+                    c.user.login === 'github-actions[bot]' &&
+                    c.body &&
+                    c.body.includes(marker)
+                )
+              : undefined;
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
