@@ -203,11 +203,14 @@ def _build_git_correlation(
             )
             inspected_dict = inspected.model_dump()
             for k, v in inspected_dict.items():
+                if k == 'diff_excerpt':
+                    continue
                 if v and not git_meta.get(k):
                     git_meta[k] = v
         except Exception as err:
             logger.debug('Local git inspection skipped for %s: %s', execution.id, err)
 
+    git_meta.pop('diff_excerpt', None)
     if not git_meta:
         return None, []
 
@@ -299,18 +302,24 @@ class WatchdogAgent:
             is_txn_scoped = bool(top_reg.get('label') or top_reg.get('transaction'))
             resolved_label: Optional[str] = None
             if is_txn_scoped:
-                cand_labels: list[str] = []
-                if isinstance(top_reg.get('label'), str) and top_reg['label'].strip():
-                    cand_labels.append(top_reg['label'].strip())
-                for ml in top_reg.get('matched_labels') or []:
-                    if isinstance(ml, str) and ml.strip():
-                        cand_labels.append(ml.strip())
-                if isinstance(top_reg.get('transaction'), str) and top_reg['transaction'].strip():
-                    cand_labels.append(top_reg['transaction'].strip())
-                for cand in cand_labels:
-                    if not per_label_keys or cand in per_label_keys:
-                        resolved_label = cand
-                        break
+                matched_clean = [
+                    ml.strip() for ml in (top_reg.get('matched_labels') or [])
+                    if isinstance(ml, str) and ml.strip()
+                ]
+                if len(matched_clean) > 1:
+                    # prediction.label supports a single sampler; leave prediction unset for multi-sampler requirements
+                    resolved_label = None
+                else:
+                    cand_labels: list[str] = []
+                    if isinstance(top_reg.get('label'), str) and top_reg['label'].strip():
+                        cand_labels.append(top_reg['label'].strip())
+                    cand_labels.extend(matched_clean)
+                    if isinstance(top_reg.get('transaction'), str) and top_reg['transaction'].strip():
+                        cand_labels.append(top_reg['transaction'].strip())
+                    for cand in cand_labels:
+                        if not per_label_keys or cand in per_label_keys:
+                            resolved_label = cand
+                            break
             # Never fall back to overall scope for a transaction-scoped regression whose sampler label cannot be resolved
             if isinstance(target_val, (int, float)) and (not is_txn_scoped or resolved_label is not None):
                 prediction_obj = {
