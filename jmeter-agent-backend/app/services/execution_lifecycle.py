@@ -549,6 +549,12 @@ class ExecutionLifecycle:
             if live_env_fp != expected_env_fingerprint:
                 raise ValueError('Active project environment changed after approval; re-approval is required.')
 
+        if active is not None:
+            fingerprint = active.fingerprint()
+        else:
+            environment = project.environment.model_dump() if project else {}
+            fingerprint = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
+
         req_concurrency = max(1, int(workload_spec.get('concurrency') or 1))
         if active is not None and active.max_threads and req_concurrency > active.max_threads:
             raise ValueError(tr(
@@ -625,6 +631,7 @@ class ExecutionLifecycle:
             'project_id': project_id,
             'test_plan_id': plan_id,
             'environment_id': environment_id,
+            'environment_fingerprint': fingerprint,
             'engine': engine,
             'workload_kind': str(safe_spec.get('workload_kind') or 'llm_sse'),
             'test_config': {

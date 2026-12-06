@@ -145,7 +145,6 @@ _SENSITIVE_KEY_TOKENS = (
     'api_key', 'apikey', 'token', 'secret', 'password', 'authorization', 'cookie', 'x-api-key', 'x_api_key',
 )
 _SAFE_KEY_NAMES = frozenset({'api_key_env', 'max_tokens'})
-_SAFE_STORED_HEADERS = frozenset({'content-type', 'accept'})
 
 
 def _redact_url_credentials(url: str) -> str:
@@ -191,13 +190,10 @@ def _redact_dict(mapping: dict) -> dict:
         elif _is_sensitive_key(key_str):
             sanitized[key] = '<redacted>' if val not in (None, '') else val
         elif low in ('headers', 'custom_headers') and isinstance(val, dict):
-            redacted_hdrs = {}
-            for h_key, h_val in val.items():
-                if str(h_key).strip().lower() in _SAFE_STORED_HEADERS:
-                    redacted_hdrs[h_key] = h_val
-                else:
-                    redacted_hdrs[h_key] = '<redacted>' if h_val not in (None, '') else h_val
-            sanitized[key] = redacted_hdrs
+            sanitized[key] = {
+                h_key: ('<redacted>' if h_val not in (None, '') else h_val)
+                for h_key, h_val in val.items()
+            }
         else:
             sanitized[key] = _redact_value(val)
     return sanitized

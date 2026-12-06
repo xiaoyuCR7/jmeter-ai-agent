@@ -30,6 +30,8 @@ def _resolve_runtime_headers(
             val_s = str(v)
             if not key_s or "\n" in key_s or "\r" in key_s or "\n" in val_s or "\r" in val_s:
                 raise ValueError(f"Invalid header key/value for {key_s!r}")
+            if key_s.lower() == "host":
+                raise ValueError("Custom Host header is not allowed")
             runtime_headers[key_s] = val_s
 
     resolved_key = (api_key or "").strip()
