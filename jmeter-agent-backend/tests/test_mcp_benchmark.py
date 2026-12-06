@@ -477,6 +477,7 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
     stats = {
         "deleted": [],
         "delete_versions": [],
+        "notif_versions": [],
         "tool_versions": [],
         "tool_calls_after_bad_init": 0,
         "fail_init_notif": False,
@@ -520,6 +521,7 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
                     sid=f"s-{rid}",
                 )
             if method == "notifications/initialized":
+                stats["notif_versions"].append(self.headers.get("MCP-Protocol-Version"))
                 if stats["fail_init_notif"]:
                     return self._send_json(503, {"error": "not_ready"})
                 self.send_response(202)
@@ -599,7 +601,8 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         # 1. Keep-open SSE completes while stream is STILL held open, skips server-initiated request with same id,
-        #    handles CR-only endings, excludes slow DELETE from tool latency, and sends negotiated MCP-Protocol-Version.
+        #    handles CR-only endings, excludes slow DELETE from tool latency, and sends negotiated MCP-Protocol-Version
+        #    (requesting 2025-03-26 while server negotiates 2025-06-18).
         stats["slow_delete_s"] = 0.25
         try:
             ex1 = await execution_lifecycle.submit_native_workload(
@@ -607,7 +610,7 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
                     "workload_kind": "mcp",
                     "target_url": f"http://127.0.0.1:{port}/mcp",
                     "protocol": "mcp_streamable_http",
-                    "protocol_version": "2025-06-18",
+                    "protocol_version": "2025-03-26",
                     "session_mode": "new_session_per_request",
                     "tool_calls": [{"name": "keepopen_sse", "arguments": {}, "weight": 1}],
                     "concurrency": 1,
@@ -632,6 +635,7 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
             # Tool latency must exclude the 250ms slow DELETE cleanup
             assert recs1[0]["total_ms"] < 200.0
             assert len(stats["deleted"]) >= 1
+            assert "2025-06-18" in stats["notif_versions"]
             assert "2025-06-18" in stats["tool_versions"]
             assert "2025-06-18" in stats["delete_versions"]
         finally:
@@ -706,25 +710,64 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
 
 
 def test_mcp_environment_retargeting_blocks_metadata_and_updates_dns_pin():
+    import xml.etree.ElementTree as ET
     from app.services.jmeter import environment as jmeter_env
 
     plan = generate_mcp_jmx(
         "https://mcp.example.com/mcp",
         [{"name": "echo", "arguments": {}}],
         pinned_ips=("93.184.216.34",),
-    ).encode("utf-8")
+    )
+    # Add an unrelated fixture host mapping to verify retargeting preserves non-replaced DNS pins
+    root = ET.fromstring(plan)
+    hosts_coll = root.find(".//DNSCacheManager/collectionProp[@name='DNSCacheManager.hosts']")
+    assert hosts_coll is not None
+    extra = ET.SubElement(hosts_coll, "elementProp", {"name": "fixture.internal", "elementType": "StaticHost"})
+    n = ET.SubElement(extra, "stringProp", {"name": "StaticHost.Name"})
+    n.text = "fixture.internal"
+    a = ET.SubElement(extra, "stringProp", {"name": "StaticHost.Address"})
+    a.text = "10.0.0.5"
+    plan_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
     # Retargeting an MCP plan to a cloud metadata address must be rejected
     with pytest.raises(ValueError, match="metadata|blocked"):
-        jmeter_env.apply(plan, {"base_url": "http://169.254.169.254/latest"}, [])
+        jmeter_env.apply(plan_bytes, {"base_url": "http://169.254.169.254/latest"}, [])
 
-    # Retargeting to localhost updates DNSCacheManager to pin localhost and removes stale mcp.example.com pin
-    retargeted, applied = jmeter_env.apply(plan, {"base_url": "http://localhost:8080/mcp"}, [])
+    # Retargeting to localhost updates only replaced host and preserves fixture.internal
+    retargeted, applied = jmeter_env.apply(plan_bytes, {"base_url": "http://localhost:8080/mcp"}, [])
     assert applied["hosts_replaced"] == ["mcp.example.com"]
     xml_out = retargeted.decode("utf-8")
     assert "mcp.example.com" not in xml_out
-    assert "DNSCacheManager" in xml_out
+    assert "fixture.internal" in xml_out and "10.0.0.5" in xml_out
     assert "127.0.0.1" in xml_out or "::1" in xml_out
+
+
+def test_report_parser_excludes_mcp_maintenance_labels_from_aggregates_and_sse_blank_line(tmp_path):
+    from app.services.jmeter.report_parser import ReportParser
+    from app.services.mcp_benchmark import _extract_jsonrpc_from_sse
+
+    # 1. Space-only line must NOT dispatch an SSE event
+    with pytest.raises(ValueError, match="No matching JSON-RPC"):
+        _extract_jsonrpc_from_sse('data: {"jsonrpc":"2.0","id":1,"result":{"content":[]}}\n \n', expected_id=1)
+
+    # 2. MCP maintenance rows stay in per_label but do not dilute tool aggregate error_rate/total_requests
+    jtl = tmp_path / "result.jtl"
+    jtl.write_text(
+        "timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect\n"
+        "1700000000000,10,mcp:initialize,200,OK,TG 1-1,text,true,,100,100,1,1,http://127.0.0.1/mcp,10,0,1\n"
+        "1700000000015,5,mcp:notifications/initialized,202,Accepted,TG 1-1,text,true,,0,50,1,1,http://127.0.0.1/mcp,5,0,0\n"
+        "1700000000025,20,mcp:fail_tool,200,OK,TG 1-1,text,false,isError,120,80,1,1,http://127.0.0.1/mcp,20,0,0\n"
+        "1700000000050,500,mcp:session_cleanup,405,Method Not Allowed,TG 1-1,text,true,,0,40,1,1,http://127.0.0.1/mcp,500,0,0\n",
+        encoding="utf-8",
+    )
+    summary = ReportParser().parse_jtl(str(jtl))
+    assert summary.total_requests == 1
+    assert summary.error_rate == 100.0
+    assert summary.avg_response_time == 20.0
+    assert summary.per_label is not None
+    assert "mcp:fail_tool" in summary.per_label
+    assert "mcp:initialize" in summary.per_label and summary.per_label["mcp:initialize"]["is_maintenance"] is True
+    assert "mcp:session_cleanup" in summary.per_label and summary.per_label["mcp:session_cleanup"]["is_maintenance"] is True
 
 
 @pytest.mark.asyncio

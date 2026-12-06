@@ -101,6 +101,31 @@ def _add_response_assertion(
     ET.SubElement(sampler_tree, "hashTree")
 
 
+def _add_json_post_processor(
+    sampler_tree: ET.Element,
+    *,
+    testname: str,
+    refname: str,
+    json_path: str,
+    default: str = "",
+) -> None:
+    jp = ET.SubElement(
+        sampler_tree,
+        "JSONPostProcessor",
+        {
+            "guiclass": "JSONPostProcessorGui",
+            "testclass": "JSONPostProcessor",
+            "testname": testname,
+            "enabled": "true",
+        },
+    )
+    _prop(jp, "stringProp", "JSONPostProcessor.referenceNames", refname)
+    _prop(jp, "stringProp", "JSONPostProcessor.jsonPathExprs", json_path)
+    _prop(jp, "stringProp", "JSONPostProcessor.match_numbers", "1")
+    _prop(jp, "stringProp", "JSONPostProcessor.defaultValues", default)
+    ET.SubElement(sampler_tree, "hashTree")
+
+
 def _add_regex_extractor(
     sampler_tree: ET.Element,
     *,
@@ -409,6 +434,13 @@ def _add_mcp_handshake(
         template="true",
         default="false",
     )
+    _add_json_post_processor(
+        init_tree,
+        testname="Extract Negotiated MCP Protocol Version",
+        refname="mcp_protocol_version",
+        json_path="$.result.protocolVersion",
+        default=protocol_version,
+    )
 
     if_init_ok_tree = _add_if_controller(
         parent_tree,
@@ -419,7 +451,14 @@ def _add_mcp_handshake(
     notif_tree = _add_jsonrpc_sampler(
         if_init_ok_tree, testname="mcp:notifications/initialized", path=path, body_json=notif_body
     )
-    _add_header_manager(notif_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
+    _add_header_manager(
+        notif_tree,
+        [
+            ("Mcp-Session-Id", "${mcp_session_id}"),
+            ("MCP-Protocol-Version", "${mcp_protocol_version}"),
+        ],
+        name="MCP Session Header",
+    )
     _add_response_assertion(
         notif_tree,
         testname="MCP Initialized HTTP 2xx",
@@ -455,7 +494,14 @@ def _add_mcp_session_cleanup(parent_tree: ET.Element, *, path: str) -> None:
         connect_timeout_ms=2000,
         response_timeout_ms=2000,
     )
-    _add_header_manager(del_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Cleanup Session Header")
+    _add_header_manager(
+        del_tree,
+        [
+            ("Mcp-Session-Id", "${mcp_session_id}"),
+            ("MCP-Protocol-Version", "${mcp_protocol_version}"),
+        ],
+        name="MCP Cleanup Session Header",
+    )
     _add_response_assertion(
         del_tree,
         testname="MCP Cleanup Best-Effort",
@@ -481,7 +527,14 @@ def _add_mcp_tool_sampler(
         sampler_index=sampler_index,
     )
     call_tree = _add_jsonrpc_sampler(parent_tree, testname=f"mcp:{tool_name}", path=path, body_json=call_body)
-    _add_header_manager(call_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
+    _add_header_manager(
+        call_tree,
+        [
+            ("Mcp-Session-Id", "${mcp_session_id}"),
+            ("MCP-Protocol-Version", "${mcp_protocol_version}"),
+        ],
+        name="MCP Session Header",
+    )
     _add_response_assertion(
         call_tree,
         testname=f"MCP {tool_name} HTTP 2xx",
@@ -632,7 +685,7 @@ def generate_mcp_jmx(
             low = ks.lower()
             if low == "host":
                 raise ValueError("Custom Host header is not allowed")
-            if low in ("content-type", "accept", "mcp-session-id"):
+            if low in ("content-type", "accept", "mcp-session-id", "mcp-protocol-version"):
                 continue
             if _is_credential_header(ks) and not is_loopback:
                 raise ValueError(
@@ -673,7 +726,12 @@ def generate_mcp_jmx(
         },
     )
     udv_coll = ET.SubElement(udv, "collectionProp", {"name": "Arguments.arguments"})
-    for var_name, var_val in (("mcp_session_id", ""), ("mcp_has_session", "false"), ("mcp_session_ready", "false")):
+    for var_name, var_val in (
+        ("mcp_session_id", ""),
+        ("mcp_has_session", "false"),
+        ("mcp_session_ready", "false"),
+        ("mcp_protocol_version", protocol_version),
+    ):
         arg_el = ET.SubElement(udv_coll, "elementProp", {"name": var_name, "elementType": "Argument"})
         _prop(arg_el, "stringProp", "Argument.name", var_name)
         _prop(arg_el, "stringProp", "Argument.value", var_val)

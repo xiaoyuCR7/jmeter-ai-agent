@@ -246,13 +246,16 @@ async def _read_bounded_mcp_sse(
     def _consume_line(raw_line: str) -> Optional[dict[str, Any]]:
         if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
             raise ValueError("MCP SSE line exceeded maximum allowed size")
-        stripped = raw_line.strip()
-        if not stripped:
+        # Per SSE specification, only a truly empty line dispatches the event (whitespace-only lines do not).
+        if raw_line == "":
             return _try_flush_event()
-        if stripped.startswith(":"):
+        if raw_line.startswith(":"):
             return None
-        if stripped.startswith("data:"):
-            data_lines.append(stripped[5:].lstrip())
+        if raw_line.startswith("data:"):
+            val = raw_line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
         return None
 
     def _process_text(text_chunk: str) -> Optional[dict[str, Any]]:
@@ -360,14 +363,16 @@ def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = Non
     for raw_line in lines[:-1]:
         if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
             raise ValueError("MCP SSE line exceeded maximum allowed size")
-        line = raw_line.strip()
-        if not line:
+        if raw_line == "":
             _flush()
             continue
-        if line.startswith(":"):
+        if raw_line.startswith(":"):
             continue
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
+        if raw_line.startswith("data:"):
+            val = raw_line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
 
     if expected_id is not None:
         for item in candidates:
@@ -497,7 +502,7 @@ async def discover_mcp_server(
             session_id = (init_headers.get("mcp-session-id") or "").strip()
             init_res = init_resp.get("result") if isinstance(init_resp, dict) and isinstance(init_resp.get("result"), dict) else {}
             negotiated_version = str(init_res.get("protocolVersion") or "").strip()
-            session_headers = dict(base_headers)
+            session_headers = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
             if session_id:
                 session_headers["Mcp-Session-Id"] = session_id
             if negotiated_version:
@@ -583,7 +588,7 @@ async def discover_mcp_server(
         finally:
             if session_id:
                 try:
-                    del_headers = dict(base_headers)
+                    del_headers = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
                     del_headers["Mcp-Session-Id"] = session_id
                     if "negotiated_version" in locals() and negotiated_version:
                         del_headers["MCP-Protocol-Version"] = negotiated_version

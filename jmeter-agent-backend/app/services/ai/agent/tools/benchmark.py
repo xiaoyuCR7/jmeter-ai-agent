@@ -503,7 +503,9 @@ benchmark_tools = [
         name="generate_mcp_test_plan",
         description=(
             "Generate a zero-Groovy, jmx_lint-clean JMeter JMX test plan for an MCP Streamable-HTTP server "
-            "with JSON-RPC 2.0 session initialization, Mcp-Session-Id extraction, and JSON-RPC error / isError assertions."
+            "returning application/json responses (with JSON-RPC 2.0 session initialization, Mcp-Session-Id and "
+            "MCP-Protocol-Version handling, and JSONPath envelope/isError assertions). For SSE-streaming or "
+            "authenticated remote MCP endpoints, use run_mcp_benchmark with engine='async_stream'."
         ),
         parameters={
             "type": "object",
@@ -535,7 +537,16 @@ benchmark_tools = [
             "properties": {
                 "target_url": {"type": "string", "description": "Full http(s) MCP Streamable-HTTP endpoint URL"},
                 "tool_calls": _MCP_TOOL_CALL_SCHEMA,
-                "engine": {"type": "string", "enum": ["async_stream", "jmeter"], "default": "async_stream"},
+                "engine": {
+                    "type": "string",
+                    "enum": ["async_stream", "jmeter"],
+                    "default": "async_stream",
+                    "description": (
+                        "Execution engine: 'async_stream' (default, zero-Java, supports JSON and SSE responses plus "
+                        "authenticated/query-bearing remote MCP targets) or 'jmeter' (zero-Groovy JMX plan for "
+                        "unauthenticated application/json MCP responses only; SSE-streaming servers require 'async_stream')."
+                    ),
+                },
                 "concurrency": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_CONCURRENCY, "default": 2},
                 "duration_seconds": {"type": "integer", "minimum": 1, "default": 30},
                 "ramp_up_seconds": {"type": "integer", "minimum": 0, "default": 0},

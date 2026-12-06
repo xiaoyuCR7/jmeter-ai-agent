@@ -991,6 +991,11 @@ class AsyncStreamEngine:
 
         rpc_id_seq = vu_idx * 100000 + 1
 
+        class _HandshakeTimeoutError(asyncio.TimeoutError):
+            def __init__(self, occurred_at: float):
+                super().__init__()
+                self.occurred_at = occurred_at
+
         async def _terminate_session(
             session_id: Optional[str],
             *,
@@ -999,7 +1004,7 @@ class AsyncStreamEngine:
             """Best-effort bounded MCP session termination (DELETE); closes response without buffering body."""
             if not session_id:
                 return
-            del_hdrs = dict(base_headers)
+            del_hdrs = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
             del_hdrs["Mcp-Session-Id"] = session_id
             if negotiated_version:
                 del_hdrs["MCP-Protocol-Version"] = negotiated_version
@@ -1021,7 +1026,7 @@ class AsyncStreamEngine:
             expect_response: bool = True,
         ) -> tuple[int, dict[str, Any] | None, Optional[str], int, Optional[str]]:
             """Return (status_code, parsed_jsonrpc, new_session_id, recv_bytes, error_code)."""
-            hdrs = dict(base_headers)
+            hdrs = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
             if session_id:
                 hdrs["Mcp-Session-Id"] = session_id
             if mcp_protocol_version:
@@ -1128,12 +1133,15 @@ class AsyncStreamEngine:
                 raw_ver = init_res.get("protocolVersion")
                 negotiated_ver = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
                 notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
-                n_status, _, _, _, n_err = await _send_mcp_rpc(
-                    notif_payload,
-                    session_id=owned_sid,
-                    mcp_protocol_version=negotiated_ver,
-                    expect_response=False,
-                )
+                try:
+                    n_status, _, _, _, n_err = await _send_mcp_rpc(
+                        notif_payload,
+                        session_id=owned_sid,
+                        mcp_protocol_version=negotiated_ver,
+                        expect_response=False,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise _HandshakeTimeoutError(time.monotonic()) from exc
                 if n_err is not None:
                     return None, None, n_err, n_status
                 handshake_ok = True
@@ -1169,7 +1177,7 @@ class AsyncStreamEngine:
                 start_ts_ms = int(time.time() * 1000)
                 req_start = time.monotonic()
                 req_end: Optional[float] = None
-                session_to_cleanup: Optional[tuple[str, Optional[str]]] = None
+                sessions_to_cleanup: list[tuple[str, Optional[str]]] = []
 
                 status_code = 0
                 recv_bytes = 0
@@ -1210,7 +1218,7 @@ class AsyncStreamEngine:
                         req_end = time.monotonic()
                         if new_sid and session_mode == "reuse_session":
                             if active_session_id and active_session_id != new_sid:
-                                session_to_cleanup = (active_session_id, active_protocol_version)
+                                sessions_to_cleanup.append((active_session_id, active_protocol_version))
                             active_session_id = new_sid
                         if rpc_err_code is not None:
                             protocol_error_code = rpc_err_code
@@ -1219,7 +1227,7 @@ class AsyncStreamEngine:
                                 interrupted = True
                             if status_code in (400, 404):
                                 if active_session_id:
-                                    session_to_cleanup = (active_session_id, active_protocol_version)
+                                    sessions_to_cleanup.append((active_session_id, active_protocol_version))
                                 session_ready = False
                                 active_session_id = None
                                 active_protocol_version = None
@@ -1232,8 +1240,8 @@ class AsyncStreamEngine:
                             else:
                                 protocol_error_code = call_err or "invalid_jsonrpc_envelope"
                                 failure_msg = protocol_error_code
-                except asyncio.TimeoutError:
-                    req_end = time.monotonic()
+                except asyncio.TimeoutError as exc:
+                    req_end = getattr(exc, "occurred_at", time.monotonic())
                     if req_end >= deadline:
                         cutoff_ms = round((req_end - req_start) * 1000.0, 3)
                         cutoff_row = {
@@ -1285,8 +1293,7 @@ class AsyncStreamEngine:
                     # Capture end time before any session DELETE cleanup so cleanup latency never pollutes tool metrics.
                     if req_end is None:
                         req_end = time.monotonic()
-                    if session_to_cleanup is not None:
-                        old_sid, old_ver = session_to_cleanup
+                    for old_sid, old_ver in sessions_to_cleanup:
                         await _terminate_session(old_sid, negotiated_version=old_ver)
                     if session_mode == "new_session_per_request":
                         if active_session_id:

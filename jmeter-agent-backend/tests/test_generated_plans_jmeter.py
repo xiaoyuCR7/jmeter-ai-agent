@@ -178,6 +178,7 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         "seen_sessions": [],
         "seen_hosts": [],
         "seen_accepts": [],
+        "seen_versions": [],
         "seen_ids": [],
         "deleted_sessions": [],
         "fail_notif": False,
@@ -204,6 +205,7 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
             sid = self.headers.get('Mcp-Session-Id')
             if sid:
                 state["deleted_sessions"].append(sid)
+            state["seen_versions"].append(('delete', self.headers.get('MCP-Protocol-Version')))
             # Return 405 to verify JMeter tolerates servers that decline DELETE without failing the run
             self.send_response(405)
             self.send_header('Content-Length', '0')
@@ -222,10 +224,11 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
                 state["init_count"] += 1
                 return self._reply(200, {
                     'jsonrpc': '2.0', 'id': req_id,
-                    'result': {'protocolVersion': '2025-03-26', 'serverInfo': {'name': 'mock', 'version': '1.0'}},
+                    'result': {'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'mock', 'version': '1.0'}},
                 }, session_id=f'jmeter-sess-{state["init_count"]}')
             if method == 'notifications/initialized':
                 state["seen_sessions"].append(('notif', sid))
+                state["seen_versions"].append(('notif', self.headers.get('MCP-Protocol-Version')))
                 if state["fail_notif"]:
                     return self._reply(503, {'error': 'unavailable'})
                 self.send_response(202)
@@ -235,6 +238,7 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
             if method == 'tools/call':
                 name = (req.get('params') or {}).get('name')
                 state["seen_sessions"].append((name, sid))
+                state["seen_versions"].append((name, self.headers.get('MCP-Protocol-Version')))
                 state["tool_hits"][name] += 1
                 if name in ('echo', 'echo_two'):
                     # Nested "error" and "isError":true text inside valid result must NOT false-fail
@@ -309,6 +313,8 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         assert all('application/json' in a and 'text/event-stream' in a for a in state["seen_accepts"])
         # Every JSON-RPC request in the session must have a unique ID across initialize & all tool samplers
         assert len(state["seen_ids"]) == len(set(state["seen_ids"]))
+        # Negotiated protocolVersion (2025-06-18) must be sent on follow-up requests
+        assert all(ver == '2025-06-18' for _, ver in state["seen_versions"])
 
         # 2. Failed handshake (notifications/initialized 503) must skip tools/call
         state["fail_notif"] = True
@@ -342,8 +348,9 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         tool_sids = [sid for name, sid in state["seen_sessions"] if name in ('echo', 'fail_tool')]
         assert len(tool_sids) == 2 and len(set(tool_sids)) == 2
         assert set(tool_sids).issubset(set(state["deleted_sessions"]))
-        # Best-effort cleanup tolerates 405 without failing
+        # Best-effort cleanup tolerates 405 without failing and carries negotiated MCP-Protocol-Version
         cleanup_rows = [r for r in per_req_rows if r['label'] == 'mcp:session_cleanup']
         assert len(cleanup_rows) == 2 and all(r['success'] == 'true' for r in cleanup_rows)
+        assert any(kind == 'delete' and ver == '2025-06-18' for kind, ver in state["seen_versions"])
     finally:
         server.shutdown()
