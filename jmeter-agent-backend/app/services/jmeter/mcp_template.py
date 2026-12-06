@@ -2,10 +2,47 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import xml.etree.ElementTree as ET
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from urllib.parse import urlsplit
+
+_CREDENTIAL_HEADER_TOKENS = (
+    "authorization",
+    "cookie",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "api_key",
+    "password",
+    "credential",
+    "auth",
+    "key",
+)
+
+
+def _is_credential_header(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return any(tok in low for tok in _CREDENTIAL_HEADER_TOKENS)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _is_loopback_target(domain: str, pinned_ips: Optional[Sequence[str]] = None) -> bool:
+    if pinned_ips:
+        return all(ipaddress.ip_address(ip).is_loopback for ip in pinned_ips)
+    if _is_ip_literal(domain):
+        return ipaddress.ip_address(domain.strip("[]")).is_loopback
+    return domain.strip().lower().rstrip(".") == "localhost"
 
 
 def _prop(parent: ET.Element, tag: str, name: str, text: str = "") -> ET.Element:
@@ -147,6 +184,228 @@ def _jsonrpc_with_counter_id(method: str, params: dict[str, Any]) -> str:
     return body.replace('"__JMETER_COUNTER_ID__"', "${__counter(TRUE,)}")
 
 
+def _add_jsonpath_assertion(
+    sampler_tree: ET.Element,
+    *,
+    testname: str,
+    json_path: str,
+    expected_value: str = "",
+    json_validation: bool = False,
+    expect_null: bool = False,
+    invert: bool = False,
+    is_regex: bool = False,
+) -> None:
+    ja = ET.SubElement(
+        sampler_tree,
+        "JSONPathAssertion",
+        {
+            "guiclass": "JSONPathAssertionGui",
+            "testclass": "JSONPathAssertion",
+            "testname": testname,
+            "enabled": "true",
+        },
+    )
+    _prop(ja, "stringProp", "JSON_PATH", json_path)
+    _prop(ja, "stringProp", "EXPECTED_VALUE", expected_value)
+    _prop(ja, "boolProp", "JSONVALIDATION", "true" if json_validation else "false")
+    _prop(ja, "boolProp", "EXPECT_NULL", "true" if expect_null else "false")
+    _prop(ja, "boolProp", "INVERT", "true" if invert else "false")
+    _prop(ja, "boolProp", "ISREGEX", "true" if is_regex else "false")
+    ET.SubElement(sampler_tree, "hashTree")
+
+
+def _add_if_controller(parent_tree: ET.Element, *, testname: str, condition: str) -> ET.Element:
+    ctrl = ET.SubElement(
+        parent_tree,
+        "IfController",
+        {
+            "guiclass": "IfControllerPanel",
+            "testclass": "IfController",
+            "testname": testname,
+            "enabled": "true",
+        },
+    )
+    _prop(ctrl, "stringProp", "IfController.condition", condition)
+    _prop(ctrl, "boolProp", "IfController.evaluateAll", "false")
+    _prop(ctrl, "boolProp", "IfController.useExpression", "true")
+    return ET.SubElement(parent_tree, "hashTree")
+
+
+def _add_loop_controller(parent_tree: ET.Element, *, testname: str, loops: int) -> ET.Element:
+    ctrl = ET.SubElement(
+        parent_tree,
+        "LoopController",
+        {
+            "guiclass": "LoopControlPanel",
+            "testclass": "LoopController",
+            "testname": testname,
+            "enabled": "true",
+        },
+    )
+    _prop(ctrl, "boolProp", "LoopController.continue_forever", "false")
+    _prop(ctrl, "stringProp", "LoopController.loops", str(max(1, int(loops))))
+    return ET.SubElement(parent_tree, "hashTree")
+
+
+def _add_dns_cache_manager(parent_tree: ET.Element, domain: str, pinned_ip: str) -> None:
+    """Bind a hostname to a pre-validated IP address while preserving Host header & TLS SNI."""
+    dns = ET.SubElement(
+        parent_tree,
+        "DNSCacheManager",
+        {
+            "guiclass": "DNSCachePanel",
+            "testclass": "DNSCacheManager",
+            "testname": "MCP Pinned DNS Resolver",
+            "enabled": "true",
+        },
+    )
+    ET.SubElement(dns, "collectionProp", {"name": "DNSCacheManager.servers"})
+    hosts = ET.SubElement(dns, "collectionProp", {"name": "DNSCacheManager.hosts"})
+    entry = ET.SubElement(hosts, "elementProp", {"name": domain, "elementType": "StaticHost"})
+    _prop(entry, "stringProp", "StaticHost.Name", domain)
+    _prop(entry, "stringProp", "StaticHost.Address", pinned_ip)
+    _prop(dns, "boolProp", "DNSCacheManager.clearEachIteration", "false")
+    _prop(dns, "boolProp", "DNSCacheManager.isCustomResolver", "true")
+    ET.SubElement(parent_tree, "hashTree")
+
+
+def _add_mcp_handshake(
+    parent_tree: ET.Element,
+    *,
+    path: str,
+    protocol_version: str,
+    set_ready_var: bool,
+) -> ET.Element:
+    """Emit initialize -> If(last_sample_ok) -> notifications/initialized.
+
+    Returns the hashTree of the IfController wrapping notifications/initialized so per-request
+    callers can chain a nested IfController(${JMeterThread.last_sample_ok}) for tools/call.
+    """
+    init_body = _jsonrpc_with_counter_id(
+        "initialize",
+        {
+            "protocolVersion": protocol_version,
+            "capabilities": {},
+            "clientInfo": {"name": "jmeter-ai-agent", "version": "1.0.0"},
+        },
+    )
+    init_tree = _add_jsonrpc_sampler(parent_tree, testname="mcp:initialize", path=path, body_json=init_body)
+    _add_response_assertion(
+        init_tree,
+        testname="MCP Initialize HTTP 2xx",
+        test_field="Assertion.response_code",
+        test_type=2,
+        patterns=[r"^2\d\d$"],
+        custom_message="Expected HTTP 2xx from MCP initialize",
+    )
+    _add_jsonpath_assertion(
+        init_tree,
+        testname="MCP Initialize JSON-RPC 2.0 Envelope",
+        json_path="$.jsonrpc",
+        expected_value=r"^2\.0$",
+        json_validation=True,
+        is_regex=True,
+    )
+    _add_jsonpath_assertion(
+        init_tree,
+        testname="MCP Initialize Has Result",
+        json_path="$.result",
+    )
+    _add_jsonpath_assertion(
+        init_tree,
+        testname="MCP Initialize No Top-Level Error",
+        json_path="$.error",
+        invert=True,
+    )
+    _add_regex_extractor(
+        init_tree,
+        testname="Extract Mcp-Session-Id",
+        refname="mcp_session_id",
+        regex=r"(?im)^Mcp-Session-Id:\s*([^\r\n]+)",
+        use_headers="true",
+        template="$1$",
+        default="",
+    )
+
+    if_init_ok_tree = _add_if_controller(
+        parent_tree,
+        testname="If MCP Initialize Succeeded",
+        condition="${JMeterThread.last_sample_ok}",
+    )
+    notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, ensure_ascii=False)
+    notif_tree = _add_jsonrpc_sampler(
+        if_init_ok_tree, testname="mcp:notifications/initialized", path=path, body_json=notif_body
+    )
+    _add_header_manager(notif_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
+    _add_response_assertion(
+        notif_tree,
+        testname="MCP Initialized HTTP 2xx",
+        test_field="Assertion.response_code",
+        test_type=2,
+        patterns=[r"^2\d\d$"],
+        custom_message="Expected HTTP 2xx from MCP notifications/initialized",
+    )
+    if set_ready_var:
+        _add_regex_extractor(
+            notif_tree,
+            testname="Mark MCP Session Ready",
+            refname="mcp_session_ready",
+            regex=r"^(2\d\d)$",
+            use_headers="code",
+            template="true",
+            default="false",
+        )
+    return if_init_ok_tree
+
+
+def _add_mcp_tool_sampler(
+    parent_tree: ET.Element,
+    *,
+    path: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+) -> None:
+    call_body = _jsonrpc_with_counter_id("tools/call", {"name": tool_name, "arguments": tool_args})
+    call_tree = _add_jsonrpc_sampler(parent_tree, testname=f"mcp:{tool_name}", path=path, body_json=call_body)
+    _add_header_manager(call_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
+    _add_response_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} HTTP 2xx",
+        test_field="Assertion.response_code",
+        test_type=2,
+        patterns=[r"^2\d\d$"],
+        custom_message=f"Expected HTTP 2xx for mcp:{tool_name}",
+    )
+    _add_jsonpath_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} JSON-RPC 2.0 Envelope",
+        json_path="$.jsonrpc",
+        expected_value=r"^2\.0$",
+        json_validation=True,
+        is_regex=True,
+    )
+    _add_jsonpath_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} Has Result",
+        json_path="$.result",
+    )
+    _add_jsonpath_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} No Top-Level Error",
+        json_path="$.error",
+        invert=True,
+    )
+    _add_jsonpath_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} Not isError",
+        json_path="$.result.isError",
+        expected_value=r"^true$",
+        json_validation=True,
+        invert=True,
+        is_regex=True,
+    )
+
+
 def generate_mcp_jmx(
     target_url: str,
     tool_calls: list[dict[str, Any]],
@@ -160,12 +419,15 @@ def generate_mcp_jmx(
     timeout_ms: int = 15000,
     connect_timeout_ms: int = 5000,
     headers: Optional[dict[str, str]] = None,
+    pinned_ips: Optional[Sequence[str]] = None,
     test_name: str = "MCP Server Load Test",
 ) -> str:
     """Generate a zero-Groovy, jmx_lint-clean JMeter JMX plan for MCP Streamable-HTTP load testing.
 
     All caller-provided custom headers are parameterized via ``${__P(mcp_header_...,)}`` so no
-    credential ever touches disk.
+    credential ever touches disk. Credential-capable headers are only permitted for loopback targets
+    because JMeter 5.6.3's default HttpClient4 uses NoopHostnameVerifier on TLS and HTTP is cleartext;
+    authenticated remote MCP benchmarks must use the native ``async_stream`` engine.
     """
     if not isinstance(tool_calls, list) or not tool_calls:
         raise ValueError("tool_calls must be a non-empty list")
@@ -182,6 +444,70 @@ def generate_mcp_jmx(
     mode = (session_mode or "reuse_session").strip().lower()
     if mode not in ("reuse_session", "new_session_per_request"):
         raise ValueError("session_mode must be 'reuse_session' or 'new_session_per_request'")
+
+    # Resolve & pin non-IP hostnames via DNSCacheManager so JMeter connects only to pre-validated IPs
+    # while keeping the original hostname for the Host header and TLS SNI.
+    from app.services.notifications import _ip_is_blocked
+
+    validated_ips: list[str] = []
+    if pinned_ips is not None:
+        for ip in pinned_ips:
+            ip_obj = ipaddress.ip_address(str(ip).strip())
+            if _ip_is_blocked(ip_obj, allow_private=True):
+                raise ValueError(f"Pinned IP '{ip_obj}' is a blocked cloud metadata address")
+            validated_ips.append(str(ip_obj))
+        if not _is_ip_literal(domain) and not validated_ips:
+            raise ValueError("Non-IP hostname requires at least one validated pinned IP")
+    elif not _is_ip_literal(domain):
+        from app.services.engines.async_stream_engine import resolve_and_validate_stream_target_url
+
+        _, resolved = resolve_and_validate_stream_target_url(target_url)
+        validated_ips = list(resolved)
+    else:
+        ip_obj = ipaddress.ip_address(domain.strip("[]"))
+        if _ip_is_blocked(ip_obj, allow_private=True):
+            raise ValueError(f"Target IP '{ip_obj}' is a blocked cloud metadata address")
+
+    is_loopback = _is_loopback_target(domain, validated_ips or None)
+
+    # Validate tool_calls and compute GCD-reduced weights so JMeter honors the requested mix.
+    normalized_calls: list[tuple[str, dict[str, Any], int]] = []
+    for item in tool_calls:
+        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+            raise ValueError("Each tool_call entry must include a non-empty 'name'")
+        t_name = str(item["name"]).strip()
+        t_args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+        raw_w = item.get("weight", 1)
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)) or int(raw_w) < 1:
+            raise ValueError(f"Tool '{t_name}' weight must be an integer >= 1")
+        normalized_calls.append((t_name, t_args, min(20, int(raw_w))))
+    weight_gcd = math.gcd(*(w for _, _, w in normalized_calls))
+    weighted_calls = [(n, a, w // weight_gcd) for n, a, w in normalized_calls]
+
+    # Validate headers before emitting XML.
+    # Zero-Groovy JMeter JSONPathAssertion validates JSON responses; SSE streaming requires async_stream.
+    hdr_list: list[tuple[str, str]] = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+    ]
+    if isinstance(headers, dict):
+        for k, _v in headers.items():
+            ks = str(k).strip()
+            if not ks or "\n" in ks or "\r" in ks:
+                raise ValueError(f"Invalid header name: {ks!r}")
+            low = ks.lower()
+            if low == "host":
+                raise ValueError("Custom Host header is not allowed")
+            if low in ("content-type", "accept", "mcp-session-id"):
+                continue
+            if _is_credential_header(ks) and not is_loopback:
+                raise ValueError(
+                    f"Refusing to emit credential-bearing header '{ks}' in a JMeter plan for non-loopback "
+                    "target (JMeter's default HttpClient4 does not verify TLS peer hostnames and HTTP is "
+                    "cleartext); use engine='async_stream' for authenticated remote MCP benchmarks"
+                )
+            prop_key = f"mcp_header_{''.join(ch if ch.isalnum() else '_' for ch in low)}"
+            hdr_list.append((ks, f"${{__P({prop_key},)}}"))
 
     root = ET.Element("jmeterTestPlan", {"version": "1.2", "properties": "5.0", "jmeter": "5.6.3"})
     root_tree = ET.SubElement(root, "hashTree")
@@ -212,10 +538,21 @@ def generate_mcp_jmx(
             "enabled": "true",
         },
     )
-    ET.SubElement(udv, "collectionProp", {"name": "Arguments.arguments"})
+    udv_coll = ET.SubElement(udv, "collectionProp", {"name": "Arguments.arguments"})
+    for var_name, var_val in (("mcp_session_id", ""), ("mcp_session_ready", "false")):
+        arg_el = ET.SubElement(udv_coll, "elementProp", {"name": var_name, "elementType": "Argument"})
+        _prop(arg_el, "stringProp", "Argument.name", var_name)
+        _prop(arg_el, "stringProp", "Argument.value", var_val)
+        _prop(arg_el, "stringProp", "Argument.metadata", "=")
     _prop(test_plan, "stringProp", "TestPlan.user_define_classpath", "")
 
     plan_tree = ET.SubElement(root_tree, "hashTree")
+
+    # Pin hostname -> validated IP in DNSCacheManager when targeting a non-IP hostname
+    if not _is_ip_literal(domain) and validated_ips:
+        ipv4_candidates = [ip for ip in validated_ips if ipaddress.ip_address(ip).version == 4]
+        chosen_ip = ipv4_candidates[0] if ipv4_candidates else validated_ips[0]
+        _add_dns_cache_manager(plan_tree, domain, chosen_ip)
 
     # HTTP Request Defaults (sets host, port, protocol, and timeouts for jmx_lint compliance)
     http_defaults = ET.SubElement(
@@ -285,23 +622,8 @@ def generate_mcp_jmx(
     _prop(tg, "boolProp", "ThreadGroup.same_user_on_next_iteration", "true")
 
     tg_tree = ET.SubElement(plan_tree, "hashTree")
-
-    # Header Manager (never hardcodes sensitive secrets)
-    hdr_list: list[tuple[str, str]] = [
-        ("Content-Type", "application/json"),
-        ("Accept", "application/json, text/event-stream"),
-    ]
-    if isinstance(headers, dict):
-        for k, v in headers.items():
-            ks = str(k).strip()
-            if not ks or ks.lower() in ("content-type", "accept", "mcp-session-id"):
-                continue
-            # Parameterize all caller-provided custom headers via JMeter property so no credential ever touches disk
-            prop_key = f"mcp_header_{''.join(ch if ch.isalnum() else '_' for ch in ks.lower())}"
-            hdr_list.append((ks, f"${{__P({prop_key},)}}"))
     _add_header_manager(tg_tree, hdr_list, name="MCP Default Headers")
 
-    # Session handshake container (OnceOnlyController for reuse_session)
     if mode == "reuse_session":
         ET.SubElement(
             tg_tree,
@@ -313,86 +635,37 @@ def generate_mcp_jmx(
                 "enabled": "true",
             },
         )
-        handshake_tree = ET.SubElement(tg_tree, "hashTree")
+        once_tree = ET.SubElement(tg_tree, "hashTree")
+        _add_mcp_handshake(once_tree, path=path, protocol_version=protocol_version, set_ready_var=True)
+
+        tools_parent = _add_if_controller(
+            tg_tree,
+            testname="If MCP Session Ready",
+            condition="${mcp_session_ready}",
+        )
+        for tool_name, tool_args, weight in weighted_calls:
+            target_tree = (
+                _add_loop_controller(tools_parent, testname=f"Weight x{weight} ({tool_name})", loops=weight)
+                if weight > 1
+                else tools_parent
+            )
+            _add_mcp_tool_sampler(target_tree, path=path, tool_name=tool_name, tool_args=tool_args)
     else:
-        handshake_tree = tg_tree
-
-    # 1. mcp:initialize
-    init_body = _jsonrpc_with_counter_id(
-        "initialize",
-        {
-            "protocolVersion": protocol_version,
-            "capabilities": {},
-            "clientInfo": {"name": "jmeter-ai-agent", "version": "1.0.0"},
-        },
-    )
-    init_tree = _add_jsonrpc_sampler(handshake_tree, testname="mcp:initialize", path=path, body_json=init_body)
-    _add_response_assertion(
-        init_tree,
-        testname="MCP Initialize HTTP 2xx",
-        test_field="Assertion.response_code",
-        test_type=2,  # regex match
-        patterns=[r"^2\d\d$"],
-        custom_message="Expected HTTP 2xx from MCP initialize",
-    )
-    _add_response_assertion(
-        init_tree,
-        testname="MCP Initialize No JSON-RPC Error",
-        test_field="Assertion.response_data",
-        test_type=6,  # regex (2) | NOT (4)
-        patterns=[r'"error"\s*:'],
-        custom_message="MCP initialize returned JSON-RPC error",
-    )
-    _add_regex_extractor(
-        init_tree,
-        testname="Extract Mcp-Session-Id",
-        refname="mcp_session_id",
-        regex=r"(?i)^Mcp-Session-Id:\s*([^\r\n]+)",
-        use_headers="true",
-        template="$1$",
-        default="",
-    )
-
-    # 2. mcp:notifications/initialized
-    notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, ensure_ascii=False)
-    notif_tree = _add_jsonrpc_sampler(
-        handshake_tree, testname="mcp:notifications/initialized", path=path, body_json=notif_body
-    )
-    _add_header_manager(notif_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
-    _add_response_assertion(
-        notif_tree,
-        testname="MCP Initialized HTTP 2xx",
-        test_field="Assertion.response_code",
-        test_type=2,
-        patterns=[r"^2\d\d$"],
-        custom_message="Expected HTTP 2xx from MCP notifications/initialized",
-    )
-
-    # 3. tools/call samplers
-    for item in tool_calls:
-        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
-            raise ValueError("Each tool_call entry must include a non-empty 'name'")
-        tool_name = str(item["name"]).strip()
-        tool_args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
-        call_body = _jsonrpc_with_counter_id("tools/call", {"name": tool_name, "arguments": tool_args})
-        call_tree = _add_jsonrpc_sampler(tg_tree, testname=f"mcp:{tool_name}", path=path, body_json=call_body)
-        _add_header_manager(call_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
-        _add_response_assertion(
-            call_tree,
-            testname=f"MCP {tool_name} HTTP 2xx",
-            test_field="Assertion.response_code",
-            test_type=2,
-            patterns=[r"^2\d\d$"],
-            custom_message=f"Expected HTTP 2xx for mcp:{tool_name}",
-        )
-        _add_response_assertion(
-            call_tree,
-            testname=f"MCP {tool_name} JSON-RPC & isError Check",
-            test_field="Assertion.response_data",
-            test_type=6,  # regex (2) | NOT (4)
-            patterns=[r'"error"\s*:|"isError"\s*:\s*true'],
-            custom_message=f"MCP tool call {tool_name} returned JSON-RPC error or isError=true",
-        )
+        for tool_name, tool_args, weight in weighted_calls:
+            call_scope = (
+                _add_loop_controller(tg_tree, testname=f"Weight x{weight} ({tool_name})", loops=weight)
+                if weight > 1
+                else tg_tree
+            )
+            after_init_tree = _add_mcp_handshake(
+                call_scope, path=path, protocol_version=protocol_version, set_ready_var=False
+            )
+            after_notif_tree = _add_if_controller(
+                after_init_tree,
+                testname=f"If Handshake Ready for {tool_name}",
+                condition="${JMeterThread.last_sample_ok}",
+            )
+            _add_mcp_tool_sampler(after_notif_tree, path=path, tool_name=tool_name, tool_args=tool_args)
 
     ET.indent(root, space="  ")
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")

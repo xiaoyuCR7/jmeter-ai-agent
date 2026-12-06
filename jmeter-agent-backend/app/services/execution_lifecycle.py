@@ -401,7 +401,7 @@ class ExecutionLifecycle:
             live_env_fp = (
                 {'id': environment_id, 'kind': active.kind, 'base_url': active.base_url or ''}
                 if active is not None
-                else None
+                else {'id': None, 'kind': 'none', 'base_url': ''}
             )
             if live_env_fp != expected_env_fingerprint:
                 raise ValueError(

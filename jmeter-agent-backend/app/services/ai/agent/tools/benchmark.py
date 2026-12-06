@@ -191,6 +191,21 @@ async def inspect_mcp_server(
     """Read-only discovery of a Streamable-HTTP MCP server (initialize + tools/list); never invokes tools."""
     from app.services.mcp_benchmark import discover_mcp_server
 
+    # Enforce policy allowed_api_key_envs before reading process credentials (inspect_mcp_server is risk='read').
+    if api_key_env is not None and str(api_key_env).strip():
+        env_name = str(api_key_env).strip()
+        policy_path = (settings.POLICY_FILE or "").strip()
+        if policy_path or settings.DEPLOY_MODE == "headless":
+            from app.services.policy import load_policy
+
+            evaluator = load_policy(policy_path)
+            if evaluator.config is None:
+                raise ValueError(evaluator.load_error or "Policy file could not be loaded (fail-closed)")
+            if env_name not in evaluator.config.allowed_api_key_envs:
+                raise ValueError(
+                    f"Environment credential '{env_name}' is not in policy allowed_api_key_envs"
+                )
+
     runtime_headers = _resolve_runtime_headers(
         protocol="mcp_streamable_http",
         api_key=api_key,
@@ -229,7 +244,7 @@ async def generate_mcp_test_plan(
     if isinstance(duration_seconds, bool) or int(duration_seconds) < 1:
         raise ValueError("duration_seconds must be >= 1")
     clean_calls = _validate_mcp_tool_calls(tool_calls)
-    validated_url, _ = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
     sanitized_url = sanitize_target_url(validated_url)
     pid = validate_id(project_id or "default")
 
@@ -243,6 +258,7 @@ async def generate_mcp_test_plan(
         session_mode=session_mode,
         protocol_version=protocol_version,
         headers=headers,
+        pinned_ips=resolved_ips,
         test_name=plan_name,
     )
     lint_issues = jmx_lint.lint(xml_text)
@@ -344,6 +360,11 @@ async def run_mcp_benchmark(
                 "JMeter MCP engine does not pass runtime credentials/headers in-memory; "
                 "use engine='async_stream' for authenticated MCP benchmarks"
             )
+        if parts.query:
+            raise ValueError(
+                "JMeter MCP engine cannot forward URL query parameters without persisting them; "
+                "use engine='async_stream' for query-bearing MCP endpoints"
+            )
         plan_info = await generate_mcp_test_plan(
             target_url=validated_url,
             tool_calls=clean_calls,
@@ -358,6 +379,7 @@ async def run_mcp_benchmark(
             plan_info["jmx_path"],
             test_plan_id=plan_info["test_plan_id"],
             project_id=pid,
+            confirm_production=bool(shown.get("production_approved")),
             expected_env_fingerprint=shown.get("env_fingerprint"),
             callback_url=callback_url,
             callback_tag=callback_tag,

@@ -173,6 +173,14 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
     from app.services.jmeter import script_risk
     from app.services.jmeter.mcp_template import generate_mcp_jmx
 
+    state = {
+        "init_count": 0,
+        "seen_sessions": [],
+        "seen_hosts": [],
+        "fail_notif": False,
+        "tool_hits": Counter(),
+    }
+
     class MCPHandler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -193,23 +201,37 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
             raw = self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode('utf-8')
             req = json.loads(raw)
             method, req_id = req.get('method'), req.get('id')
+            state["seen_hosts"].append(self.headers.get('Host'))
+            sid = self.headers.get('Mcp-Session-Id')
             if method == 'initialize':
+                state["init_count"] += 1
                 return self._reply(200, {
                     'jsonrpc': '2.0', 'id': req_id,
                     'result': {'protocolVersion': '2025-03-26', 'serverInfo': {'name': 'mock', 'version': '1.0'}},
-                }, session_id='jmeter-sess-1')
+                }, session_id=f'jmeter-sess-{state["init_count"]}')
             if method == 'notifications/initialized':
+                state["seen_sessions"].append(('notif', sid))
+                if state["fail_notif"]:
+                    return self._reply(503, {'error': 'unavailable'})
                 self.send_response(202)
                 self.send_header('Content-Length', '0')
                 self.end_headers()
                 return
             if method == 'tools/call':
                 name = (req.get('params') or {}).get('name')
+                state["seen_sessions"].append((name, sid))
+                state["tool_hits"][name] += 1
                 if name == 'echo':
+                    # Nested "error" and "isError":true text inside valid result must NOT false-fail
                     return self._reply(200, {
                         'jsonrpc': '2.0', 'id': req_id,
-                        'result': {'content': [{'type': 'text', 'text': 'ok'}], 'isError': False},
+                        'result': {
+                            'content': [{'type': 'text', 'text': '{"error": "nested", "isError": true}'}],
+                            'isError': False,
+                        },
                     })
+                if name == 'empty_obj':
+                    return self._reply(200, {})
                 if name == 'fail_rpc':
                     return self._reply(200, {
                         'jsonrpc': '2.0', 'id': req_id,
@@ -223,29 +245,71 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
             return self._reply(400, {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'unknown'}})
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), MCPHandler)
+    port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        url = f'http://127.0.0.1:{server.server_address[1]}/mcp'
+        # 1. Reuse session + DNSCacheManager pinning + weighted tools + JSONPath envelope assertions
+        pinned_url = f'http://mcp-pinned.invalid:{port}/mcp'
         plan = generate_mcp_jmx(
-            url,
+            pinned_url,
             [
-                {'name': 'echo', 'arguments': {'text': 'hi'}},
-                {'name': 'fail_rpc', 'arguments': {}},
-                {'name': 'fail_tool', 'arguments': {}},
+                {'name': 'echo', 'arguments': {'text': 'hi'}, 'weight': 2},
+                {'name': 'empty_obj', 'arguments': {}, 'weight': 1},
+                {'name': 'fail_rpc', 'arguments': {}, 'weight': 1},
+                {'name': 'fail_tool', 'arguments': {}, 'weight': 1},
             ],
             concurrency=1,
             duration_seconds=0,
             ramp_up_seconds=0,
             iterations=1,
             session_mode='reuse_session',
+            pinned_ips=('127.0.0.1',),
         )
         assert jmx_lint.lint(plan) == []
         assert script_risk.scan(plan.encode('utf-8')) == []
-        rows = run_plan(plan, tmp_path)
+        reuse_dir = tmp_path / 'reuse'
+        reuse_dir.mkdir()
+        rows = run_plan(plan, reuse_dir)
         by_label = {row['label']: row for row in rows}
         assert by_label['mcp:initialize']['success'] == 'true'
         assert by_label['mcp:echo']['success'] == 'true'
+        assert by_label['mcp:empty_obj']['success'] == 'false'
         assert by_label['mcp:fail_rpc']['success'] == 'false'
         assert by_label['mcp:fail_tool']['success'] == 'false'
+        assert state["tool_hits"]['echo'] == 2
+        assert state["tool_hits"]['fail_rpc'] == 1
+        assert all(sid == 'jmeter-sess-1' for _, sid in state["seen_sessions"])
+        assert any(h == f'mcp-pinned.invalid:{port}' for h in state["seen_hosts"])
+
+        # 2. Failed handshake (notifications/initialized 503) must skip tools/call
+        state["fail_notif"] = True
+        state["tool_hits"].clear()
+        bad_dir = tmp_path / 'bad_handshake'
+        bad_dir.mkdir()
+        run_plan(plan, bad_dir)
+        assert sum(state["tool_hits"].values()) == 0
+        state["fail_notif"] = False
+
+        # 3. new_session_per_request creates a separate session per tool call
+        state["seen_sessions"].clear()
+        per_req_plan = generate_mcp_jmx(
+            f'http://127.0.0.1:{port}/mcp',
+            [
+                {'name': 'echo', 'arguments': {'text': 'a'}},
+                {'name': 'echo', 'arguments': {'text': 'b'}},
+            ],
+            concurrency=1,
+            duration_seconds=0,
+            ramp_up_seconds=0,
+            iterations=1,
+            session_mode='new_session_per_request',
+        )
+        assert jmx_lint.lint(per_req_plan) == []
+        assert script_risk.scan(per_req_plan.encode('utf-8')) == []
+        per_req_dir = tmp_path / 'per_req'
+        per_req_dir.mkdir()
+        run_plan(per_req_plan, per_req_dir)
+        tool_sids = [sid for name, sid in state["seen_sessions"] if name == 'echo']
+        assert len(tool_sids) == 2 and len(set(tool_sids)) == 2
     finally:
         server.shutdown()

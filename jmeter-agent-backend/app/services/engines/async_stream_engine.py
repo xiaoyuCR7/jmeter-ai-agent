@@ -935,7 +935,12 @@ class AsyncStreamEngine:
         stop_event: asyncio.Event,
         record_sample: Callable[[Optional[dict[str, Any]], dict[str, Any]], Any],
     ) -> None:
-        from app.services.mcp_benchmark import _extract_jsonrpc_from_sse, _read_bounded_body
+        from app.services.mcp_benchmark import (
+            _jsonrpc_ids_match,
+            _read_bounded_body,
+            _read_bounded_mcp_sse,
+            _validate_jsonrpc_envelope,
+        )
 
         if start_delay > 0:
             wait_budget = min(start_delay, max(0.0, deadline - time.monotonic()))
@@ -986,6 +991,20 @@ class AsyncStreamEngine:
 
         rpc_id_seq = vu_idx * 100000 + 1
 
+        async def _terminate_session(session_id: Optional[str]) -> None:
+            """Best-effort bounded MCP session termination (DELETE); ignores unsupported/declined responses."""
+            if not session_id:
+                return
+            del_hdrs = dict(base_headers)
+            del_hdrs["Mcp-Session-Id"] = session_id
+            try:
+                await asyncio.wait_for(
+                    client.delete(target_url, headers=del_hdrs),
+                    timeout=min(2.0, req_timeout),
+                )
+            except Exception:
+                pass
+
         async def _send_mcp_rpc(
             payload: dict[str, Any],
             *,
@@ -997,6 +1016,7 @@ class AsyncStreamEngine:
             if session_id:
                 hdrs["Mcp-Session-Id"] = session_id
             body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            expected_id = payload.get("id")
             budget = min(req_timeout, deadline - time.monotonic())
             if budget <= 0:
                 raise asyncio.TimeoutError()
@@ -1014,25 +1034,47 @@ class AsyncStreamEngine:
                 rem = min(req_timeout, deadline - time.monotonic())
                 if rem <= 0:
                     raise asyncio.TimeoutError()
-                raw_bytes = await asyncio.wait_for(
-                    _read_bounded_body(resp, max_bytes=max_resp_bytes),
-                    timeout=rem,
-                )
-                recv_len = len(raw_bytes)
                 ctype = (resp.headers.get("content-type") or "").lower()
-                text = raw_bytes.decode("utf-8", errors="replace")
                 if "text/event-stream" in ctype:
                     try:
-                        parsed = _extract_jsonrpc_from_sse(text, expected_id=payload.get("id"))
-                    except ValueError:
-                        return status, None, new_sid, recv_len, "stream_truncated"
-                else:
-                    try:
-                        parsed = json.loads(text)
-                    except json.JSONDecodeError:
-                        return status, None, new_sid, recv_len, "invalid_json"
-                    if not isinstance(parsed, dict):
-                        return status, None, new_sid, recv_len, "invalid_json"
+                        parsed, recv_len = await asyncio.wait_for(
+                            _read_bounded_mcp_sse(resp, max_bytes=max_resp_bytes, expected_id=expected_id),
+                            timeout=rem,
+                        )
+                    except ValueError as exc:
+                        msg = str(exc)
+                        if "exceeded maximum allowed size" in msg:
+                            return status, None, new_sid, 0, "response_too_large"
+                        if "malformed compression" in msg:
+                            return status, None, new_sid, 0, "malformed_compression"
+                        return status, None, new_sid, 0, "stream_truncated"
+                    return status, parsed, new_sid, recv_len, None
+
+                try:
+                    raw_bytes = await asyncio.wait_for(
+                        _read_bounded_body(resp, max_bytes=max_resp_bytes),
+                        timeout=rem,
+                    )
+                except ValueError as exc:
+                    msg = str(exc)
+                    if "exceeded maximum allowed size" in msg:
+                        return status, None, new_sid, 0, "response_too_large"
+                    if "malformed compression" in msg:
+                        return status, None, new_sid, 0, "malformed_compression"
+                    return status, None, new_sid, 0, "invalid_response"
+                recv_len = len(raw_bytes)
+                text = raw_bytes.decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError:
+                    return status, None, new_sid, recv_len, "invalid_json"
+                if not isinstance(parsed, dict):
+                    return status, None, new_sid, recv_len, "invalid_json"
+                if expected_id is not None:
+                    if parsed.get("jsonrpc") != "2.0":
+                        return status, parsed, new_sid, recv_len, "invalid_jsonrpc_envelope"
+                    if "id" not in parsed or not _jsonrpc_ids_match(parsed.get("id"), expected_id):
+                        return status, parsed, new_sid, recv_len, "jsonrpc_id_mismatch"
                 return status, parsed, new_sid, recv_len, None
             finally:
                 try:
@@ -1058,16 +1100,17 @@ class AsyncStreamEngine:
             status, parsed, sid, _, err = await _send_mcp_rpc(init_payload, session_id=None, expect_response=True)
             if err is not None:
                 return None, err, status
-            if parsed and "error" in parsed and parsed["error"] is not None:
-                rpc_err = parsed["error"]
-                code = rpc_err.get("code") if isinstance(rpc_err, dict) else None
-                code_str = f"jsonrpc_{int(code)}" if isinstance(code, int) and not isinstance(code, bool) else "jsonrpc_error"
-                return None, code_str, status
+            ok_init, init_err = _validate_jsonrpc_envelope(parsed, expected_id=init_id, method="initialize")
+            if not ok_init:
+                if sid:
+                    await _terminate_session(sid)
+                return None, init_err, status
             notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
-            try:
-                await _send_mcp_rpc(notif_payload, session_id=sid, expect_response=False)
-            except Exception:
-                pass
+            n_status, _, _, _, n_err = await _send_mcp_rpc(notif_payload, session_id=sid, expect_response=False)
+            if n_err is not None:
+                if sid:
+                    await _terminate_session(sid)
+                return None, n_err, n_status
             return sid, None, status
 
         entry["active_vus"] += 1
@@ -1095,6 +1138,9 @@ class AsyncStreamEngine:
 
                 try:
                     if session_mode == "new_session_per_request" or not session_ready:
+                        if active_session_id:
+                            await _terminate_session(active_session_id)
+                            active_session_id = None
                         active_session_id, init_err, init_status = await _establish_session()
                         if init_err is not None:
                             status_code = init_status
@@ -1120,6 +1166,8 @@ class AsyncStreamEngine:
                             expect_response=True,
                         )
                         if new_sid and session_mode == "reuse_session":
+                            if active_session_id and active_session_id != new_sid:
+                                await _terminate_session(active_session_id)
                             active_session_id = new_sid
                         if rpc_err_code is not None:
                             protocol_error_code = rpc_err_code
@@ -1127,26 +1175,19 @@ class AsyncStreamEngine:
                             if rpc_err_code == "stream_truncated":
                                 interrupted = True
                             if status_code in (400, 404):
+                                if active_session_id:
+                                    await _terminate_session(active_session_id)
                                 session_ready = False
                                 active_session_id = None
-                        elif parsed is None:
-                            protocol_error_code = "invalid_json"
-                            failure_msg = "invalid_json"
-                        elif "error" in parsed and parsed["error"] is not None:
-                            err_obj = parsed["error"]
-                            code = err_obj.get("code") if isinstance(err_obj, dict) else None
-                            if isinstance(code, int) and not isinstance(code, bool):
-                                protocol_error_code = f"jsonrpc_{code}"
-                            else:
-                                protocol_error_code = "jsonrpc_error"
-                            failure_msg = protocol_error_code
                         else:
-                            res_obj = parsed.get("result")
-                            if isinstance(res_obj, dict) and res_obj.get("isError") is True:
-                                protocol_error_code = "tool_is_error"
-                                failure_msg = "tool_is_error"
-                            else:
+                            ok_call, call_err = _validate_jsonrpc_envelope(
+                                parsed, expected_id=call_id, method="tools/call"
+                            )
+                            if ok_call:
                                 success = True
+                            else:
+                                protocol_error_code = call_err or "invalid_jsonrpc_envelope"
+                                failure_msg = protocol_error_code
                 except asyncio.TimeoutError:
                     if time.monotonic() >= deadline:
                         cutoff_ms = round((time.monotonic() - req_start) * 1000.0, 3)
@@ -1176,6 +1217,9 @@ class AsyncStreamEngine:
                     if "exceeded maximum allowed size" in str(exc):
                         protocol_error_code = "response_too_large"
                         failure_msg = "response_too_large"
+                    elif "malformed compression" in str(exc):
+                        protocol_error_code = "malformed_compression"
+                        failure_msg = "malformed_compression"
                     else:
                         protocol_error_code = "invalid_response"
                         failure_msg = "invalid_response"
@@ -1189,6 +1233,12 @@ class AsyncStreamEngine:
                     protocol_error_code = type(exc).__name__.lower()
                     failure_msg = protocol_error_code
                     session_ready = False
+                finally:
+                    if session_mode == "new_session_per_request":
+                        if active_session_id:
+                            await _terminate_session(active_session_id)
+                        active_session_id = None
+                        session_ready = False
 
                 total_ms = round((time.monotonic() - req_start) * 1000.0, 3)
                 end_ts_ms = start_ts_ms + max(0, int(round(total_ms)))
@@ -1232,4 +1282,6 @@ class AsyncStreamEngine:
                 await record_sample(jtl_row, stream_rec)
                 completed_iters += 1
         finally:
+            if active_session_id:
+                await _terminate_session(active_session_id)
             entry["active_vus"] = max(0, entry["active_vus"] - 1)

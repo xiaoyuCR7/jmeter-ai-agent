@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import ipaddress
 import json
+import time
 import zlib
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -21,7 +23,9 @@ from app.services.engines.async_stream_engine import (
 )
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-MAX_MCP_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB safety bound for discovery responses
+MAX_MCP_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB safety bound per discovery response
+MAX_MCP_DISCOVERY_TOTAL_BYTES = 4 * 1024 * 1024  # 4 MiB cumulative bound across paginated tools/list
+MAX_MCP_DISCOVERY_PAGES = 50
 
 
 def resolve_and_validate_mcp_target_url(url: str) -> tuple[str, tuple[str, ...]]:
@@ -99,15 +103,70 @@ def _skeleton_from_schema(schema: Any, *, depth: int = 0) -> Any:
     return ""
 
 
-async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
+def _jsonrpc_ids_match(actual: Any, expected: Any) -> bool:
+    """Compare JSON-RPC 2.0 request/response IDs strictly (avoiding bool/int equality)."""
+    if expected is None:
+        return True
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    return actual == expected
+
+
+def _validate_jsonrpc_envelope(
+    parsed: Any,
+    *,
+    expected_id: Any = None,
+    method: Optional[str] = None,
+) -> tuple[bool, Optional[str]]:
+    """Validate a JSON-RPC 2.0 MCP response envelope.
+
+    Returns ``(is_valid, error_code)`` where ``error_code`` is ``None`` on success.
+    """
+    if not isinstance(parsed, dict):
+        return False, "invalid_json"
+    if parsed.get("jsonrpc") != "2.0":
+        return False, "invalid_jsonrpc_envelope"
+    if expected_id is not None:
+        if "id" not in parsed or not _jsonrpc_ids_match(parsed.get("id"), expected_id):
+            return False, "jsonrpc_id_mismatch"
+    if "error" in parsed and parsed["error"] is not None:
+        err_obj = parsed["error"]
+        code = err_obj.get("code") if isinstance(err_obj, dict) else None
+        if isinstance(code, int) and not isinstance(code, bool):
+            return False, f"jsonrpc_{code}"
+        return False, "jsonrpc_error"
+    res_obj = parsed.get("result")
+    if not isinstance(res_obj, dict):
+        return False, "invalid_jsonrpc_envelope"
+    if method == "initialize":
+        if not any(k in res_obj for k in ("protocolVersion", "capabilities", "serverInfo")):
+            return False, "invalid_jsonrpc_envelope"
+    elif method == "tools/list":
+        if not isinstance(res_obj.get("tools"), list):
+            return False, "invalid_jsonrpc_envelope"
+    elif method == "tools/call":
+        if res_obj.get("isError") is True:
+            return False, "tool_is_error"
+        has_content = isinstance(res_obj.get("content"), list)
+        has_structured = isinstance(res_obj.get("structuredContent"), dict)
+        if not (has_content or has_structured):
+            return False, "invalid_jsonrpc_envelope"
+    return True, None
+
+
+def _make_decompressor(resp: httpx.Response) -> Optional[Any]:
     encoding = (resp.headers.get("content-encoding") or "").strip().lower()
-    decompressor = None
     if encoding in ("gzip", "x-gzip"):
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    elif encoding == "deflate":
-        decompressor = zlib.decompressobj()
-    elif encoding not in ("", "identity"):
+        return zlib.decompressobj(16 + zlib.MAX_WBITS)
+    if encoding == "deflate":
+        return zlib.decompressobj()
+    if encoding not in ("", "identity"):
         raise ValueError(f"Unsupported MCP response Content-Encoding: {encoding}")
+    return None
+
+
+async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
+    decompressor = _make_decompressor(resp)
 
     buf = bytearray()
     async for raw_chunk in resp.aiter_raw():
@@ -115,7 +174,10 @@ async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
             continue
         if decompressor is not None:
             remaining = max_bytes - len(buf) + 1
-            decoded = decompressor.decompress(raw_chunk, remaining)
+            try:
+                decoded = decompressor.decompress(raw_chunk, remaining)
+            except zlib.error as exc:
+                raise ValueError("MCP server response had malformed compression") from exc
             if len(buf) + len(decoded) > max_bytes or decompressor.unconsumed_tail:
                 raise ValueError("MCP server response exceeded maximum allowed size")
             buf.extend(decoded)
@@ -125,11 +187,125 @@ async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
             buf.extend(raw_chunk)
     if decompressor is not None:
         remaining = max_bytes - len(buf) + 1
-        tail = decompressor.flush(remaining)
+        try:
+            tail = decompressor.flush(remaining)
+        except zlib.error as exc:
+            raise ValueError("MCP server response had malformed compression") from exc
         if len(buf) + len(tail) > max_bytes:
             raise ValueError("MCP server response exceeded maximum allowed size")
         buf.extend(tail)
     return bytes(buf)
+
+
+async def _read_bounded_mcp_sse(
+    resp: httpx.Response,
+    *,
+    max_bytes: int,
+    expected_id: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """Incrementally read a bounded MCP SSE stream and return as soon as a matching JSON-RPC event arrives."""
+    decompressor = _make_decompressor(resp)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    total_bytes = 0
+    line_buf = ""
+    data_lines: list[str] = []
+    candidates: list[dict[str, Any]] = []
+
+    def _try_flush_event() -> Optional[dict[str, Any]]:
+        if not data_lines:
+            return None
+        joined = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not joined or len(joined.encode("utf-8")) > MAX_SSE_EVENT_BYTES:
+            return None
+        try:
+            obj = json.loads(joined)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        if expected_id is not None:
+            if "id" in obj and _jsonrpc_ids_match(obj.get("id"), expected_id):
+                return obj
+            return None
+        candidates.append(obj)
+        if "result" in obj or "error" in obj:
+            return obj
+        return None
+
+    def _process_text(text_chunk: str) -> Optional[dict[str, Any]]:
+        nonlocal line_buf
+        if not text_chunk:
+            return None
+        line_buf += text_chunk
+        while "\n" in line_buf:
+            raw_line, line_buf = line_buf.split("\n", 1)
+            raw_line = raw_line.rstrip("\r")
+            if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
+                raise ValueError("MCP SSE line exceeded maximum allowed size")
+            stripped = raw_line.strip()
+            if not stripped:
+                matched = _try_flush_event()
+                if matched is not None:
+                    return matched
+                continue
+            if stripped.startswith(":"):
+                continue
+            if stripped.startswith("data:"):
+                data_lines.append(stripped[5:].lstrip())
+        if len(line_buf.encode("utf-8")) > MAX_SSE_LINE_BYTES:
+            raise ValueError("MCP SSE line exceeded maximum allowed size")
+        return None
+
+    async for raw_chunk in resp.aiter_raw():
+        if not raw_chunk:
+            continue
+        if decompressor is not None:
+            remaining = max_bytes - total_bytes + 1
+            try:
+                decoded_bytes = decompressor.decompress(raw_chunk, remaining)
+            except zlib.error as exc:
+                raise ValueError("MCP server response had malformed compression") from exc
+            if total_bytes + len(decoded_bytes) > max_bytes or decompressor.unconsumed_tail:
+                raise ValueError("MCP server response exceeded maximum allowed size")
+        else:
+            if total_bytes + len(raw_chunk) > max_bytes:
+                raise ValueError("MCP server response exceeded maximum allowed size")
+            decoded_bytes = raw_chunk
+        total_bytes += len(decoded_bytes)
+        matched = _process_text(decoder.decode(decoded_bytes, final=False))
+        if matched is not None:
+            return matched, total_bytes
+
+    if decompressor is not None:
+        remaining = max_bytes - total_bytes + 1
+        try:
+            tail = decompressor.flush(remaining)
+        except zlib.error as exc:
+            raise ValueError("MCP server response had malformed compression") from exc
+        if total_bytes + len(tail) > max_bytes:
+            raise ValueError("MCP server response exceeded maximum allowed size")
+        total_bytes += len(tail)
+        matched = _process_text(decoder.decode(tail, final=False))
+        if matched is not None:
+            return matched, total_bytes
+
+    matched = _process_text(decoder.decode(b"", final=True))
+    if matched is not None:
+        return matched, total_bytes
+    if line_buf:
+        raw_line = line_buf.rstrip("\r")
+        if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
+            raise ValueError("MCP SSE line exceeded maximum allowed size")
+        stripped = raw_line.strip()
+        if stripped.startswith("data:"):
+            data_lines.append(stripped[5:].lstrip())
+    matched = _try_flush_event()
+    if matched is not None:
+        return matched, total_bytes
+    if expected_id is None and candidates:
+        return candidates[-1], total_bytes
+    raise ValueError("No matching JSON-RPC payload found in MCP SSE response")
 
 
 def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = None) -> dict[str, Any]:
@@ -166,8 +342,9 @@ def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = Non
 
     if expected_id is not None:
         for item in candidates:
-            if item.get("id") == expected_id:
+            if "id" in item and _jsonrpc_ids_match(item.get("id"), expected_id):
                 return item
+        raise ValueError("No matching JSON-RPC payload found in MCP SSE response")
     if candidates:
         return candidates[-1]
     raise ValueError("No valid JSON-RPC payload found in MCP SSE response")
@@ -180,8 +357,10 @@ async def _post_mcp_jsonrpc(
     headers: dict[str, str],
     *,
     expect_body: bool = True,
-) -> tuple[Optional[dict[str, Any]], httpx.Headers]:
+    max_bytes: int = MAX_MCP_JSON_BYTES,
+) -> tuple[Optional[dict[str, Any]], httpx.Headers, int]:
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    expected_id = payload.get("id")
     async with client.stream("POST", url, content=body_bytes, headers=headers) as resp:
         status = resp.status_code
         if 300 <= status < 400:
@@ -190,22 +369,28 @@ async def _post_mcp_jsonrpc(
             raise ValueError(f"MCP target returned HTTP {status}")
         resp_headers = resp.headers
         if not expect_body or status in (202, 204):
-            return None, resp_headers
-        raw_bytes = await _read_bounded_body(resp, max_bytes=MAX_MCP_JSON_BYTES)
+            return None, resp_headers, 0
         content_type = (resp_headers.get("content-type") or "").lower()
+        if "text/event-stream" in content_type:
+            parsed, recv_len = await _read_bounded_mcp_sse(
+                resp, max_bytes=max_bytes, expected_id=expected_id
+            )
+            return parsed, resp_headers, recv_len
+        raw_bytes = await _read_bounded_body(resp, max_bytes=max_bytes)
+        recv_len = len(raw_bytes)
         text = raw_bytes.decode("utf-8", errors="replace").strip()
         if not text:
-            return None, resp_headers
-        if "text/event-stream" in content_type:
-            parsed = _extract_jsonrpc_from_sse(text, expected_id=payload.get("id"))
-        else:
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError("MCP target returned invalid JSON payload") from exc
-            if not isinstance(parsed, dict):
-                raise ValueError("MCP target JSON-RPC response must be an object")
-        return parsed, resp_headers
+            return None, resp_headers, recv_len
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError("MCP target returned invalid JSON payload") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("MCP target JSON-RPC response must be an object")
+        if expected_id is not None:
+            if parsed.get("jsonrpc") != "2.0" or "id" not in parsed or not _jsonrpc_ids_match(parsed.get("id"), expected_id):
+                raise ValueError("MCP target returned invalid JSON-RPC envelope or mismatched id")
+        return parsed, resp_headers, recv_len
 
 
 async def discover_mcp_server(
@@ -244,7 +429,15 @@ async def discover_mcp_server(
     }
     limits = httpx.Limits(max_connections=4, max_keepalive_connections=2)
     transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits)
-    timeout = httpx.Timeout(max(1.0, float(timeout_seconds)), connect=min(10.0, max(1.0, float(timeout_seconds))))
+    total_timeout = max(1.0, float(timeout_seconds))
+    deadline = time.monotonic() + total_timeout
+    timeout = httpx.Timeout(total_timeout, connect=min(10.0, total_timeout))
+
+    session_id = ""
+    raw_tools: list[Any] = []
+    pages_fetched = 0
+    truncated = False
+    truncation_reason: Optional[str] = None
 
     async with httpx.AsyncClient(
         follow_redirects=False,
@@ -252,47 +445,124 @@ async def discover_mcp_server(
         transport=transport,
         timeout=timeout,
     ) as client:
-        init_payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "jmeter-ai-agent-bench", "version": "1.0.0"},
-            },
-        }
-        init_resp, init_headers = await _post_mcp_jsonrpc(client, cleaned_url, init_payload, base_headers)
-        if not isinstance(init_resp, dict) or "error" in init_resp:
-            err = (init_resp or {}).get("error") if isinstance(init_resp, dict) else None
-            code = err.get("code") if isinstance(err, dict) else "unknown"
-            raise ValueError(f"MCP initialize failed (jsonrpc_{code})")
-
-        session_id = (init_headers.get("mcp-session-id") or "").strip()
-        session_headers = dict(base_headers)
-        if session_id:
-            session_headers["Mcp-Session-Id"] = session_id
-
-        # Send notifications/initialized (best-effort per Streamable-HTTP spec)
-        notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
         try:
-            await _post_mcp_jsonrpc(client, cleaned_url, notif_payload, session_headers, expect_body=False)
-        except Exception:
-            pass
+            init_payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "jmeter-ai-agent-bench", "version": "1.0.0"},
+                },
+            }
+            rem = max(0.1, deadline - time.monotonic())
+            init_resp, init_headers, _ = await asyncio.wait_for(
+                _post_mcp_jsonrpc(client, cleaned_url, init_payload, base_headers),
+                timeout=rem,
+            )
+            ok_init, init_err = _validate_jsonrpc_envelope(init_resp, expected_id=1, method="initialize")
+            if not ok_init:
+                raise ValueError(f"MCP initialize failed ({init_err})")
 
-        list_payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-        list_resp, _ = await _post_mcp_jsonrpc(client, cleaned_url, list_payload, session_headers)
-        if not isinstance(list_resp, dict) or "error" in list_resp:
-            err = (list_resp or {}).get("error") if isinstance(list_resp, dict) else None
-            code = err.get("code") if isinstance(err, dict) else "unknown"
-            raise ValueError(f"MCP tools/list failed (jsonrpc_{code})")
+            session_id = (init_headers.get("mcp-session-id") or "").strip()
+            session_headers = dict(base_headers)
+            if session_id:
+                session_headers["Mcp-Session-Id"] = session_id
 
+            # Session is only ready after notifications/initialized succeeds.
+            notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+            rem = max(0.1, deadline - time.monotonic())
+            await asyncio.wait_for(
+                _post_mcp_jsonrpc(client, cleaned_url, notif_payload, session_headers, expect_body=False),
+                timeout=rem,
+            )
+
+            # Fetch all pages of tools/list following result.nextCursor within time/byte/page bounds.
+            total_bytes = 0
+            rpc_id = 2
+            cursor: Optional[str] = None
+            seen_cursors: set[str] = set()
+            while True:
+                if pages_fetched >= MAX_MCP_DISCOVERY_PAGES:
+                    truncated = True
+                    truncation_reason = "max_pages_reached"
+                    break
+                remaining_bytes = MAX_MCP_DISCOVERY_TOTAL_BYTES - total_bytes
+                if remaining_bytes <= 0:
+                    truncated = True
+                    truncation_reason = "max_bytes_reached"
+                    break
+                remaining_time = deadline - time.monotonic()
+                if remaining_time <= 0:
+                    if pages_fetched == 0:
+                        raise TimeoutError("MCP discovery timed out before fetching tools/list")
+                    truncated = True
+                    truncation_reason = "timeout_reached"
+                    break
+                list_params: dict[str, Any] = {"cursor": cursor} if cursor is not None else {}
+                list_payload = {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": list_params}
+                try:
+                    list_resp, _, page_bytes = await asyncio.wait_for(
+                        _post_mcp_jsonrpc(
+                            client,
+                            cleaned_url,
+                            list_payload,
+                            session_headers,
+                            max_bytes=min(MAX_MCP_JSON_BYTES, remaining_bytes),
+                        ),
+                        timeout=remaining_time,
+                    )
+                except asyncio.TimeoutError:
+                    if pages_fetched == 0:
+                        raise
+                    truncated = True
+                    truncation_reason = "timeout_reached"
+                    break
+                except ValueError as exc:
+                    if pages_fetched > 0 and "exceeded maximum allowed size" in str(exc):
+                        truncated = True
+                        truncation_reason = "max_bytes_reached"
+                        break
+                    raise
+
+                ok_list, list_err = _validate_jsonrpc_envelope(list_resp, expected_id=rpc_id, method="tools/list")
+                if not ok_list:
+                    raise ValueError(f"MCP tools/list failed ({list_err})")
+
+                assert isinstance(list_resp, dict)
+                list_result = list_resp["result"]
+                raw_tools.extend(list_result["tools"])
+                pages_fetched += 1
+                total_bytes += page_bytes
+                rpc_id += 1
+
+                next_cursor = list_result.get("nextCursor")
+                if isinstance(next_cursor, str) and next_cursor:
+                    if next_cursor in seen_cursors:
+                        truncated = True
+                        truncation_reason = "cursor_cycle"
+                        break
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+                else:
+                    break
+        finally:
+            if session_id:
+                try:
+                    del_headers = dict(base_headers)
+                    del_headers["Mcp-Session-Id"] = session_id
+                    await asyncio.wait_for(
+                        client.delete(cleaned_url, headers=del_headers),
+                        timeout=min(2.0, total_timeout),
+                    )
+                except Exception:
+                    pass
+
+    assert isinstance(init_resp, dict)
     init_result = init_resp.get("result") if isinstance(init_resp.get("result"), dict) else {}
     protocol_version = str(init_result.get("protocolVersion") or MCP_PROTOCOL_VERSION)
     server_info = init_result.get("serverInfo") if isinstance(init_result.get("serverInfo"), dict) else {}
-
-    list_result = list_resp.get("result") if isinstance(list_resp.get("result"), dict) else {}
-    raw_tools = list_result.get("tools") if isinstance(list_result.get("tools"), list) else []
 
     tools_catalog: list[dict[str, Any]] = []
     safe_skeleton: list[dict[str, Any]] = []
@@ -340,6 +610,9 @@ async def discover_mcp_server(
         "session_supported": bool(session_id),
         "total_tools": len(tools_catalog),
         "read_only_count": len(safe_skeleton),
+        "pages_fetched": pages_fetched,
+        "truncated": truncated,
+        "truncation_reason": truncation_reason,
         "tools": tools_catalog,
         "safe_skeleton": safe_skeleton,
         "note": (

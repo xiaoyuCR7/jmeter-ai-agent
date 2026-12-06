@@ -326,3 +326,357 @@ def test_mcp_template_rejects_empty_tools_and_userinfo():
         generate_mcp_jmx("http://127.0.0.1:8080/mcp", [])
     with pytest.raises(ValueError, match="embedded credentials"):
         generate_mcp_jmx("http://user:pass@127.0.0.1:8080/mcp", [{"name": "echo"}])
+
+
+def test_mcp_template_security_and_structural_controls():
+    # 1. Credential headers must be rejected for non-loopback HTTP and HTTPS targets
+    for remote_url in ("http://mcp.example.com/mcp", "https://mcp.example.com/mcp"):
+        with pytest.raises(ValueError, match="credential-bearing header"):
+            generate_mcp_jmx(
+                remote_url,
+                [{"name": "echo"}],
+                headers={"Authorization": "Bearer secret"},
+                pinned_ips=("93.184.216.34",),
+            )
+    # 2. Non-credential custom header on remote target with pinned_ips emits DNSCacheManager & multiline regex
+    xml_text = generate_mcp_jmx(
+        "https://mcp.example.com/mcp",
+        [{"name": "heavy", "weight": 6}, {"name": "light", "weight": 2}],
+        headers={"X-Trace-Source": "bench"},
+        pinned_ips=("93.184.216.34",),
+        session_mode="new_session_per_request",
+    )
+    assert jmx_lint.lint(xml_text) == []
+    assert script_risk.scan(xml_text.encode("utf-8")) == []
+    assert "DNSCacheManager" in xml_text
+    assert "93.184.216.34" in xml_text
+    assert "(?im)^Mcp-Session-Id:" in xml_text
+    assert "JSONPathAssertion" in xml_text
+    assert "IfController" in xml_text
+    assert "Weight x3 (heavy)" in xml_text
+    # Separate initialize handshake per tool call in new_session_per_request mode
+    assert xml_text.count('testname="mcp:initialize"') == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_discovery_pagination_handshake_failure_and_policy_api_key_env(tmp_path, monkeypatch):
+    state = {"fail_initialized": False, "deleted_sessions": []}
+
+    class PagedMCPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, status: int, body: dict, *, sid: str | None = None):
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if sid:
+                self.send_header("Mcp-Session-Id", sid)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_DELETE(self):
+            sid = self.headers.get("Mcp-Session-Id")
+            if sid:
+                state["deleted_sessions"].append(sid)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+            method, rid = req.get("method"), req.get("id")
+            if method == "initialize":
+                return self._send_json(
+                    200,
+                    {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "serverInfo": {"name": "paged", "version": "1"}}},
+                    sid="disc-sess-1",
+                )
+            if method == "notifications/initialized":
+                if state["fail_initialized"]:
+                    return self._send_json(503, {"error": "unavailable"})
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "tools/list":
+                cursor = (req.get("params") or {}).get("cursor")
+                if cursor is None:
+                    return self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "tools": [{"name": "tool_page_1", "annotations": {"readOnlyHint": True}}],
+                                "nextCursor": "page-2",
+                            },
+                        },
+                    )
+                if cursor == "page-2":
+                    return self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "tools": [{"name": "tool_page_2", "annotations": {"readOnlyHint": True}}],
+                            },
+                        },
+                    )
+            return self._send_json(400, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), PagedMCPHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # 1. Follows nextCursor across pages and cleans up session via DELETE
+        info = await inspect_mcp_server(f"http://127.0.0.1:{port}/mcp")
+        assert info["total_tools"] == 2
+        assert info["pages_fetched"] == 2
+        assert info["truncated"] is False
+        assert [t["name"] for t in info["tools"]] == ["tool_page_1", "tool_page_2"]
+        assert "disc-sess-1" in state["deleted_sessions"]
+
+        # 2. Failed notifications/initialized aborts discovery
+        state["fail_initialized"] = True
+        with pytest.raises(ValueError, match="HTTP 503"):
+            await inspect_mcp_server(f"http://127.0.0.1:{port}/mcp")
+        state["fail_initialized"] = False
+
+        # 3. Policy allowed_api_key_envs is enforced on read-risk inspect_mcp_server
+        policy_file = tmp_path / "policy.yaml"
+        policy_file.write_text(
+            "allowed_hosts:\n  - '127.0.0.1'\nallowed_api_key_envs:\n  - 'BENCH_ALLOWED_KEY'\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(settings, "POLICY_FILE", str(policy_file))
+        monkeypatch.setenv("BENCH_FORBIDDEN_KEY", "should-not-be-used")
+        monkeypatch.setenv("BENCH_ALLOWED_KEY", "allowed-token")
+        with pytest.raises(ValueError, match="allowed_api_key_envs"):
+            await inspect_mcp_server(f"http://127.0.0.1:{port}/mcp", api_key_env="BENCH_FORBIDDEN_KEY")
+        ok_info = await inspect_mcp_server(f"http://127.0.0.1:{port}/mcp", api_key_env="BENCH_ALLOWED_KEY")
+        assert ok_info["total_tools"] == 2
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delete(tmp_path, monkeypatch):
+    import time
+
+    await init_db()
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(tmp_path / "plans"))
+    monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(tmp_path / "reports"))
+
+    stats = {"deleted": [], "tool_calls_after_bad_init": 0, "fail_init_notif": False}
+
+    class EdgeMCPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, status: int, body: dict, *, sid: str | None = None):
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if sid:
+                self.send_header("Mcp-Session-Id", sid)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_DELETE(self):
+            sid = self.headers.get("Mcp-Session-Id")
+            if sid:
+                stats["deleted"].append(sid)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+            method, rid = req.get("method"), req.get("id")
+            if method == "initialize":
+                return self._send_json(
+                    200,
+                    {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26"}},
+                    sid=f"s-{rid}",
+                )
+            if method == "notifications/initialized":
+                if stats["fail_init_notif"]:
+                    return self._send_json(503, {"error": "not_ready"})
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "tools/call":
+                if stats["fail_init_notif"]:
+                    stats["tool_calls_after_bad_init"] += 1
+                name = (req.get("params") or {}).get("name")
+                if name == "keepopen_sse":
+                    # Sends matching SSE event immediately, then keeps stream open briefly to prove incremental completion
+                    ev = json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "fast"}]}}
+                    )
+                    chunk = f"event: message\ndata: {ev}\n\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.6)
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                if name == "bad_gzip":
+                    bad = b"not-valid-gzip-bytes"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(bad)))
+                    self.end_headers()
+                    self.wfile.write(bad)
+                    return
+                if name == "empty_obj":
+                    return self._send_json(200, {})
+                if name == "wrong_id_json":
+                    return self._send_json(
+                        200,
+                        {"jsonrpc": "2.0", "id": rid + 999, "result": {"content": [{"type": "text", "text": "wrong"}]}},
+                    )
+                if name == "wrong_id_sse":
+                    ev = json.dumps(
+                        {"jsonrpc": "2.0", "id": rid + 999, "result": {"content": [{"type": "text", "text": "wrong"}]}}
+                    )
+                    body = f"data: {ev}\n\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            return self._send_json(400, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EdgeMCPHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # 1. Keep-open SSE completes immediately without timing out + DELETE terminates per-request sessions
+        res1 = await run_mcp_benchmark(
+            target_url=f"http://127.0.0.1:{port}/mcp",
+            tool_calls=[{"name": "keepopen_sse", "arguments": {}}],
+            engine="async_stream",
+            concurrency=1,
+            duration_seconds=1,
+            request_timeout_seconds=1.0,
+            session_mode="new_session_per_request",
+        )
+        ex1 = await execution_lifecycle.wait(res1["execution_id"])
+        assert ex1.status == TestExecutionStatus.COMPLETED
+        assert ex1.summary is not None and ex1.summary.total_requests >= 2
+        assert ex1.summary.error_rate == 0.0
+        assert len(stats["deleted"]) >= 1
+
+        # 2. Malformed gzip, empty {}, wrong JSON id, and wrong SSE id all fail gracefully without crashing worker
+        res2 = await run_mcp_benchmark(
+            target_url=f"http://127.0.0.1:{port}/mcp",
+            tool_calls=[
+                {"name": "bad_gzip", "arguments": {}},
+                {"name": "empty_obj", "arguments": {}},
+                {"name": "wrong_id_json", "arguments": {}},
+                {"name": "wrong_id_sse", "arguments": {}},
+            ],
+            engine="async_stream",
+            concurrency=1,
+            duration_seconds=1,
+            session_mode="reuse_session",
+        )
+        ex2 = await execution_lifecycle.wait(res2["execution_id"])
+        assert ex2.status == TestExecutionStatus.COMPLETED
+        assert ex2.summary is not None and ex2.summary.error_rate == 100.0
+        recs = [
+            json.loads(line)
+            for line in (Path(ex2.report_dir) / "stream_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        codes = {r.get("protocol_error_code") for r in recs}
+        assert "malformed_compression" in codes
+        assert "invalid_jsonrpc_envelope" in codes
+        assert "jsonrpc_id_mismatch" in codes
+        assert "stream_truncated" in codes
+
+        # 3. Failed notifications/initialized prevents tools/call on unready session
+        stats["fail_init_notif"] = True
+        res3 = await run_mcp_benchmark(
+            target_url=f"http://127.0.0.1:{port}/mcp",
+            tool_calls=[{"name": "keepopen_sse", "arguments": {}}],
+            engine="async_stream",
+            concurrency=1,
+            duration_seconds=1,
+            session_mode="reuse_session",
+        )
+        ex3 = await execution_lifecycle.wait(res3["execution_id"])
+        assert ex3.status == TestExecutionStatus.COMPLETED
+        assert ex3.summary is not None and ex3.summary.error_rate == 100.0
+        assert stats["tool_calls_after_bad_init"] == 0
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_run_mcp_benchmark_jmeter_rejects_query_and_unifies_env_fingerprint(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.services.confirmations import approved_details
+
+    await init_db()
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(tmp_path / "plans"))
+    monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(tmp_path / "reports"))
+
+    # 1. Query-bearing URL rejected before automatic JMeter run
+    with pytest.raises(ValueError, match="query parameters"):
+        await run_mcp_benchmark(
+            target_url="http://127.0.0.1:8080/mcp?route=v2",
+            tool_calls=[{"name": "echo", "arguments": {}}],
+            engine="jmeter",
+            concurrency=1,
+            duration_seconds=5,
+        )
+
+    # 2. confirm_production forwarded & no-env fingerprint accepted by execution_lifecycle.prepare
+    captured = {}
+
+    async def fake_submit(jmx_path, **kwargs):
+        captured.update(kwargs)
+        exe = await execution_lifecycle.prepare(jmx_path, **kwargs)
+        execution_lifecycle._prepared.discard(exe.id)
+        return exe
+
+    monkeypatch.setattr(execution_lifecycle, "submit", fake_submit)
+    token = approved_details.set(
+        {
+            "env_fingerprint": {"id": None, "kind": "none", "base_url": ""},
+            "production_approved": True,
+        }
+    )
+    try:
+        res = await run_mcp_benchmark(
+            target_url="http://127.0.0.1:8080/mcp",
+            tool_calls=[{"name": "echo", "arguments": {}}],
+            engine="jmeter",
+            concurrency=1,
+            duration_seconds=5,
+        )
+        assert res["engine"] == "jmeter"
+        assert captured["confirm_production"] is True
+        assert captured["expected_env_fingerprint"] == {"id": None, "kind": "none", "base_url": ""}
+    finally:
+        approved_details.reset(token)
