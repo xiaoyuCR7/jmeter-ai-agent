@@ -167,3 +167,85 @@ def test_load_check_tells_jmeter_refusal_from_a_good_plan(service, monkeypatch):
     refused = check(plan.replace('</CookieManager>', '</CookieManager><hashTree/>', 1).replace('<CacheManager', '<NoSuchElement', 1)
                     .replace('</CacheManager>', '</NoSuchElement>', 1))
     assert refused['checked'] and refused['ok'] is False
+
+
+def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
+    from app.services.jmeter import script_risk
+    from app.services.jmeter.mcp_template import generate_mcp_jmx
+
+    class MCPHandler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def _reply(self, status, body, session_id=None):
+            data = json.dumps(body).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            if session_id:
+                self.send_header('Mcp-Session-Id', session_id)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode('utf-8')
+            req = json.loads(raw)
+            method, req_id = req.get('method'), req.get('id')
+            if method == 'initialize':
+                return self._reply(200, {
+                    'jsonrpc': '2.0', 'id': req_id,
+                    'result': {'protocolVersion': '2025-03-26', 'serverInfo': {'name': 'mock', 'version': '1.0'}},
+                }, session_id='jmeter-sess-1')
+            if method == 'notifications/initialized':
+                self.send_response(202)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if method == 'tools/call':
+                name = (req.get('params') or {}).get('name')
+                if name == 'echo':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'result': {'content': [{'type': 'text', 'text': 'ok'}], 'isError': False},
+                    })
+                if name == 'fail_rpc':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'error': {'code': -32000, 'message': 'rpc_boom'},
+                    })
+                if name == 'fail_tool':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'result': {'content': [{'type': 'text', 'text': 'tool_boom'}], 'isError': True},
+                    })
+            return self._reply(400, {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'unknown'}})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), MCPHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f'http://127.0.0.1:{server.server_address[1]}/mcp'
+        plan = generate_mcp_jmx(
+            url,
+            [
+                {'name': 'echo', 'arguments': {'text': 'hi'}},
+                {'name': 'fail_rpc', 'arguments': {}},
+                {'name': 'fail_tool', 'arguments': {}},
+            ],
+            concurrency=1,
+            duration_seconds=0,
+            ramp_up_seconds=0,
+            iterations=1,
+            session_mode='reuse_session',
+        )
+        assert jmx_lint.lint(plan) == []
+        assert script_risk.scan(plan.encode('utf-8')) == []
+        rows = run_plan(plan, tmp_path)
+        by_label = {row['label']: row for row in rows}
+        assert by_label['mcp:initialize']['success'] == 'true'
+        assert by_label['mcp:echo']['success'] == 'true'
+        assert by_label['mcp:fail_rpc']['success'] == 'false'
+        assert by_label['mcp:fail_tool']['success'] == 'false'
+    finally:
+        server.shutdown()

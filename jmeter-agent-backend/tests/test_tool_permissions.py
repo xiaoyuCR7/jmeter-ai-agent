@@ -108,9 +108,9 @@ def test_every_built_in_tool_has_a_deliberate_risk():
     assert 'get_execution_status' in levels['read']
     assert 'verify_report_claims' in levels['read']
     assert levels['execute'] == {'execute_test', 'execute_distributed', 'start_capacity_search',
-                                 'start_verification_run', 'trial_run_plan', 'run_llm_benchmark'}
+                                 'start_verification_run', 'trial_run_plan', 'run_llm_benchmark', 'run_mcp_benchmark'}
     assert levels['write'] == {'update_jmx', 'set_json_extractor', 'import_openapi_spec', 'update_project_env', 'cancel_execution',
-                               'save_performance_requirements', 'promote_execution_to_baseline'}
+                               'save_performance_requirements', 'promote_execution_to_baseline', 'generate_mcp_test_plan'}
     assert levels['draft'] == {'create_jmx', 'import_jmx', 'create_project'}
     assert all(tool.require_confirmation == (tool.risk in ('write', 'execute')) for tool in get_all_builtin_tools())
 
