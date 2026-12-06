@@ -22,6 +22,8 @@ auto_approve_tools:
   - start_capacity_search
   - update_jmx
   - trial_run_plan
+  - run_llm_benchmark
+  - run_mcp_benchmark
 
 require_script_approval: true
 ticket_ttl_seconds: 86400

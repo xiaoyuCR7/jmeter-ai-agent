@@ -29,7 +29,14 @@ class PolicyConfig(BaseModel):
     max_threads: int = Field(default=500, ge=1)
     max_duration_seconds: int = Field(default=3600, ge=1)
     auto_approve_tools: list[str] = Field(
-        default_factory=lambda: ["execute_test", "start_capacity_search", "update_jmx", "trial_run_plan"]
+        default_factory=lambda: [
+            "execute_test",
+            "start_capacity_search",
+            "update_jmx",
+            "trial_run_plan",
+            "run_llm_benchmark",
+            "run_mcp_benchmark",
+        ]
     )
     require_script_approval: bool = True
     ticket_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
@@ -417,6 +424,21 @@ def _inspect_plan_context(
         ctx.has_unresolved_threads = False
         ctx.duration_seconds = None
         ctx.has_unbounded_duration = False
+
+    # Native streaming/MCP benchmarks must always declare a positive finite duration_seconds
+    # (fail-closed so huge iterations cannot bypass max_duration_seconds).
+    if tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
+        raw_dur = arguments.get("duration_seconds")
+        if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
+            ctx.has_unbounded_duration = True
+        else:
+            ctx.duration_seconds = int(raw_dur)
+        raw_conc = arguments.get("concurrency")
+        if raw_conc is not None:
+            if isinstance(raw_conc, bool) or not isinstance(raw_conc, (int, float)) or raw_conc <= 0:
+                ctx.has_unresolved_threads = True
+            else:
+                ctx.threads = int(raw_conc)
 
     # start_capacity_search and start_verification_run scale ThreadGroup elements via
     # load_variants.scale_threads(), leaving unscaled SetupThreadGroup/PostThreadGroup intact.

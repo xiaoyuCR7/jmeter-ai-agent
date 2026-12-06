@@ -141,15 +141,54 @@ def _redact_callback_url(url: str) -> str:
     return f'{parts.scheme}://{netloc}'
 
 
-def _redact_arguments_for_storage(arguments: dict) -> dict:
-    """Return a copy of tool arguments with sensitive callback_url path/query/userinfo stripped."""
-    if not isinstance(arguments, dict) or 'callback_url' not in arguments:
-        return arguments
-    sanitized = dict(arguments)
-    raw = sanitized.get('callback_url')
-    if isinstance(raw, str) and raw.strip():
-        sanitized['callback_url'] = _redact_callback_url(raw)
+_SENSITIVE_KEY_TOKENS = (
+    'api_key', 'apikey', 'token', 'secret', 'password', 'authorization', 'cookie', 'x-api-key', 'x_api_key',
+)
+_SAFE_KEY_NAMES = frozenset({'api_key_env', 'max_tokens'})
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = (key or '').strip().lower()
+    if low in _SAFE_KEY_NAMES or low.endswith('_env'):
+        return False
+    return any(tok in low for tok in _SENSITIVE_KEY_TOKENS)
+
+
+def _redact_value(value):
+    if isinstance(value, dict):
+        return _redact_dict(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _redact_dict(mapping: dict) -> dict:
+    sanitized = {}
+    for key, val in mapping.items():
+        key_str = str(key)
+        low = key_str.lower()
+        if low == 'callback_url' and isinstance(val, str) and val.strip():
+            sanitized[key] = _redact_callback_url(val)
+        elif _is_sensitive_key(key_str):
+            sanitized[key] = '<redacted>' if val not in (None, '') else val
+        elif low in ('headers', 'custom_headers') and isinstance(val, dict):
+            redacted_hdrs = {}
+            for h_key, h_val in val.items():
+                if _is_sensitive_key(str(h_key)):
+                    redacted_hdrs[h_key] = '<redacted>' if h_val not in (None, '') else h_val
+                else:
+                    redacted_hdrs[h_key] = h_val
+            sanitized[key] = redacted_hdrs
+        else:
+            sanitized[key] = _redact_value(val)
     return sanitized
+
+
+def _redact_arguments_for_storage(arguments: dict) -> dict:
+    """Return a copy of tool arguments with callback_url and all sensitive keys/headers redacted."""
+    if not isinstance(arguments, dict):
+        return arguments
+    return _redact_dict(arguments)
 
 
 class ConfirmationManager:

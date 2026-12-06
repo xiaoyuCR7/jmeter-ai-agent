@@ -36,3 +36,8 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
    - For `execute_test`: poll `get_execution_status` with `execution_id` until `completed`, `failed`, or `cancelled`.
    - For `start_capacity_search`: track the returned `search_id` and poll `get_capacity_search` until `finished`, `failed`, or `cancelled`, then pick the relevant step's `execution_id`.
 5. Call `get_execution_evidence` with the `execution_id` (retrying only while `report_status` is `pending` or `running`, stopping on `completed` empty results, and attempting evidence retrieval plus surfacing `report_error` on `failed`), draft your findings, and run `verify_report_claims(execution_id, report_text)` before presenting final numbers.
+
+## Native Streaming Benchmarks (Zero-Java)
+
+- Use `run_llm_benchmark` to load-test OpenAI-compatible (`/v1/chat/completions`) or Anthropic-compatible (`/v1/messages`) SSE endpoints without Java/JMeter, measuring deterministic TTFT, TPOT, Tokens/s, and stream interruption rate.
+- Prefer passing `api_key_env` (an environment variable name) instead of raw `api_key`; runtime credentials stay in memory only and are never written to disk or approval tickets.

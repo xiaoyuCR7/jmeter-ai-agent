@@ -165,6 +165,8 @@ class ExecutionLifecycle:
         self._finished = {}  # Runs whose end was announced, newest last; only the recent ones are kept.
         self._post_run = None
         self._guard_reasons = {}  # execution_id -> why the run guard stopped it
+        # In-memory only runtime headers (e.g. Authorization, x-api-key) for native engines; never persisted.
+        self._runtime_headers: dict[str, dict[str, str]] = {}
 
     def on(self, event, handler):
         """Call ``await handler(execution)`` on ``event`` for every run, whatever started it.
@@ -473,6 +475,190 @@ class ExecutionLifecycle:
         self._prepared.add(execution.id)
         return execution
 
+    @staticmethod
+    def _strip_sensitive_workload_keys(spec: dict) -> dict:
+        """Defensively strip any credential fields before writing snapshot.workload.json."""
+        blocked = {'api_key', 'apikey', 'token', 'secret', 'password', 'authorization', 'cookie', 'headers', 'custom_headers'}
+        cleaned = {}
+        for k, v in spec.items():
+            if str(k).lower() in blocked:
+                continue
+            cleaned[k] = v
+        return cleaned
+
+    async def prepare_native_workload(
+        self,
+        workload_spec: dict,
+        *,
+        engine: str = 'async_stream',
+        execution_id: str = '',
+        project_id: str = 'default',
+        test_plan_id: str | None = None,
+        runtime_headers: dict[str, str] | None = None,
+        expected_env_fingerprint: dict | None = None,
+        callback_url: str | None = None,
+        callback_tag: str | None = None,
+        git_context: dict | None = None,
+    ) -> TestExecutionInfo:
+        """Prepare a zero-Java native workload snapshot; runtime credentials stay strictly in memory."""
+        if self._closed:
+            raise RuntimeError('Execution lifecycle is shutting down')
+        from app.services.engines import get_engine
+        get_engine(engine)  # validate engine is registered
+        validated_callback_url: str | None = None
+        if callback_url is not None and str(callback_url).strip():
+            from app.services import notifications
+            validated_callback_url = await asyncio.to_thread(
+                notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
+            )
+        sanitized_git: dict | None = None
+        if git_context is not None:
+            from app.services import git_context as git_context_service
+            sanitized_git = git_context_service.sanitize_git_context(git_context)
+
+        execution_id = validate_id(execution_id or uuid.uuid4().hex)
+        project_id = validate_id(project_id or 'default')
+        if test_plan_id:
+            test_plan_id = validate_id(test_plan_id)
+        if store.get_execution(execution_id) or await db_store.get_execution(execution_id):
+            raise ValueError(f'Execution ID already exists: {execution_id}')
+
+        project = store.get_project(project_id)
+        if project is None and not await db_store.get_project(project_id):
+            await persist_project(
+                ProjectInfo(id=project_id, name='Default Project' if project_id == 'default' else project_id),
+                create=True,
+            )
+            project = store.get_project(project_id)
+
+        environment_id, active = active_environment(project)
+        if expected_env_fingerprint is not None:
+            live_env_fp = (
+                {'id': environment_id, 'kind': active.kind, 'base_url': active.base_url or ''}
+                if active is not None
+                else None
+            )
+            if live_env_fp != expected_env_fingerprint:
+                raise ValueError('Active project environment changed after approval; re-approval is required.')
+
+        safe_spec = self._strip_sensitive_workload_keys(dict(workload_spec))
+        normalized_bytes = json.dumps(safe_spec, sort_keys=True, ensure_ascii=False, indent=2).encode('utf-8')
+
+        root = Path(settings.REPORTS_DIR).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        run_dir = root / execution_id
+        run_dir.mkdir(exist_ok=False)
+        snapshot = run_dir / 'snapshot.workload.json'
+        with snapshot.open('xb') as output:
+            output.write(normalized_bytes)
+
+        kind_slug = str(safe_spec.get('workload_kind') or 'stream')
+        plan_id = test_plan_id or (
+            f"native-{kind_slug}" if project_id == 'default' else f"native-{kind_slug}-{project_id}"
+        )
+        if not await db_store.get_test_plan(plan_id):
+            native_plan = TestPlanInfo(
+                id=plan_id,
+                project_id=project_id,
+                name=f"Native {kind_slug} workload",
+                jmx_path=str(snapshot),
+                created_at=datetime.now(),
+                test_config=TestConfig(
+                    test_type='custom',
+                    concurrent_users=max(1, int(safe_spec.get('concurrency') or 1)),
+                    duration_seconds=max(1, int(float(safe_spec.get('duration_seconds') or 1))),
+                    ramp_up_seconds=max(0, int(float(safe_spec.get('ramp_up_seconds') or 0))),
+                ),
+                endpoints_count=1,
+            )
+            plan_data = native_plan.model_dump()
+            plan_data['test_type'] = native_plan.test_config.test_type.value
+            plan_data['storage_version'] = native_plan.storage_version
+            persisted_plan = await db_store.create_test_plan(plan_data)
+            if persisted_plan is not None:
+                native_plan.storage_version = persisted_plan['storage_version']
+                store.set_test_plan(native_plan.id, native_plan.model_copy(deep=True))
+        context_snapshot: dict = {
+            'project_id': project_id,
+            'test_plan_id': plan_id,
+            'environment_id': environment_id,
+            'engine': engine,
+            'workload_kind': str(safe_spec.get('workload_kind') or 'llm_sse'),
+            'test_config': {
+                'test_type': 'custom',
+                'concurrent_users': int(safe_spec.get('concurrency') or 1),
+                'duration_seconds': int(float(safe_spec.get('duration_seconds') or 0)),
+                'ramp_up_seconds': int(float(safe_spec.get('ramp_up_seconds') or 0)),
+            },
+        }
+        if validated_callback_url:
+            from app.services import notifications
+            cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
+            if callback_tag:
+                cb_entry['tag'] = str(callback_tag)
+            context_snapshot['callback'] = cb_entry
+        if sanitized_git:
+            context_snapshot['git'] = sanitized_git
+
+        execution = TestExecutionInfo(
+            id=execution_id,
+            project_id=project_id,
+            test_plan_id=plan_id,
+            status=TestExecutionStatus.PENDING,
+            jmx_path=str(snapshot),
+            source_jmx_path=str(snapshot),
+            source_sha256=hashlib.sha256(normalized_bytes).hexdigest(),
+            context_snapshot=context_snapshot,
+            report_dir=str(run_dir),
+            log_path=str(run_dir / f'{engine}.log'),
+        )
+        from app.services import notifications
+        if validated_callback_url:
+            notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
+        else:
+            notifications.unregister_execution_callback(execution.id)
+        if runtime_headers:
+            self._runtime_headers[execution.id] = {str(k): str(v) for k, v in runtime_headers.items()}
+        try:
+            await persist_execution(execution, create=True)
+        except Exception:
+            self._runtime_headers.pop(execution.id, None)
+            if validated_callback_url:
+                notifications.unregister_execution_callback(execution.id)
+            raise
+        self._prepared.add(execution.id)
+        return execution
+
+    async def submit_native_workload(
+        self,
+        workload_spec: dict,
+        *,
+        engine: str = 'async_stream',
+        execution_id: str = '',
+        project_id: str = 'default',
+        test_plan_id: str | None = None,
+        runtime_headers: dict[str, str] | None = None,
+        expected_env_fingerprint: dict | None = None,
+        callback_url: str | None = None,
+        callback_tag: str | None = None,
+        git_context: dict | None = None,
+        **kwargs,
+    ) -> TestExecutionInfo:
+        execution = await self.prepare_native_workload(
+            workload_spec,
+            engine=engine,
+            execution_id=execution_id,
+            project_id=project_id,
+            test_plan_id=test_plan_id,
+            runtime_headers=runtime_headers,
+            expected_env_fingerprint=expected_env_fingerprint,
+            callback_url=callback_url,
+            callback_tag=callback_tag,
+            git_context=git_context,
+        )
+        self.submit_prepared(execution, **kwargs)
+        return execution
+
     async def run(self, execution_id, *, remote_engines=None, postprocess=None,
                   before_execute=None, progress_callback=None, executor=None, ai_model=None,
                   wait_for_resources=False):
@@ -506,16 +692,28 @@ class ExecutionLifecycle:
                 await persist_execution(execution)
                 await self.emit('finished', execution)
                 return execution
+            engine_name = str(((execution.context_snapshot or {}).get('engine') or 'jmeter')).strip().lower()
+            is_native_engine = engine_name != 'jmeter'
             snapshot_bytes = Path(execution.jmx_path).read_bytes()
             if hashlib.sha256(snapshot_bytes).hexdigest() != execution.source_sha256:
                 raise ValueError('Execution snapshot changed after registration')
+            workload_data: dict | None = None
+            if is_native_engine:
+                workload_data = json.loads(snapshot_bytes.decode('utf-8'))
             if bool(settings.POLICY_FILE.strip()):
                 import xml.etree.ElementTree as ET
-                from app.services.policy import _extract_jmx_hosts, _matches_patterns, load_policy
+                from app.services.policy import _extract_jmx_hosts, _matches_patterns, _normalize_host, load_policy
                 evaluator = load_policy(settings.POLICY_FILE)
                 policy_denial: str | None = None
                 if evaluator.config is None:
                     policy_denial = evaluator.load_error or 'Policy file could not be loaded'
+                elif is_native_engine and isinstance(workload_data, dict):
+                    raw_target = str(workload_data.get('target_url') or '')
+                    host = _normalize_host(raw_target)
+                    if not host:
+                        policy_denial = 'Native workload target_url host could not be resolved'
+                    elif _matches_patterns(host, evaluator.config.denied_hosts):
+                        policy_denial = f"Target host '{host}' matches denied_hosts policy"
                 else:
                     try:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
@@ -526,17 +724,22 @@ class ExecutionLifecycle:
                             policy_denial = f"Target host '{host}' matches denied_hosts policy"
                             break
                 if policy_denial is not None:
-                    try:
-                        if execution.jmx_path:
+                    if not is_native_engine and execution.jmx_path:
+                        try:
                             await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
-                    except Exception as scrub_err:
-                        logger.warning('Failed to scrub staged JMX on policy denial for %s: %s', execution_id, scrub_err)
+                        except Exception as scrub_err:
+                            logger.warning('Failed to scrub staged JMX on policy denial for %s: %s', execution_id, scrub_err)
                     raise ValueError(f'Policy denied execution: {policy_denial}')
             execution.status = TestExecutionStatus.RUNNING
             execution.start_time = datetime.now()
             await persist_execution(execution)
             await self.emit('started', execution)
-            live = live_stats.start(execution_id, *_planned_load(execution.jmx_path))
+            if is_native_engine and isinstance(workload_data, dict):
+                planned_dur = workload_data.get('duration_seconds')
+                planned_thr = int(workload_data.get('concurrency') or 0)
+                live = live_stats.start(execution_id, planned_dur, planned_thr)
+            else:
+                live = live_stats.start(execution_id, *_planned_load(execution.jmx_path))
 
             def progress(pct):
                 # Real elapsed time when the plan has a duration; otherwise nobody knows, so no number.
@@ -548,7 +751,12 @@ class ExecutionLifecycle:
                     store.set_execution(execution_id, cached)
                 if progress_callback:
                     progress_callback(pct)
-            executor = executor or get_executor()
+            if executor is None:
+                if is_native_engine:
+                    from app.services.engines import get_engine
+                    executor = get_engine(engine_name)
+                else:
+                    executor = get_executor()
             self._executors[execution_id] = executor
             guard = asyncio.create_task(run_guard.watch(
                 str(Path(execution.report_dir) / 'result.jtl'), lambda reason: self._guard_stop(execution_id, reason),
@@ -556,13 +764,22 @@ class ExecutionLifecycle:
             sampler = load_generator.Sampler()
             execution.resource_snapshot_pre = await sampler.start() or execution.resource_snapshot_pre
             machine = None
+            runtime_headers = self._runtime_headers.pop(execution_id, None) if is_native_engine else None
             try:
-                result = await executor.execute(
-                    execution.jmx_path, execution_id, progress_callback=progress,
-                    remote_engines=remote_engines,
-                    working_directory=str(Path(execution.source_jmx_path).parent),
-                )
+                if is_native_engine:
+                    result = await executor.execute(
+                        execution.jmx_path, execution_id, progress_callback=progress,
+                        runtime_headers=runtime_headers,
+                    )
+                else:
+                    result = await executor.execute(
+                        execution.jmx_path, execution_id, progress_callback=progress,
+                        remote_engines=remote_engines,
+                        working_directory=str(Path(execution.source_jmx_path).parent),
+                    )
             finally:
+                runtime_headers = None
+                self._runtime_headers.pop(execution_id, None)
                 guard.cancel()
                 await asyncio.gather(guard, return_exceptions=True)
                 live_stats.finish(execution_id)
@@ -570,7 +787,8 @@ class ExecutionLifecycle:
                 get_scheduler().note_run_finished()
                 await slot.aclose()  # The next run may start; reading this one's results does not need the slot.
             # JMeter has read the plan; its copy need not hold the environment's secrets any longer.
-            await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+            if not is_native_engine:
+                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
             for field in ('status', 'end_time', 'error_message'):
                 value = getattr(result, field, None)
                 if value is not None:
@@ -661,7 +879,9 @@ class ExecutionLifecycle:
         finally:
             await slot.aclose()
             # Also when the run failed before or while JMeter ran.
-            await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+            self._runtime_headers.pop(execution_id, None)
+            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
             self._prepared.discard(execution_id)
             if self._tasks.get(execution_id) is current:
                 self._tasks.pop(execution_id, None)
@@ -674,8 +894,10 @@ class ExecutionLifecycle:
         self._guard_reasons[execution_id] = reason
         executor = self._executors.get(execution_id)
         if _owns(executor, execution_id):
-            # Ends JMeter and the task waiting for it; run() records the reason as it unwinds.
-            await executor.cancel(execution_id)
+            # Ends JMeter or native engine and the task waiting for it; run() records the reason as it unwinds.
+            stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
+            if stopper is not None:
+                await stopper(execution_id)
 
     async def execute(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None,
@@ -757,7 +979,8 @@ class ExecutionLifecycle:
         if executor is None and execution.status == TestExecutionStatus.RUNNING:
             executor = get_executor()
         if _owns(executor, execution_id):
-            if not await executor.cancel(execution_id):
+            stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
+            if stopper is not None and not await stopper(execution_id):
                 return False
         task = self._tasks.get(execution_id)
         if task:
