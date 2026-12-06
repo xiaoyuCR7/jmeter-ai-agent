@@ -555,6 +555,21 @@ class AsyncStreamEngine:
                         stop_event=stop_event,
                         record_sample=_record_sample,
                     )
+                elif workload_kind == "mcp":
+                    coro = self._run_mcp_vu(
+                        vu_idx=vu_idx,
+                        start_delay=delay,
+                        deadline=deadline,
+                        iterations=iterations,
+                        spec=spec,
+                        target_url=target_url,
+                        sanitized_url=sanitized_url,
+                        runtime_headers=runtime_headers or {},
+                        client=client,
+                        entry=entry,
+                        stop_event=stop_event,
+                        record_sample=_record_sample,
+                    )
                 else:
                     raise ValueError(f"Unsupported workload_kind: {workload_kind}")
                 vu_tasks.append(asyncio.create_task(coro))
@@ -665,7 +680,7 @@ class AsyncStreamEngine:
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
         if protocol == "anthropic_sse":
             headers["anthropic-version"] = "2023-06-01"
-        headers.update(runtime_headers)
+        headers.update({k: v for k, v in runtime_headers.items() if str(k).strip().lower() != "host"})
 
         entry["active_vus"] += 1
         completed_iters = 0
@@ -898,6 +913,321 @@ class AsyncStreamEngine:
                     "interrupted": bool(state["interrupted"]),
                     "finish_reason": state["finish_reason"],
                     "protocol_error_code": state["protocol_error_code"],
+                }
+                await record_sample(jtl_row, stream_rec)
+                completed_iters += 1
+        finally:
+            entry["active_vus"] = max(0, entry["active_vus"] - 1)
+
+    async def _run_mcp_vu(
+        self,
+        *,
+        vu_idx: int,
+        start_delay: float,
+        deadline: float,
+        iterations: Optional[int],
+        spec: dict[str, Any],
+        target_url: str,
+        sanitized_url: str,
+        runtime_headers: dict[str, str],
+        client: httpx.AsyncClient,
+        entry: dict[str, Any],
+        stop_event: asyncio.Event,
+        record_sample: Callable[[Optional[dict[str, Any]], dict[str, Any]], Any],
+    ) -> None:
+        from app.services.mcp_benchmark import _extract_jsonrpc_from_sse, _read_bounded_body
+
+        if start_delay > 0:
+            wait_budget = min(start_delay, max(0.0, deadline - time.monotonic()))
+            if wait_budget <= 0:
+                return
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=wait_budget)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if time.monotonic() >= deadline:
+                return
+
+        raw_tool_calls = spec.get("tool_calls") or []
+        weighted_calls: list[dict[str, Any]] = []
+        for item in raw_tool_calls:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+            try:
+                weight = max(1, min(20, int(item.get("weight") or 1)))
+            except (TypeError, ValueError):
+                weight = 1
+            for _ in range(weight):
+                weighted_calls.append({"name": name, "arguments": args})
+        if not weighted_calls:
+            raise ValueError("MCP workload requires at least one valid tool_calls entry")
+
+        session_mode = str(spec.get("session_mode") or "reuse_session").strip().lower()
+        if session_mode not in ("reuse_session", "new_session_per_request"):
+            session_mode = "reuse_session"
+        protocol_version = str(spec.get("protocol_version") or "2025-03-26").strip() or "2025-03-26"
+        req_timeout = max(1.0, float(spec.get("request_timeout_seconds") or 30.0))
+        max_resp_bytes = 2 * 1024 * 1024
+        thread_name = f"async-mcp-vu-{vu_idx + 1}"
+
+        base_headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Accept-Encoding": "identity",
+        }
+        base_headers.update(
+            {k: v for k, v in runtime_headers.items() if str(k).strip().lower() != "host"}
+        )
+
+        rpc_id_seq = vu_idx * 100000 + 1
+
+        async def _send_mcp_rpc(
+            payload: dict[str, Any],
+            *,
+            session_id: Optional[str],
+            expect_response: bool = True,
+        ) -> tuple[int, dict[str, Any] | None, Optional[str], int, Optional[str]]:
+            """Return (status_code, parsed_jsonrpc, new_session_id, recv_bytes, error_code)."""
+            hdrs = dict(base_headers)
+            if session_id:
+                hdrs["Mcp-Session-Id"] = session_id
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            budget = min(req_timeout, deadline - time.monotonic())
+            if budget <= 0:
+                raise asyncio.TimeoutError()
+            stream_ctx = client.stream("POST", target_url, content=body_bytes, headers=hdrs)
+            resp = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=budget)
+            try:
+                status = resp.status_code
+                new_sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+                if 300 <= status < 400:
+                    return status, None, new_sid, 0, "redirect_blocked"
+                if not (200 <= status < 300):
+                    return status, None, new_sid, 0, f"http_{status}"
+                if not expect_response:
+                    return status, None, new_sid, 0, None
+                rem = min(req_timeout, deadline - time.monotonic())
+                if rem <= 0:
+                    raise asyncio.TimeoutError()
+                raw_bytes = await asyncio.wait_for(
+                    _read_bounded_body(resp, max_bytes=max_resp_bytes),
+                    timeout=rem,
+                )
+                recv_len = len(raw_bytes)
+                ctype = (resp.headers.get("content-type") or "").lower()
+                text = raw_bytes.decode("utf-8", errors="replace")
+                if "text/event-stream" in ctype:
+                    try:
+                        parsed = _extract_jsonrpc_from_sse(text, expected_id=payload.get("id"))
+                    except ValueError:
+                        return status, None, new_sid, recv_len, "stream_truncated"
+                else:
+                    try:
+                        parsed = json.loads(text)
+                    except json.JSONDecodeError:
+                        return status, None, new_sid, recv_len, "invalid_json"
+                    if not isinstance(parsed, dict):
+                        return status, None, new_sid, recv_len, "invalid_json"
+                return status, parsed, new_sid, recv_len, None
+            finally:
+                try:
+                    await stream_ctx.__aexit__(None, None, None)
+                except Exception:
+                    pass
+
+        async def _establish_session() -> tuple[Optional[str], Optional[str], int]:
+            """Run initialize + notifications/initialized. Return (session_id, error_code, status_code)."""
+            nonlocal rpc_id_seq
+            init_id = rpc_id_seq
+            rpc_id_seq += 1
+            init_payload = {
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": {},
+                    "clientInfo": {"name": "jmeter-ai-agent", "version": "1.0.0"},
+                },
+            }
+            status, parsed, sid, _, err = await _send_mcp_rpc(init_payload, session_id=None, expect_response=True)
+            if err is not None:
+                return None, err, status
+            if parsed and "error" in parsed and parsed["error"] is not None:
+                rpc_err = parsed["error"]
+                code = rpc_err.get("code") if isinstance(rpc_err, dict) else None
+                code_str = f"jsonrpc_{int(code)}" if isinstance(code, int) and not isinstance(code, bool) else "jsonrpc_error"
+                return None, code_str, status
+            notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+            try:
+                await _send_mcp_rpc(notif_payload, session_id=sid, expect_response=False)
+            except Exception:
+                pass
+            return sid, None, status
+
+        entry["active_vus"] += 1
+        completed_iters = 0
+        active_session_id: Optional[str] = None
+        session_ready = False
+        try:
+            while not stop_event.is_set() and time.monotonic() < deadline:
+                if iterations is not None and completed_iters >= iterations:
+                    break
+                tc = weighted_calls[(vu_idx + completed_iters) % len(weighted_calls)]
+                tool_name = tc["name"]
+                tool_args = tc["arguments"]
+                label = f"mcp:{tool_name}"
+                start_ts_ms = int(time.time() * 1000)
+                req_start = time.monotonic()
+
+                status_code = 0
+                recv_bytes = 0
+                sent_bytes = 0
+                success = False
+                interrupted = False
+                protocol_error_code: Optional[str] = None
+                failure_msg = ""
+
+                try:
+                    if session_mode == "new_session_per_request" or not session_ready:
+                        active_session_id, init_err, init_status = await _establish_session()
+                        if init_err is not None:
+                            status_code = init_status
+                            protocol_error_code = init_err
+                            failure_msg = f"mcp_init_failed:{init_err}"
+                            session_ready = False
+                        else:
+                            session_ready = True
+
+                    if protocol_error_code is None:
+                        call_id = rpc_id_seq
+                        rpc_id_seq += 1
+                        call_payload = {
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": tool_args},
+                        }
+                        sent_bytes = len(json.dumps(call_payload, ensure_ascii=False).encode("utf-8"))
+                        status_code, parsed, new_sid, recv_bytes, rpc_err_code = await _send_mcp_rpc(
+                            call_payload,
+                            session_id=active_session_id,
+                            expect_response=True,
+                        )
+                        if new_sid and session_mode == "reuse_session":
+                            active_session_id = new_sid
+                        if rpc_err_code is not None:
+                            protocol_error_code = rpc_err_code
+                            failure_msg = rpc_err_code
+                            if rpc_err_code == "stream_truncated":
+                                interrupted = True
+                            if status_code in (400, 404):
+                                session_ready = False
+                                active_session_id = None
+                        elif parsed is None:
+                            protocol_error_code = "invalid_json"
+                            failure_msg = "invalid_json"
+                        elif "error" in parsed and parsed["error"] is not None:
+                            err_obj = parsed["error"]
+                            code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                            if isinstance(code, int) and not isinstance(code, bool):
+                                protocol_error_code = f"jsonrpc_{code}"
+                            else:
+                                protocol_error_code = "jsonrpc_error"
+                            failure_msg = protocol_error_code
+                        else:
+                            res_obj = parsed.get("result")
+                            if isinstance(res_obj, dict) and res_obj.get("isError") is True:
+                                protocol_error_code = "tool_is_error"
+                                failure_msg = "tool_is_error"
+                            else:
+                                success = True
+                except asyncio.TimeoutError:
+                    if time.monotonic() >= deadline:
+                        cutoff_ms = round((time.monotonic() - req_start) * 1000.0, 3)
+                        cutoff_row = {
+                            "kind": "mcp",
+                            "label": label,
+                            "protocol": "mcp_streamable_http",
+                            "start_ts_ms": start_ts_ms,
+                            "end_ts_ms": start_ts_ms + max(0, int(round(cutoff_ms))),
+                            "total_ms": cutoff_ms,
+                            "ttft_ms": None,
+                            "tpot_ms": None,
+                            "output_tokens": 0,
+                            "tokens_per_sec": 0.0,
+                            "stream_completed": False,
+                            "interrupted": False,
+                            "deadline_cutoff": True,
+                            "finish_reason": None,
+                            "protocol_error_code": "benchmark_deadline",
+                        }
+                        await record_sample(None, cutoff_row)
+                        break
+                    interrupted = True
+                    protocol_error_code = "request_timeout"
+                    failure_msg = "request_timeout"
+                except ValueError as exc:
+                    if "exceeded maximum allowed size" in str(exc):
+                        protocol_error_code = "response_too_large"
+                        failure_msg = "response_too_large"
+                    else:
+                        protocol_error_code = "invalid_response"
+                        failure_msg = "invalid_response"
+                except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.StreamError) as exc:
+                    interrupted = True
+                    protocol_error_code = "stream_truncated" if status_code == 200 else type(exc).__name__.lower()
+                    failure_msg = protocol_error_code
+                    session_ready = False
+                except httpx.HTTPError as exc:
+                    interrupted = True
+                    protocol_error_code = type(exc).__name__.lower()
+                    failure_msg = protocol_error_code
+                    session_ready = False
+
+                total_ms = round((time.monotonic() - req_start) * 1000.0, 3)
+                end_ts_ms = start_ts_ms + max(0, int(round(total_ms)))
+                response_msg = _safe_http_reason(status_code) if status_code else ""
+                active_now = max(1, entry["active_vus"])
+                jtl_row = {
+                    "timeStamp": start_ts_ms,
+                    "elapsed": max(0, int(round(total_ms))),
+                    "label": label,
+                    "responseCode": str(status_code) if status_code else "0",
+                    "responseMessage": response_msg or ("OK" if success else failure_msg),
+                    "threadName": thread_name,
+                    "dataType": "text",
+                    "success": "true" if success else "false",
+                    "failureMessage": "" if success else failure_msg,
+                    "bytes": recv_bytes,
+                    "sentBytes": sent_bytes,
+                    "grpThreads": active_now,
+                    "allThreads": active_now,
+                    "URL": sanitized_url,
+                    "Latency": max(0, int(round(total_ms))),
+                    "IdleTime": 0,
+                    "Connect": 0,
+                }
+                stream_rec = {
+                    "kind": "mcp",
+                    "label": label,
+                    "protocol": "mcp_streamable_http",
+                    "start_ts_ms": start_ts_ms,
+                    "end_ts_ms": end_ts_ms,
+                    "total_ms": total_ms,
+                    "ttft_ms": None,
+                    "tpot_ms": None,
+                    "output_tokens": 0,
+                    "tokens_per_sec": 0.0,
+                    "stream_completed": bool(success),
+                    "interrupted": bool(interrupted),
+                    "finish_reason": None,
+                    "protocol_error_code": protocol_error_code,
                 }
                 await record_sample(jtl_row, stream_rec)
                 completed_iters += 1
