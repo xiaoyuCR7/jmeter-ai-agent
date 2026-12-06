@@ -225,7 +225,11 @@ async def test_goal_watch_hmac_alert_dedup_cooldown_and_readonly_invariant(webho
     assert res_new["run"]["execution_id"] == "exec-reg-2"
     assert res_new["goal"]["runs_completed"] == 3
     assert res_new["goal"]["status"] == "completed"
-    assert len(received) == 2
+    assert [e["headers"]["x-jmeter-agent-event"] for e in received] == [
+        "goal.alert",
+        "goal.alert",
+        "goal.completed",
+    ]
 
     # Confirm strictly read-only invariant
     assert run_spy.await_count == 0
@@ -365,3 +369,150 @@ async def test_goal_http_routes_headless_auth_and_zero_callback_echo(monkeypatch
         assert r_pause.status_code == 200 and r_pause.json()["status"] == "paused"
         r_cancel = await client.post(f"/api/v1/goals/{gid}/cancel", headers=admin_headers)
         assert r_cancel.status_code == 200 and r_cancel.json()["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_failed_alert_delivery_retries_without_reinvestigating(monkeypatch):
+    await init_db()
+    rt = GoalRuntime()
+    monkeypatch.setattr(settings, "WEBHOOK_URL", None)
+    monkeypatch.setattr(settings, "WEBHOOK_SECRET", "retry-secret")
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["127.0.0.1"])
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", True)
+    monkeypatch.setattr(settings, "GOAL_MIN_INTERVAL_SECONDS", 60)
+
+    goal = await rt.create_goal(
+        project_id="goal-proj-retry",
+        name="Retry Alert Watch",
+        interval_seconds=60,
+        callback_url="http://127.0.0.1:9999/hook",
+    )
+    gid = goal["id"]
+    _seed_execution("exec-retry-1", project_id="goal-proj-retry", p95=999.0)
+
+    investigate_calls = 0
+
+    async def fake_investigate(self, execution_id: str, **kwargs):
+        nonlocal investigate_calls
+        investigate_calls += 1
+        return WatchdogReport(
+            execution_id=execution_id,
+            project_id="goal-proj-retry",
+            test_plan_id="plan-1",
+            mode="deterministic",
+            gate_status="fail",
+            gate_reasons=["P95 spike"],
+            summary_metrics={"total_requests": 100, "p95_response_time": 999.0},
+            regression_findings=[{"metric": "p95", "delta_pct": 100.0}],
+            narrative="Regression detected.",
+        )
+
+    monkeypatch.setattr(WatchdogAgent, "investigate", fake_investigate)
+
+    # First delivery fails (e.g. 503 exhausted)
+    from app.services import notifications as notif_mod
+
+    deliver_results = [
+        {"delivered": False, "attempted": 1, "succeeded": 0},
+        {"delivered": True, "attempted": 1, "succeeded": 1},
+    ]
+    send_calls: list[str] = []
+
+    async def fake_send_goal_event(event_type, payload, **kwargs):
+        send_calls.append(event_type)
+        return deliver_results.pop(0)
+
+    monkeypatch.setattr(notif_mod, "send_goal_event", fake_send_goal_event)
+
+    res1 = await rt.run_goal_once(gid, force=False)
+    assert res1["run"]["status"] == "alert_pending"
+    assert res1["goal"]["runs_completed"] == 1
+    assert "pending_alert" in res1["goal"]["checkpoint"]
+    assert investigate_calls == 1
+
+    # Next scheduled tick retries pending alert without re-running WatchdogAgent or incrementing runs_completed
+    res2 = await rt.run_goal_once(gid, force=False)
+    assert res2["run"]["status"] == "alerted"
+    assert res2["run"]["summary"]["alert_retry"] is True
+    assert res2["goal"]["runs_completed"] == 1
+    assert "pending_alert" not in res2["goal"]["checkpoint"]
+    assert investigate_calls == 1
+    assert send_calls == ["goal.alert", "goal.alert"]
+    await rt.update_status(gid, "cancel")
+
+
+@pytest.mark.asyncio
+async def test_persisted_newer_execution_beats_older_cached_execution():
+    from app.models.db import ExecutionModel, ProjectModel
+
+    await init_db()
+    rt = GoalRuntime()
+    t_old = utc_now_naive() - timedelta(minutes=10)
+    t_new = utc_now_naive() - timedelta(minutes=1)
+
+    # Older execution only in memory cache
+    _seed_execution("exec-mem-old", project_id="goal-proj-merge", end_time=t_old, p95=100.0)
+
+    # Newer execution only in SQLite
+    factory = get_session_factory()
+    async with factory() as session:
+        if await session.get(ProjectModel, "goal-proj-merge") is None:
+            session.add(ProjectModel(id="goal-proj-merge", name="Merge Project"))
+            await session.flush()
+        session.add(
+            ExecutionModel(
+                id="exec-db-new",
+                project_id="goal-proj-merge",
+                test_plan_id=None,
+                status=TestExecutionStatus.COMPLETED.value,
+                start_time=t_new - timedelta(seconds=10),
+                end_time=t_new,
+                jmx_path="plan.jmx",
+                report_dir="",
+                summary_data={"total_requests": 50, "p95_response_time": 250.0},
+            )
+        )
+        await session.commit()
+
+    latest = await rt._find_latest_completed_execution_id("goal-proj-merge", None)
+    assert latest == "exec-db-new"
+
+
+@pytest.mark.asyncio
+async def test_auto_pause_emits_goal_failed_and_cancel_tool_envelope(webhook_receiver, monkeypatch):
+    from app.services.ai.agent.tools.goal import update_watch_goal_status
+
+    await init_db()
+    base_url, received = webhook_receiver
+    rt = GoalRuntime()
+    monkeypatch.setattr(settings, "WEBHOOK_URL", None)
+    monkeypatch.setattr(settings, "WEBHOOK_SECRET", "fail-secret")
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["127.0.0.1"])
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", True)
+    monkeypatch.setattr(settings, "GOAL_MIN_INTERVAL_SECONDS", 60)
+
+    goal = await rt.create_goal(
+        project_id="goal-proj-fail-hook",
+        name="Fail Hook Watch",
+        interval_seconds=60,
+        callback_url=f"{base_url}/hooks/fail",
+    )
+    gid = goal["id"]
+    _seed_execution("exec-fail-hook", project_id="goal-proj-fail-hook")
+
+    async def boom_investigate(self, *args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(WatchdogAgent, "investigate", boom_investigate)
+    for _ in range(MAX_CONSECUTIVE_FAILURES):
+        await rt.run_goal_once(gid, force=True)
+
+    assert len(received) == 1
+    assert received[0]["headers"]["x-jmeter-agent-event"] == "goal.failed"
+    assert received[0]["body"]["status"] == "paused"
+
+    # Cancel via MCP tool wrapper returns {"goal": {"status": "cancelled", ...}} so ToolRegistry sees success
+    res = await update_watch_goal_status(gid, "cancel")
+    assert "goal" in res
+    assert res["goal"]["status"] == "cancelled"
+    assert "status" not in res

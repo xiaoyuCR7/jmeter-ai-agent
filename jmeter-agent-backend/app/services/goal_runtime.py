@@ -11,6 +11,7 @@ Hard architectural invariant:
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 import logging
 from typing import Any, Optional
@@ -102,6 +103,7 @@ class GoalRuntime:
         self._task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._locks: dict[str, asyncio.Lock] = {}
+        self._admission_lock = asyncio.Lock()
 
     def _lock_for(self, goal_id: str) -> asyncio.Lock:
         lock = self._locks.get(goal_id)
@@ -167,41 +169,42 @@ class GoalRuntime:
             cb_host = (urlsplit(cb_internal).hostname or "").strip().lower() or None
 
         factory = get_session_factory()
-        async with factory() as session:
-            active_count = await session.scalar(
-                select(func.count()).select_from(WatchGoalModel).where(WatchGoalModel.status == "active")
-            )
-            if int(active_count or 0) >= int(settings.GOAL_MAX_ACTIVE):
-                raise ValueError(
-                    f"Active watch goal limit reached ({settings.GOAL_MAX_ACTIVE}); pause or cancel an existing goal first"
+        async with self._admission_lock:
+            async with factory() as session:
+                active_count = await session.scalar(
+                    select(func.count()).select_from(WatchGoalModel).where(WatchGoalModel.status == "active")
                 )
-            now = utc_now_naive()
-            row = WatchGoalModel(
-                id=f"goal-{uuid.uuid4().hex[:12]}",
-                project_id=project_id,
-                test_plan_id=plan_id,
-                name=cleaned_name,
-                goal_type=gtype,
-                status="active",
-                interval_seconds=interval_val,
-                max_runs=max_runs_val,
-                runs_completed=0,
-                consecutive_failures=0,
-                cooldown_seconds=cooldown_val,
-                deterministic_only=bool(deterministic_only),
-                callback_url_internal=cb_internal,
-                callback_host=cb_host,
-                checkpoint_json={},
-                next_run_at=now,
-                last_run_at=None,
-                last_error=None,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(row)
-            await session.commit()
-            await session.refresh(row)
-            return serialize_goal(row)
+                if int(active_count or 0) >= int(settings.GOAL_MAX_ACTIVE):
+                    raise ValueError(
+                        f"Active watch goal limit reached ({settings.GOAL_MAX_ACTIVE}); pause or cancel an existing goal first"
+                    )
+                now = utc_now_naive()
+                row = WatchGoalModel(
+                    id=f"goal-{uuid.uuid4().hex[:12]}",
+                    project_id=project_id,
+                    test_plan_id=plan_id,
+                    name=cleaned_name,
+                    goal_type=gtype,
+                    status="active",
+                    interval_seconds=interval_val,
+                    max_runs=max_runs_val,
+                    runs_completed=0,
+                    consecutive_failures=0,
+                    cooldown_seconds=cooldown_val,
+                    deterministic_only=bool(deterministic_only),
+                    callback_url_internal=cb_internal,
+                    callback_host=cb_host,
+                    checkpoint_json={},
+                    next_run_at=now,
+                    last_run_at=None,
+                    last_error=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                await session.commit()
+                await session.refresh(row)
+                return serialize_goal(row)
 
     async def list_goals(
         self,
@@ -255,7 +258,9 @@ class GoalRuntime:
         if act not in ("pause", "resume", "cancel"):
             raise ValueError("action must be one of: pause, resume, cancel")
 
-        async with self._lock_for(goal_id):
+        async with self._lock_for(goal_id), AsyncExitStack() as stack:
+            if act == "resume":
+                await stack.enter_async_context(self._admission_lock)
             factory = get_session_factory()
             async with factory() as session:
                 row = await session.get(WatchGoalModel, goal_id)
@@ -293,8 +298,8 @@ class GoalRuntime:
         project_id: str,
         test_plan_id: Optional[str],
     ) -> Optional[str]:
-        """Return the newest COMPLETED execution ID with a usable summary for the goal scope."""
-        candidates: list[tuple[datetime, str]] = []
+        """Return the newest COMPLETED execution ID across both memory cache and SQLite."""
+        candidates_by_id: dict[str, datetime] = {}
         for exe in store.executions.values():
             if exe.project_id != project_id:
                 continue
@@ -306,13 +311,10 @@ class GoalRuntime:
             if not exe.summary or not getattr(exe.summary, "total_requests", 0):
                 continue
             ts = exe.end_time or exe.start_time or datetime.min
-            candidates.append((ts, exe.id))
+            if isinstance(ts, datetime) and ts.tzinfo is not None:
+                ts = ts.replace(tzinfo=None)
+            candidates_by_id[exe.id] = ts
 
-        if candidates:
-            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return candidates[0][1]
-
-        # Fallback to DB in case the execution fell out of the in-memory LRU cache.
         factory = get_session_factory()
         async with factory() as session:
             stmt = (
@@ -322,8 +324,8 @@ class GoalRuntime:
                     ExecutionModel.status == TestExecutionStatus.COMPLETED.value,
                     ExecutionModel.summary_data.is_not(None),
                 )
-                .order_by(ExecutionModel.end_time.desc(), ExecutionModel.created_at.desc())
-                .limit(10)
+                .order_by(ExecutionModel.end_time.desc(), ExecutionModel.created_at.desc(), ExecutionModel.id.desc())
+                .limit(20)
             )
             if test_plan_id:
                 stmt = stmt.where(ExecutionModel.test_plan_id == test_plan_id)
@@ -331,8 +333,17 @@ class GoalRuntime:
             for row in rows:
                 sdata = row.summary_data
                 if isinstance(sdata, dict) and int(sdata.get("total_requests") or 0) > 0:
-                    return row.id
-        return None
+                    ts = row.end_time or row.start_time or row.created_at or datetime.min
+                    if isinstance(ts, datetime) and ts.tzinfo is not None:
+                        ts = ts.replace(tzinfo=None)
+                    prev = candidates_by_id.get(row.id)
+                    if prev is None or ts > prev:
+                        candidates_by_id[row.id] = ts
+
+        if not candidates_by_id:
+            return None
+        ordered = sorted(candidates_by_id.items(), key=lambda item: (item[1], item[0]), reverse=True)
+        return ordered[0][0]
 
     async def run_goal_once(self, goal_id: str, *, force: bool = False) -> dict[str, Any]:
         """Execute one strictly read-only watch cycle for ``goal_id``."""
@@ -378,8 +389,57 @@ class GoalRuntime:
             try:
                 latest_exec_id = await self._find_latest_completed_execution_id(goal_project_id, goal_plan_id)
                 last_seen = checkpoint.get("last_seen_execution_id")
+                pending_alert = checkpoint.get("pending_alert")
+                has_pending_alert = isinstance(pending_alert, dict) and isinstance(pending_alert.get("payload"), dict)
 
                 if not latest_exec_id or (not force and latest_exec_id == last_seen):
+                    # Retry any persisted undelivered alert without repeating investigation or incrementing runs_completed.
+                    if has_pending_alert:
+                        retry_exec_id = pending_alert.get("execution_id") or latest_exec_id
+                        retry_gate = pending_alert.get("gate_status") or checkpoint.get("last_gate_status")
+                        send_res = await notifications.send_goal_event(
+                            "goal.alert",
+                            pending_alert["payload"],
+                            callback_url=goal_callback,
+                            subject_id=goal_id,
+                        )
+                        finished = utc_now_naive()
+                        delivered = bool(send_res.get("delivered"))
+                        attempted = int(send_res.get("attempted") or 0)
+                        if delivered or attempted == 0:
+                            checkpoint.pop("pending_alert", None)
+                            if delivered and retry_exec_id:
+                                checkpoint["last_alerted_execution_id"] = retry_exec_id
+                                checkpoint["last_alert_at"] = finished.isoformat()
+                        async with factory() as session:
+                            goal = await session.get(WatchGoalModel, goal_id)
+                            run_log = await session.get(GoalRunLogModel, run_id)
+                            if run_log is not None:
+                                run_log.execution_id = retry_exec_id
+                                run_log.status = "alerted" if delivered else "alert_pending"
+                                run_log.gate_status = retry_gate
+                                run_log.summary_json = {
+                                    "alert_retry": True,
+                                    "alert_delivered": delivered,
+                                    "alert_pending": bool(attempted > 0 and not delivered),
+                                }
+                                run_log.finished_at = finished
+                            if goal is not None:
+                                goal.checkpoint_json = checkpoint
+                                goal.last_run_at = finished
+                                if goal.status == "active":
+                                    goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                                goal.updated_at = finished
+                            await session.commit()
+                            if goal is not None:
+                                await session.refresh(goal)
+                            if run_log is not None:
+                                await session.refresh(run_log)
+                            return {
+                                "goal": serialize_goal(goal) if goal is not None else None,
+                                "run": serialize_run_log(run_log) if run_log is not None else None,
+                            }
+
                     finished = utc_now_naive()
                     reason = "no_completed_execution" if not latest_exec_id else "no_new_completed_execution"
                     async with factory() as session:
@@ -429,6 +489,7 @@ class GoalRuntime:
                 )
 
                 alert_delivered = False
+                alert_pending = False
                 if should_alert:
                     alert_payload = {
                         "goal_id": goal_id,
@@ -451,10 +512,27 @@ class GoalRuntime:
                         subject_id=goal_id,
                     )
                     alert_delivered = bool(send_res.get("delivered"))
-                    checkpoint["last_alerted_execution_id"] = latest_exec_id
-                    checkpoint["last_alert_at"] = finished.isoformat()
+                    attempted = int(send_res.get("attempted") or 0)
+                    if alert_delivered:
+                        checkpoint["last_alerted_execution_id"] = latest_exec_id
+                        checkpoint["last_alert_at"] = finished.isoformat()
+                        checkpoint.pop("pending_alert", None)
+                    elif attempted > 0:
+                        alert_pending = True
+                        checkpoint["pending_alert"] = {
+                            "execution_id": latest_exec_id,
+                            "gate_status": report.gate_status,
+                            "payload": alert_payload,
+                        }
+                    else:
+                        checkpoint["last_alerted_execution_id"] = latest_exec_id
+                        checkpoint["last_alert_at"] = finished.isoformat()
+                        checkpoint.pop("pending_alert", None)
 
-                run_status = "alerted" if should_alert else "ok"
+                if should_alert:
+                    run_status = "alert_pending" if alert_pending else "alerted"
+                else:
+                    run_status = "ok"
                 run_summary = {
                     "gate_status": report.gate_status,
                     "gate_reasons": list(report.gate_reasons or [])[:5],
@@ -462,9 +540,13 @@ class GoalRuntime:
                     "suspect_commit_count": len(report.suspect_commits or []),
                     "alert_triggered": should_alert,
                     "alert_delivered": alert_delivered,
+                    "alert_pending": alert_pending,
                     "cooldown_suppressed": bool(is_regression and not should_alert),
                 }
 
+                became_completed = False
+                completed_runs = 0
+                max_runs_limit: Optional[int] = None
                 async with factory() as session:
                     goal = await session.get(WatchGoalModel, goal_id)
                     run_log = await session.get(GoalRunLogModel, run_id)
@@ -476,12 +558,16 @@ class GoalRuntime:
                         run_log.finished_at = finished
                     if goal is not None:
                         goal.runs_completed = int(goal.runs_completed or 0) + 1
+                        completed_runs = goal.runs_completed
+                        max_runs_limit = goal.max_runs
                         goal.consecutive_failures = 0
                         goal.last_error = None
                         goal.checkpoint_json = checkpoint
                         goal.last_run_at = finished
                         goal.updated_at = finished
                         if goal.max_runs is not None and goal.runs_completed >= int(goal.max_runs):
+                            if goal.status != "completed":
+                                became_completed = True
                             goal.status = "completed"
                             goal.next_run_at = None
                         elif goal.status == "active":
@@ -491,15 +577,36 @@ class GoalRuntime:
                         await session.refresh(goal)
                     if run_log is not None:
                         await session.refresh(run_log)
-                    return {
-                        "goal": serialize_goal(goal) if goal is not None else None,
-                        "run": serialize_run_log(run_log) if run_log is not None else None,
-                    }
+                    serialized_goal = serialize_goal(goal) if goal is not None else None
+                    serialized_run = serialize_run_log(run_log) if run_log is not None else None
+
+                if became_completed:
+                    await notifications.send_goal_event(
+                        "goal.completed",
+                        {
+                            "goal_id": goal_id,
+                            "goal_name": goal_name,
+                            "project_id": goal_project_id,
+                            "test_plan_id": goal_plan_id,
+                            "execution_id": latest_exec_id,
+                            "runs_completed": completed_runs,
+                            "max_runs": max_runs_limit,
+                            "status": "completed",
+                        },
+                        callback_url=goal_callback,
+                        subject_id=goal_id,
+                    )
+                return {
+                    "goal": serialized_goal,
+                    "run": serialized_run,
+                }
 
             except Exception as exc:
                 finished = utc_now_naive()
                 safe_err = notifications.safe_error(str(exc)) or type(exc).__name__
                 logger.warning("Watch goal %s cycle failed: %s", goal_id, safe_err)
+                became_auto_paused = False
+                failures = 0
                 async with factory() as session:
                     goal = await session.get(WatchGoalModel, goal_id)
                     run_log = await session.get(GoalRunLogModel, run_id)
@@ -514,6 +621,8 @@ class GoalRuntime:
                         goal.last_run_at = finished
                         goal.updated_at = finished
                         if failures >= MAX_CONSECUTIVE_FAILURES:
+                            if goal.status != "paused":
+                                became_auto_paused = True
                             goal.status = "paused"
                             goal.next_run_at = None
                         elif goal.status == "active":
@@ -524,10 +633,28 @@ class GoalRuntime:
                         await session.refresh(goal)
                     if run_log is not None:
                         await session.refresh(run_log)
-                    return {
-                        "goal": serialize_goal(goal) if goal is not None else None,
-                        "run": serialize_run_log(run_log) if run_log is not None else None,
-                    }
+                    serialized_goal = serialize_goal(goal) if goal is not None else None
+                    serialized_run = serialize_run_log(run_log) if run_log is not None else None
+
+                if became_auto_paused:
+                    await notifications.send_goal_event(
+                        "goal.failed",
+                        {
+                            "goal_id": goal_id,
+                            "goal_name": goal_name,
+                            "project_id": goal_project_id,
+                            "test_plan_id": goal_plan_id,
+                            "consecutive_failures": failures,
+                            "status": "paused",
+                            "error": safe_err,
+                        },
+                        callback_url=goal_callback,
+                        subject_id=goal_id,
+                    )
+                return {
+                    "goal": serialized_goal,
+                    "run": serialized_run,
+                }
 
     async def recover_interrupted(self) -> dict[str, int]:
         """Mark leftover ``running`` logs as ``interrupted`` after restart and keep checkpoints intact."""
