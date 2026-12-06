@@ -189,6 +189,93 @@ class RegressionEngine:
                 # The same bar as a regression: P95 236 → 237 with errors 2.84 → 2.59 read "improved".
                 improvements.append(delta)
 
+        # Optional streaming / AI metrics comparison when both runs include streaming_metrics
+        if baseline.streaming_metrics is not None and target.streaming_metrics is not None:
+            b_sm = baseline.streaming_metrics
+            t_sm = target.streaming_metrics
+            streaming_pairs = [
+                (
+                    "ttft_p95_ms",
+                    (b_sm.ttft_percentiles or {}).get("p95"),
+                    (t_sm.ttft_percentiles or {}).get("p95"),
+                    "higher_is_worse",
+                    False,
+                ),
+                (
+                    "tokens_per_sec",
+                    b_sm.tokens_per_sec,
+                    t_sm.tokens_per_sec,
+                    "lower_is_worse",
+                    False,
+                ),
+                (
+                    "stream_interruption_rate",
+                    b_sm.stream_interruption_rate,
+                    t_sm.stream_interruption_rate,
+                    "higher_is_worse",
+                    True,
+                ),
+            ]
+            for metric_name, b_raw, t_raw, direction_rule, is_pct_points in streaming_pairs:
+                if b_raw is None or t_raw is None or isinstance(b_raw, bool) or isinstance(t_raw, bool):
+                    continue
+                try:
+                    b_val, t_val = float(b_raw), float(t_raw)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not all(math.isfinite(v) and v >= 0 for v in (b_val, t_val)):
+                    continue
+                comparable_count += 1
+                if b_val == 0 and t_val == 0:
+                    continue
+                delta_abs = t_val - b_val
+                delta_pct = (delta_abs / b_val * 100) if b_val else None
+                if delta_pct is not None and not math.isfinite(delta_pct):
+                    delta_pct = None
+
+                if direction_rule == "higher_is_worse":
+                    if t_val > b_val:
+                        direction = DeltaDirection.WORSE
+                        if is_pct_points:
+                            is_regression = delta_abs >= self.ERROR_RATE_MIN_POINTS
+                        else:
+                            is_regression = delta_pct is None or delta_pct > self.regression_threshold_pct
+                    elif t_val < b_val:
+                        direction = DeltaDirection.BETTER
+                        is_regression = False
+                    else:
+                        direction = DeltaDirection.STABLE
+                        is_regression = False
+                else:
+                    if t_val < b_val:
+                        direction = DeltaDirection.WORSE
+                        is_regression = delta_pct is None or abs(delta_pct) > self.regression_threshold_pct
+                    elif t_val > b_val:
+                        direction = DeltaDirection.BETTER
+                        is_regression = False
+                    else:
+                        direction = DeltaDirection.STABLE
+                        is_regression = False
+
+                delta = MetricDelta(
+                    metric=metric_name,
+                    baseline_value=b_val,
+                    target_value=t_val,
+                    delta_absolute=delta_abs,
+                    delta_percent=delta_pct,
+                    direction=direction,
+                    is_regression=is_regression,
+                    regression_threshold_pct=self.regression_threshold_pct,
+                )
+                deltas.append(delta)
+                if is_regression:
+                    regressions.append(delta)
+                elif direction == DeltaDirection.BETTER and (
+                    (is_pct_points and abs(delta_abs) >= self.ERROR_RATE_MIN_POINTS)
+                    or (not is_pct_points and (delta_pct is None or abs(delta_pct) > self.regression_threshold_pct))
+                ):
+                    improvements.append(delta)
+
         # Overall verdict
         if not comparable_count or (unavailable and not regressions):
             overall = "unknown"

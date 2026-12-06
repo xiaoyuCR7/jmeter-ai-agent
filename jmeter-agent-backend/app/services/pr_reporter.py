@@ -130,6 +130,34 @@ async def build_pr_comment(
             delta_str += ' (regression)'
         lines.append(f'| {label} | {_fmt_num(cur_val, unit)} | {_fmt_num(base_val, unit)} | {delta_str} |')
 
+    # Streaming / AI Metrics table when streaming_metrics is present
+    if summary.streaming_metrics is not None:
+        sm = summary.streaming_metrics
+        sm_pct = sm.ttft_percentiles or {}
+        sm_rows = [
+            ('TTFT P50', 'ttft_p50_ms', sm_pct.get('p50'), 'ms'),
+            ('TTFT P95', 'ttft_p95_ms', sm_pct.get('p95'), 'ms'),
+            ('TTFT P99', 'ttft_p99_ms', sm_pct.get('p99'), 'ms'),
+            ('TPOT Avg', 'tpot_avg_ms', sm.tpot_avg_ms, 'ms'),
+            ('Tokens/s', 'tokens_per_sec', sm.tokens_per_sec, ' tok/s'),
+            ('Stream Interruption Rate', 'stream_interruption_rate', sm.stream_interruption_rate, '%'),
+        ]
+        lines.extend([
+            '',
+            '### Streaming / AI Metrics',
+            '',
+            '| Metric | Current | Baseline | Delta |',
+            '| :--- | :---: | :---: | :---: |',
+        ])
+        for label, key, cur_val, unit in sm_rows:
+            drow = delta_by_metric.get(key) or {}
+            base_val = drow.get('baseline')
+            delta_pct = drow.get('delta_pct')
+            delta_str = f'{delta_pct:+}%' if isinstance(delta_pct, (int, float)) else '-'
+            if drow.get('is_regression'):
+                delta_str += ' (regression)'
+            lines.append(f'| {label} | {_fmt_num(cur_val, unit)} | {_fmt_num(base_val, unit)} | {delta_str} |')
+
     # Requirements verdict table
     if ev.requirements and ev.requirements.items:
         lines.extend([
