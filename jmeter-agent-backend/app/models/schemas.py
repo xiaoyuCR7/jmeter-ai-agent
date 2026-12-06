@@ -394,6 +394,7 @@ class StreamingMetricsSummary(BaseModel):
     total_streams: int = 0
     completed_streams: int = 0
     interrupted_streams: int = 0
+    deadline_cutoff_streams: int = 0
     stream_interruption_rate: float = 0.0
     ttft_avg_ms: Optional[float] = None
     ttft_min_ms: Optional[float] = None

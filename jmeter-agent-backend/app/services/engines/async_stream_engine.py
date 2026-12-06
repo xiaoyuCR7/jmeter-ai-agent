@@ -8,7 +8,9 @@ import ipaddress
 import json
 import logging
 import socket
+import http
 import time
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -96,19 +98,20 @@ def resolve_and_validate_stream_target_url(url: str) -> tuple[str, tuple[str, ..
         raise ValueError("Target URL is empty or exceeds maximum length")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError("Target URL contains invalid control characters")
-    parts = urlsplit(cleaned)
-    scheme = (parts.scheme or "").lower()
+    try:
+        httpx_url = httpx.URL(cleaned)
+    except Exception as exc:
+        raise ValueError("Target URL is malformed") from exc
+    scheme = (httpx_url.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise ValueError("Target URL must use http or https")
-    if parts.username or parts.password:
+    if httpx_url.username or httpx_url.password:
         raise ValueError("Target URL must not contain embedded credentials")
-    host = (parts.hostname or "").strip().lower().rstrip(".")
+    raw_host_bytes = httpx_url.raw_host or b""
+    host = raw_host_bytes.decode("ascii", errors="ignore").strip().lower().rstrip(".")
     if not host:
         raise ValueError("Target URL must include a valid hostname")
-    try:
-        port = parts.port or (443 if scheme == "https" else 80)
-    except ValueError as exc:
-        raise ValueError("Target URL has an invalid port") from exc
+    port = httpx_url.port or (443 if scheme == "https" else 80)
 
     try:
         addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -246,15 +249,67 @@ class _SSEFrameTooLarge(Exception):
     """Raised when an SSE line or assembled event exceeds safety limits."""
 
 
+def _safe_http_reason(status_code: int) -> str:
+    try:
+        return http.HTTPStatus(status_code).phrase
+    except ValueError:
+        return f"HTTP {status_code}" if status_code else ""
+
+
 async def _iter_bounded_sse_lines(
     resp: httpx.Response,
     *,
     get_timeout: Callable[[], float],
     stop_event: asyncio.Event,
 ):
-    """Yield bounded decoded lines from an httpx streaming response without unbounded line buffering."""
+    """Yield bounded SSE lines (LF, CR, CRLF) with bounded decompression to prevent memory bombs."""
+    encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+    decomp = None
+    if encoding in ("gzip", "x-gzip"):
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decomp = zlib.decompressobj()
+    elif encoding not in ("", "identity"):
+        raise _SSEFrameTooLarge()
+
     buf = bytearray()
-    chunk_iter = resp.aiter_bytes()
+    skip_next_lf = False
+    chunk_iter = resp.aiter_raw(chunk_size=32768)
+
+    def _extract_lines():
+        nonlocal skip_next_lf
+        out: list[str] = []
+        if skip_next_lf and buf.startswith(b"\n"):
+            del buf[:1]
+            skip_next_lf = False
+        elif skip_next_lf and buf:
+            skip_next_lf = False
+        while True:
+            lf_idx = buf.find(b"\n")
+            cr_idx = buf.find(b"\r")
+            if lf_idx == -1 and cr_idx == -1:
+                if len(buf) > MAX_SSE_LINE_BYTES:
+                    raise _SSEFrameTooLarge()
+                break
+            if cr_idx != -1 and (lf_idx == -1 or cr_idx < lf_idx):
+                if cr_idx > MAX_SSE_LINE_BYTES:
+                    raise _SSEFrameTooLarge()
+                raw_line = bytes(buf[:cr_idx])
+                if cr_idx + 1 < len(buf) and buf[cr_idx + 1] == ord(b"\n"):
+                    del buf[: cr_idx + 2]
+                else:
+                    if cr_idx + 1 == len(buf):
+                        skip_next_lf = True
+                    del buf[: cr_idx + 1]
+                out.append(raw_line.decode("utf-8", errors="replace"))
+            else:
+                if lf_idx > MAX_SSE_LINE_BYTES:
+                    raise _SSEFrameTooLarge()
+                raw_line = bytes(buf[:lf_idx])
+                del buf[: lf_idx + 1]
+                out.append(raw_line.decode("utf-8", errors="replace"))
+        return out
+
     while True:
         if stop_event.is_set():
             return
@@ -262,25 +317,44 @@ async def _iter_bounded_sse_lines(
         if timeout <= 0:
             raise asyncio.TimeoutError()
         try:
-            chunk = await asyncio.wait_for(chunk_iter.__anext__(), timeout=timeout)
+            raw_chunk = await asyncio.wait_for(chunk_iter.__anext__(), timeout=timeout)
         except StopAsyncIteration:
+            if decomp is not None:
+                try:
+                    tail = decomp.flush(MAX_SSE_LINE_BYTES + 1)
+                except zlib.error as exc:
+                    raise httpx.DecodingError("Invalid compressed SSE stream") from exc
+                if len(tail) > MAX_SSE_LINE_BYTES:
+                    raise _SSEFrameTooLarge()
+                if tail:
+                    buf.extend(tail)
+                    for ln in _extract_lines():
+                        yield ln
             if buf:
-                yield buf.decode("utf-8", errors="replace").rstrip("\r")
-            return
-        if not chunk:
-            continue
-        buf.extend(chunk)
-        while True:
-            nl_idx = buf.find(b"\n")
-            if nl_idx == -1:
                 if len(buf) > MAX_SSE_LINE_BYTES:
                     raise _SSEFrameTooLarge()
-                break
-            if nl_idx > MAX_SSE_LINE_BYTES:
-                raise _SSEFrameTooLarge()
-            raw_line = bytes(buf[:nl_idx])
-            del buf[: nl_idx + 1]
-            yield raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                yield buf.decode("utf-8", errors="replace")
+            return
+        if not raw_chunk:
+            continue
+        if decomp is None:
+            buf.extend(raw_chunk)
+            for ln in _extract_lines():
+                yield ln
+        else:
+            pending = raw_chunk
+            while pending:
+                try:
+                    decoded = decomp.decompress(pending, MAX_SSE_LINE_BYTES)
+                except zlib.error as exc:
+                    raise httpx.DecodingError("Invalid compressed SSE stream") from exc
+                if decoded:
+                    buf.extend(decoded)
+                    for ln in _extract_lines():
+                        yield ln
+                pending = decomp.unconsumed_tail
+                if pending and len(buf) > MAX_SSE_LINE_BYTES:
+                    raise _SSEFrameTooLarge()
 
 
 class AsyncStreamEngine:
@@ -350,7 +424,7 @@ class AsyncStreamEngine:
 
         raw_target_url = str(runtime_target_url or spec.get("target_url") or "")
         target_url, pinned_ips = await asyncio.to_thread(resolve_and_validate_stream_target_url, raw_target_url)
-        target_host = (urlsplit(target_url).hostname or "").strip().lower().rstrip(".")
+        target_host = (httpx.URL(target_url).raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
         sanitized_url = sanitize_target_url(target_url)
 
         concurrency = max(1, min(int(spec.get("concurrency") or 1), MAX_WORKLOAD_CONCURRENCY))
@@ -416,10 +490,11 @@ class AsyncStreamEngine:
             jtl_writer.writeheader()
             jtl_file.flush()
 
-            async def _record_sample(jtl_row: dict[str, Any], stream_rec: dict[str, Any]) -> None:
+            async def _record_sample(jtl_row: Optional[dict[str, Any]], stream_rec: dict[str, Any]) -> None:
                 async with write_lock:
-                    jtl_writer.writerow(jtl_row)
-                    jtl_file.flush()
+                    if jtl_row is not None:
+                        jtl_writer.writerow(jtl_row)
+                        jtl_file.flush()
                     stream_file.write(json.dumps(stream_rec, ensure_ascii=False) + "\n")
                     stream_file.flush()
 
@@ -541,7 +616,7 @@ class AsyncStreamEngine:
         client: httpx.AsyncClient,
         entry: dict[str, Any],
         stop_event: asyncio.Event,
-        record_sample: Callable[[dict[str, Any], dict[str, Any]], Any],
+        record_sample: Callable[[Optional[dict[str, Any]], dict[str, Any]], Any],
     ) -> None:
         if start_delay > 0:
             wait_budget = min(start_delay, max(0.0, deadline - time.monotonic()))
@@ -567,7 +642,7 @@ class AsyncStreamEngine:
         label = str(spec.get("label") or model)
         thread_name = f"async-vu-{vu_idx + 1}"
 
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
         if protocol == "anthropic_sse":
             headers["anthropic-version"] = "2023-06-01"
         headers.update(runtime_headers)
@@ -640,7 +715,7 @@ class AsyncStreamEngine:
                     stream_ctx = client.stream("POST", target_url, content=body_bytes, headers=headers)
                     resp = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=setup_budget)
                     status_code = resp.status_code
-                    response_msg = resp.reason_phrase or ""
+                    response_msg = _safe_http_reason(status_code)
                     if 300 <= status_code < 400:
                         state["protocol_error_code"] = "redirect_blocked"
                         failure_msg = f"redirect_blocked (HTTP {status_code})"
@@ -690,9 +765,7 @@ class AsyncStreamEngine:
                                     if done:
                                         break
 
-                        if event_data_lines and not state["interrupted"] and not state["stream_completed"]:
-                            _dispatch_event(current_event, event_data_lines)
-
+                        # Per SSE spec, discard any trailing unterminated frame at EOF without dispatching.
                         if stop_event.is_set() and not state["stream_completed"]:
                             state["interrupted"] = True
                             state["protocol_error_code"] = "cancelled"
@@ -710,7 +783,27 @@ class AsyncStreamEngine:
                     failure_msg = "sse_frame_too_large"
                 except asyncio.TimeoutError:
                     if time.monotonic() >= deadline:
-                        # Benchmark duration window expired mid-stream; stop cleanly without recording a server error.
+                        # Record deadline cutoff separately in stream_metrics.jsonl for coverage visibility
+                        # without inflating provider error_rate or stream_interruption_rate.
+                        cutoff_ms = round((time.monotonic() - req_start) * 1000.0, 3)
+                        cutoff_row = {
+                            "kind": "llm_sse",
+                            "label": label,
+                            "protocol": protocol,
+                            "start_ts_ms": start_ts_ms,
+                            "end_ts_ms": start_ts_ms + max(0, int(round(cutoff_ms))),
+                            "total_ms": cutoff_ms,
+                            "ttft_ms": state["ttft_ms"],
+                            "tpot_ms": None,
+                            "output_tokens": state["chunk_tokens"],
+                            "tokens_per_sec": 0.0,
+                            "stream_completed": False,
+                            "interrupted": False,
+                            "deadline_cutoff": True,
+                            "finish_reason": None,
+                            "protocol_error_code": "benchmark_deadline",
+                        }
+                        await record_sample(None, cutoff_row)
                         break
                     state["interrupted"] = True
                     state["protocol_error_code"] = "ttft_timeout"
