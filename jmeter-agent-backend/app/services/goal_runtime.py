@@ -435,7 +435,7 @@ class GoalRuntime:
         last_exec_id: Optional[str] = None
         last_gate: Optional[str] = None
 
-        for item in pending:
+        for idx, item in enumerate(pending):
             payload = item.get("payload")
             if not isinstance(payload, dict):
                 continue
@@ -462,7 +462,13 @@ class GoalRuntime:
                 if attempted > 0:
                     delivered_count += 1
                     now_done = utc_now_naive()
-                    if item_exec_id:
+                    # Never let an older retried alert overwrite a newer alert watermark.
+                    existing_alerted = checkpoint.get("last_alerted_execution_id")
+                    if item_exec_id and (
+                        not existing_alerted
+                        or existing_alerted == item_exec_id
+                        or item_exec_id == checkpoint.get("last_seen_execution_id")
+                    ):
                         checkpoint["last_alerted_execution_id"] = item_exec_id
                         checkpoint["last_alert_at"] = now_done.isoformat()
             else:
@@ -475,6 +481,10 @@ class GoalRuntime:
                         "payload": payload,
                     }
                 )
+                # Stop draining after the first failed alert so an unavailable receiver
+                # does not stall other goals in the sequential scheduler loop.
+                remaining.extend(pending[idx + 1 :])
+                break
 
         _store_pending_alerts(checkpoint, remaining)
         return {
@@ -786,19 +796,28 @@ class GoalRuntime:
                         run_log.error = safe_err
                         run_log.finished_at = finished
                     if goal is not None:
-                        failures = int(goal.consecutive_failures or 0) + 1
-                        goal.consecutive_failures = failures
                         goal.last_error = safe_err
                         goal.last_run_at = finished
                         goal.updated_at = finished
-                        if failures >= MAX_CONSECUTIVE_FAILURES:
-                            if goal.status != "paused":
-                                became_auto_paused = True
-                            goal.status = "paused"
-                            goal.next_run_at = None
-                        elif goal.status == "active":
-                            backoff = min(goal_interval * (2 ** min(failures, 4)), MAX_BACKOFF_SECONDS)
-                            goal.next_run_at = finished + timedelta(seconds=backoff)
+                        if goal.status == "completed":
+                            # Never transition a completed goal to paused on drain errors.
+                            backoff = min(goal_interval * 2, MAX_BACKOFF_SECONDS)
+                            goal.next_run_at = (
+                                finished + timedelta(seconds=backoff)
+                                if _extract_pending_alerts(dict(goal.checkpoint_json or {}))
+                                else None
+                            )
+                        else:
+                            failures = int(goal.consecutive_failures or 0) + 1
+                            goal.consecutive_failures = failures
+                            if failures >= MAX_CONSECUTIVE_FAILURES:
+                                if goal.status != "paused":
+                                    became_auto_paused = True
+                                goal.status = "paused"
+                                goal.next_run_at = None
+                            elif goal.status == "active":
+                                backoff = min(goal_interval * (2 ** min(failures, 4)), MAX_BACKOFF_SECONDS)
+                                goal.next_run_at = finished + timedelta(seconds=backoff)
                     await session.commit()
                     if goal is not None:
                         await session.refresh(goal)

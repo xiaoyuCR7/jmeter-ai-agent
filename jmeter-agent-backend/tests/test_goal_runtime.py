@@ -568,3 +568,55 @@ async def test_auto_pause_emits_goal_failed_and_cancel_tool_envelope(webhook_rec
     assert "goal" in res
     assert res["goal"]["status"] == "cancelled"
     assert "status" not in res
+
+
+@pytest.mark.asyncio
+async def test_send_goal_event_real_destination_filtering_equal_urls_and_delivery_id(monkeypatch):
+    from app.services import notifications as notif_mod
+
+    monkeypatch.setattr(settings, "WEBHOOK_URL", "http://127.0.0.1:9991/global")
+    delivered_urls: list[str] = []
+
+    async def fake_deliver_payload(url, event, payload, *, subject_id, validate_ssrf=False):
+        delivered_urls.append(url)
+        return url.endswith("/global")
+
+    monkeypatch.setattr(notif_mod, "_deliver_payload", fake_deliver_payload)
+
+    # 1. Mixed success: global succeeds, callback fails; delivery_id preserved unchanged
+    res_mixed = await notif_mod.send_goal_event(
+        "goal.alert",
+        {"goal_id": "goal-1"},
+        callback_url="http://127.0.0.1:9992/cb",
+        delivery_id="fixed-delivery-id-123",
+    )
+    assert res_mixed["delivered"] is False
+    assert res_mixed["delivery_id"] == "fixed-delivery-id-123"
+    assert res_mixed["succeeded_destinations"] == ["global"]
+    assert res_mixed["failed_destinations"] == ["callback"]
+    assert delivered_urls == ["http://127.0.0.1:9991/global", "http://127.0.0.1:9992/cb"]
+
+    # 2. Callback-only retry sends only to callback URL
+    delivered_urls.clear()
+    res_cb_only = await notif_mod.send_goal_event(
+        "goal.alert",
+        {"goal_id": "goal-1"},
+        callback_url="http://127.0.0.1:9992/cb",
+        delivery_id="fixed-delivery-id-123",
+        only_destinations=["callback"],
+    )
+    assert delivered_urls == ["http://127.0.0.1:9992/cb"]
+    assert res_cb_only["failed_destinations"] == ["callback"]
+
+    # 3. Equal global & callback URL sends once but preserves both destination keys
+    delivered_urls.clear()
+    res_eq = await notif_mod.send_goal_event(
+        "goal.alert",
+        {"goal_id": "goal-1"},
+        callback_url="http://127.0.0.1:9991/global",
+        delivery_id="fixed-delivery-id-456",
+    )
+    assert delivered_urls == ["http://127.0.0.1:9991/global"]
+    assert res_eq["delivered"] is True
+    assert res_eq["succeeded_destinations"] == ["global", "callback"]
+    assert res_eq["failed_destinations"] == []
