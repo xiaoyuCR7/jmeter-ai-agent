@@ -18,7 +18,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_TOLERANCE = 0.05  # 5% relative or absolute
 ABSOLUTE_TOLERANCE_MS = 50  # Most a rounded response time may be off by ("1.2 s" for 1234 ms)...
 MIN_ABSOLUTE_MS = 5  # ...shrinking with the value, so 55 ms never passes for a 10 ms request.
-RESPONSE_TIME_METRICS = ("avg_response_time", "max_response_time", "p99", "p95", "p90", "p50")
+RESPONSE_TIME_METRICS = (
+    "avg_response_time", "max_response_time", "p99", "p95", "p90", "p50",
+    "ttft_p50", "ttft_p90", "ttft_p95", "ttft_p99", "ttft_avg", "ttft_max",
+    "tpot_avg", "tpot_p95",
+)
 
 
 # Only these may stand between a metric and its value. "P99 恶化了 30%" or "P95、P99 分别为" are
@@ -32,6 +36,7 @@ _NOT_VALUE = (r"(?!\s*(?:[%％倍\-–—~至到]|\d|\.\d|x\b|times"
               r"|个?线程|个?用户|并发|threads?\b|users?\b|vus?\b))")
 _TIME = _GAP + r"(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒)?" + _NOT_VALUE
 _RATE = _GAP + r"(\d+(?:\.\d+)?)\s*(req/s|requests?/s(?:ec)?|rps|tps|请求/秒)?" + _NOT_VALUE
+_TOKEN_RATE = _GAP + r"(\d+(?:\.\d+)?)\s*(tok/s|tokens?/s(?:ec)?|token/秒|词元/秒)?" + _NOT_VALUE
 _PERCENT = _GAP + r"(\d+(?:\.\d+)?)\s*(%|％|percent)?(?!\s*(?:[倍\-–—~至到]|\d|\.\d|x\b|times))"
 
 # A clause that names another run or a target may quote its numbers.
@@ -93,6 +98,18 @@ class MetricClaimExtractor:
 
     # metric_name_pattern -> (canonical_name, unit)
     METRIC_PATTERNS = [
+        # Streaming / AI metrics MUST appear before generic p99/p95/p90/p50/avg/max/throughput/error_rate
+        # so claimed_ranges prevents generic patterns from double-matching "TTFT P95 420ms".
+        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*p99" + _TIME, "ttft_p99", "ms"),
+        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*p95" + _TIME, "ttft_p95", "ms"),
+        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*p90" + _TIME, "ttft_p90", "ms"),
+        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*(?:p50|median)" + _TIME, "ttft_p50", "ms"),
+        (r"(?:(?<![a-z])(?:max|maximum|peak)\s*ttft|(?<![a-z])ttft\s*(?:max|maximum|peak)|最大首字(?:延迟|耗时))" + _TIME, "ttft_max", "ms"),
+        (r"(?:(?<![a-z])(?:average|avg|mean)\s*ttft|(?<![a-z])ttft\s*(?:average|avg|mean)|平均首字(?:延迟|耗时)|首字平均(?:延迟|耗时)|(?<![a-z])ttft)" + _TIME, "ttft_avg", "ms"),
+        (r"(?:(?<![a-z])tpot|单\s*token\s*(?:延迟|耗时))\s*p95" + _TIME, "tpot_p95", "ms"),
+        (r"(?:(?<![a-z])(?:average|avg|mean)\s*tpot|(?<![a-z])tpot\s*(?:average|avg|mean)|平均\s*tpot|单\s*token\s*(?:平均)?(?:延迟|耗时)|(?<![a-z])tpot)" + _TIME, "tpot_avg", "ms"),
+        (r"(?:(?<![a-z])tokens?\s*(?:/\s*s(?:ec)?|per\s+second|吞吐量?|生成速率)|(?<![a-z\d.])(?<![\d.]\s)tok/s|token\s*吞吐量?)" + _TOKEN_RATE, "tokens_per_sec", "tok/s"),
+        (r"(?:流中断率|(?<![a-z])stream\s+interruption\s+rate|(?<![a-z])interruption\s+rate)" + _PERCENT, "stream_interruption_rate", "%"),
         (r"(?<![a-z])p99" + _TIME, "p99", "ms"),
         (r"(?<![a-z])p95" + _TIME, "p95", "ms"),
         (r"(?<![a-z])p90" + _TIME, "p90", "ms"),
@@ -120,11 +137,14 @@ class MetricClaimExtractor:
     def spans(self, text: str) -> list[_Span]:
         """The claims with where they stand, so the validator can read the clause around each."""
         spans = []
+        claimed_ranges: list[tuple[int, int]] = []
         # Inline code quotes the plan or a setting (`throughput=3000`), not a measured value.
         code = [(m.start(), m.end()) for m in re.finditer(r"`[^`\n]*`", text)]
         for pattern, canonical_name, default_unit in self.METRIC_PATTERNS:
             for match in re.finditer(pattern, text, re.IGNORECASE):
                 if any(start <= match.start(1) < end for start, end in code):
+                    continue
+                if any(not (match.end() <= s or match.start() >= e) for s, e in claimed_ranges):
                     continue
                 value_str = match.group(1)
                 unit_group = match.group(2) if match.lastindex and match.lastindex >= 2 else None
@@ -142,6 +162,7 @@ class MetricClaimExtractor:
                     value *= 1000
                     unit = "ms"
 
+                claimed_ranges.append((match.start(), match.end()))
                 spans.append(_Span(MetricClaim(
                     metric_name=canonical_name,
                     claimed_value=value,
@@ -154,6 +175,16 @@ class MetricClaimExtractor:
         return sorted(spans, key=lambda span: span.start)
 
     _TABLE_METRIC_CELLS = (
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*p99)$", re.I), "ttft_p99", "ms"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*p95)$", re.I), "ttft_p95", "ms"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*p90)$", re.I), "ttft_p90", "ms"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*(?:p50|median))$", re.I), "ttft_p50", "ms"),
+        (re.compile(r"^(?:(?:max|maximum|peak)\s*ttft|ttft\s*(?:max|maximum|peak)|最大首字(?:延迟|耗时))$", re.I), "ttft_max", "ms"),
+        (re.compile(r"^(?:(?:average|avg|mean)\s*ttft|ttft\s*(?:average|avg|mean)|平均首字(?:延迟|耗时)|ttft)$", re.I), "ttft_avg", "ms"),
+        (re.compile(r"^(?:(?:tpot|单\s*token\s*(?:延迟|耗时))\s*p95)$", re.I), "tpot_p95", "ms"),
+        (re.compile(r"^(?:(?:average|avg|mean)\s*tpot|tpot\s*(?:average|avg|mean)|平均\s*tpot|tpot)$", re.I), "tpot_avg", "ms"),
+        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s*second|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
+        (re.compile(r"^(?:流中断率|stream\s*interruption\s*rate|interruption\s*rate)$", re.I), "stream_interruption_rate", "%"),
         (re.compile(r"^(?:p99(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p99", "ms"),
         (re.compile(r"^(?:p95(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p95", "ms"),
         (re.compile(r"^(?:p90(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p90", "ms"),
@@ -166,12 +197,12 @@ class MetricClaimExtractor:
     )
     _TABLE_SEP_ROW = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
     _CELL_VALUE_RE = re.compile(
-        r"^\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)?\s*$",
+        r"^\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|tok/s|tokens?/s(?:ec)?|token/秒|词元/秒|%|％|percent)?\s*$",
         re.I,
     )
 
     _DECLARED_UNIT_RE = re.compile(
-        r"\s*\((ms|毫秒|seconds?|s|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|%|％|percent)\)\s*$",
+        r"\s*\((ms|毫秒|seconds?|s|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|tok/s|tokens?/s(?:ec)?|token/秒|词元/秒|%|％|percent)\)\s*$",
         re.I,
     )
 
@@ -348,6 +379,8 @@ class MetricClaimExtractor:
             return "s"
         if u in ("req/s", "rps", "tps", "请求/秒") or u.startswith("request"):
             return "req/s"
+        if u in ("tok/s", "tokens/s", "token/s", "tokens/sec", "token/sec", "token/秒", "词元/秒"):
+            return "tok/s"
         if u in ("%", "％", "percent"):
             return "%"
         return u
@@ -386,6 +419,22 @@ class FactValidator:
             return fact.throughput
         if metric_name in fact.percentiles:
             return fact.percentiles[metric_name]
+        sm = fact.streaming_metrics or (fact.raw_summary.streaming_metrics if fact.raw_summary is not None else None)
+        if sm is not None:
+            if metric_name in ("ttft_p50", "ttft_p90", "ttft_p95", "ttft_p99"):
+                val = (sm.ttft_percentiles or {}).get(metric_name.split("_", 1)[1])
+                return float(val) if isinstance(val, (int, float)) else None
+            sm_map = {
+                "ttft_avg": sm.ttft_avg_ms,
+                "ttft_max": sm.ttft_max_ms,
+                "tpot_avg": sm.tpot_avg_ms,
+                "tpot_p95": sm.tpot_p95_ms,
+                "tokens_per_sec": sm.tokens_per_sec,
+                "stream_interruption_rate": sm.stream_interruption_rate,
+            }
+            if metric_name in sm_map:
+                val = sm_map[metric_name]
+                return float(val) if isinstance(val, (int, float)) else None
         return None
 
     @staticmethod
@@ -401,6 +450,9 @@ class FactValidator:
         if fact.raw_summary is not None:
             steady = (fact.raw_summary.diagnostics or {}).get("steady") or {}
             scopes.append((steady.get("labels") or {}).get(label) or {})
+        sm = fact.streaming_metrics or (fact.raw_summary.streaming_metrics if fact.raw_summary is not None else None)
+        if sm is not None and sm.per_label:
+            scopes.append(sm.per_label.get(label) or {})
         return cls._values(scopes, metric_name)
 
     @classmethod
@@ -415,12 +467,17 @@ class FactValidator:
                 # "新建连接平均耗时 933ms" is an average too, of one phase of the request.
                 timing = (summary.diagnostics or {}).get("timing") or {}
                 values += [float(value) for value in timing.values() if isinstance(value, (int, float))]
+        sm = fact.streaming_metrics or (summary.streaming_metrics if summary is not None else None)
+        if sm is not None and metric_name == "tokens_per_sec" and isinstance(sm.per_stream_tokens_per_sec_avg, (int, float)):
+            values.append(float(sm.per_stream_tokens_per_sec_avg))
         return values
 
     @classmethod
     def _also_measured(cls, fact: FactSheet, metric_name: str) -> list[float]:
         """The same metric at every scope: per transaction, per time segment, steady window, successes only."""
-        values = [value for label in (fact.per_label or {}) for value in cls._label_values(fact, label, metric_name)]
+        sm = fact.streaming_metrics or (fact.raw_summary.streaming_metrics if fact.raw_summary is not None else None)
+        all_labels = dict.fromkeys([*(fact.per_label or {}).keys(), *((sm.per_label or {}).keys() if sm else [])])
+        values = [value for label in all_labels for value in cls._label_values(fact, label, metric_name)]
         values += cls._values([segment.model_dump() | {"count": segment.request_count}
                                for segment in fact.timeline_segments], metric_name)
         return values + cls._overall_values(fact, metric_name)
@@ -451,7 +508,9 @@ class FactValidator:
         """The request named last before the claim in its clause; of two at one place, the longer."""
         best, best_at = None, -1
         lowered = before.lower()
-        for label in fact.per_label or {}:
+        sm = fact.streaming_metrics or (fact.raw_summary.streaming_metrics if fact.raw_summary is not None else None)
+        labels = dict.fromkeys([*(fact.per_label or {}).keys(), *((sm.per_label or {}).keys() if sm else [])])
+        for label in labels:
             if len(label) < 2:
                 continue
             at = lowered.rfind(label.lower())
