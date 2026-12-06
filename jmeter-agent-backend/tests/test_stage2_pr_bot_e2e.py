@@ -169,7 +169,7 @@ async def test_stage2_pr_slow_query_end_to_end(tmp_path, monkeypatch):
         watchdog_report=watchdog_report.model_dump(),
         pending_tickets=[{
             'ticket_id': 'tkt_verify_108',
-            'reason': 'Requires approval for /home/runner/secret.jmx token=SUPER_SECRET_TOKEN',
+            'reason': r'Requires approval for /home/runner/secret.jmx and C:\Users\alice\private\win.jmx token=SUPER_SECRET_TOKEN',
         }],
     )
     assert comment['marker'] == f'<!-- jmeter-ai-agent:pr-report:{plan_id} -->'
@@ -182,8 +182,10 @@ async def test_stage2_pr_slow_query_end_to_end(tmp_path, monkeypatch):
     assert 'tkt_verify_108' in md
     assert 'POST /api/v1/approvals/tkt_verify_108/decide' in md
     assert '/home/runner/secret.jmx' not in md
+    assert 'C:\\Users\\alice' not in md
     assert 'SUPER_SECRET_TOKEN' not in md
     assert comment['fact_check']['valid'] is True
+    assert comment['fact_check']['checked_claims'] > 0
     assert comment['fact_check']['mismatches'] == []
 
     # 3. Verify HTTP endpoint GET /api/v1/executions/{id}/pr-comment
@@ -194,4 +196,72 @@ async def test_stage2_pr_slow_query_end_to_end(tmp_path, monkeypatch):
     assert body['marker'] == f'<!-- jmeter-ai-agent:pr-report:{plan_id} -->'
     assert body['gate_status'] == 'fail'
     assert body['fact_check']['valid'] is True
+    assert body['fact_check']['checked_claims'] > 0
     assert body['fact_check']['mismatches'] == []
+
+
+@pytest.mark.asyncio
+async def test_headless_mcp_token_can_read_pr_comment_without_admin_token(tmp_path, monkeypatch):
+    from app.core import local_access
+
+    monkeypatch.setattr(settings, 'DEPLOY_MODE', 'headless')
+    monkeypatch.setattr(settings, 'MCP_API_TOKENS', ['mcp-readonly-ci-token'])
+    monkeypatch.setattr(settings, 'APPROVAL_API_TOKEN', 'admin-only-approval-token')
+    monkeypatch.setattr(
+        local_access,
+        'is_authorized',
+        lambda scope: any(
+            k.lower() == b'authorization' and v.decode('latin-1') == 'Bearer mcp-readonly-ci-token'
+            for k, v in scope.get('headers', [])
+        ),
+    )
+    monkeypatch.setattr(local_access, 'is_approval_authorized', lambda scope: False)
+    monkeypatch.setattr(requirement_service, 'get_requirements', AsyncMock(return_value=None))
+    monkeypatch.setattr(baseline_compare, '_active_baseline', AsyncMock(return_value=None))
+
+    jmx_path = tmp_path / 'headless_plan.jmx'
+    jmx_path.write_text('<jmeterTestPlan/>', encoding='utf-8')
+    summary = DetailedTestSummary(
+        total_requests=100, avg_response_time=55.0, min_response_time=10.0, max_response_time=180.0,
+        error_rate=0.0, throughput=80.0, received_bytes_per_sec=1000.0, sent_bytes_per_sec=400.0,
+        p95_response_time=120.0, p99_response_time=160.0,
+        percentiles={'p50': 50.0, 'p90': 100.0, 'p95': 120.0, 'p99': 160.0},
+    )
+    exe = TestExecutionInfo(
+        id='exec_headless_pr',
+        project_id='proj_headless_pr',
+        test_plan_id='plan_headless_pr',
+        status=TestExecutionStatus.COMPLETED,
+        jmx_path=str(jmx_path),
+        summary=summary,
+        context_snapshot={'test_config': {'concurrent_users': 10}},
+    )
+    monkeypatch.setitem(store.executions, 'exec_headless_pr', exe)
+
+    client = TestClient(app, base_url='http://localhost')
+
+    # Unauthenticated request must be rejected with 401
+    unauth = client.get('/api/v1/executions/exec_headless_pr/pr-comment')
+    assert unauth.status_code == 401
+
+    # Ordinary MCP_API_TOKENS bearer token must be allowed (200) for read-only pr-comment
+    ok = client.get(
+        '/api/v1/executions/exec_headless_pr/pr-comment',
+        headers={'Authorization': 'Bearer mcp-readonly-ci-token'},
+    )
+    assert ok.status_code == 200
+    payload = ok.json()
+    assert payload['execution_id'] == 'exec_headless_pr'
+    assert payload['marker'] == '<!-- jmeter-ai-agent:pr-report:plan_headless_pr -->'
+    assert payload['fact_check']['valid'] is True
+    assert payload['fact_check']['checked_claims'] > 0
+    assert 'mcp-readonly-ci-token' not in payload['markdown']
+    assert 'admin-only-approval-token' not in payload['markdown']
+    assert str(tmp_path) not in payload['markdown']
+
+    # Non-allowlisted REST endpoints must still reject ordinary MCP token with 403
+    forbidden = client.get(
+        '/api/v1/executions/exec_headless_pr/report',
+        headers={'Authorization': 'Bearer mcp-readonly-ci-token'},
+    )
+    assert forbidden.status_code == 403

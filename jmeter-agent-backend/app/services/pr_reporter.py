@@ -1,5 +1,4 @@
 """Deterministic GitHub PR performance comment renderer with FactValidator self-check."""
-import os
 import re
 from typing import Any, Optional
 
@@ -19,7 +18,7 @@ def _sanitize_markdown_text(text: str) -> str:
     """Scrub any accidental local absolute paths or secret token patterns from PR output."""
     if not text:
         return ''
-    cleaned = _LOCAL_ABS_PATH_RE.sub(lambda m: os.path.basename(m.group(0).rstrip('/\\')) or '<path>', text)
+    cleaned = _LOCAL_ABS_PATH_RE.sub(lambda m: m.group(0).replace('\\', '/').rstrip('/').rsplit('/', 1)[-1] or '<path>', text)
     cleaned = _SECRET_TOKEN_RE.sub('<redacted>', cleaned)
     return cleaned
 
@@ -76,7 +75,7 @@ async def build_pr_comment(
         marker,
         f'## JMeter AI Agent Performance Gate: **{badge}**',
         '',
-        f'- **Execution**: `{execution.id}` | **Plan**: `{resolved_plan_id}`',
+        f'- **Execution**: `{execution.id}` | **Plan**: `{_safe_marker_id(resolved_plan_id)}`',
     ]
 
     git_ctx = watchdog_report.get('git_context') or {}
@@ -105,11 +104,13 @@ async def build_pr_comment(
             if isinstance(row, dict) and row.get('metric'):
                 delta_by_metric[str(row['metric'])] = row
 
+    p95_val = summary.p95_response_time if summary.p95_response_time is not None else percentiles.get('p95')
+    p99_val = summary.p99_response_time if summary.p99_response_time is not None else percentiles.get('p99')
     metric_rows = [
         ('P50', 'p50_response_time', percentiles.get('p50'), 'ms'),
-        ('P95', 'p95_response_time', summary.p95_response_time or percentiles.get('p95'), 'ms'),
-        ('P99', 'p99_response_time', summary.p99_response_time or percentiles.get('p99'), 'ms'),
-        ('Avg', 'avg_response_time', summary.avg_response_time, 'ms'),
+        ('P95', 'p95_response_time', p95_val, 'ms'),
+        ('P99', 'p99_response_time', p99_val, 'ms'),
+        ('Avg response time', 'avg_response_time', summary.avg_response_time, 'ms'),
         ('TPS', 'throughput', summary.throughput, ''),
         ('Error Rate', 'error_rate', summary.error_rate, '%'),
     ]
@@ -199,9 +200,10 @@ async def build_pr_comment(
         'gate_status': gate_status,
         'markdown': markdown,
         'fact_check': {
-            'valid': bool(fact_check.get('valid', True)),
+            'valid': False if fact_check.get('error') else bool(fact_check.get('valid', False)),
             'checked_claims': int(fact_check.get('checked_claims', 0)),
             'mismatches': list(fact_check.get('mismatches') or []),
             'unbound_count': int(fact_check.get('unbound_count', 0)),
+            **({'error': str(fact_check['error'])} if fact_check.get('error') else {}),
         },
     }
