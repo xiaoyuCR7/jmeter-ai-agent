@@ -477,26 +477,38 @@ async def send_goal_event(
     *,
     callback_url: Optional[str] = None,
     subject_id: str = '',
+    delivery_id: Optional[str] = None,
+    only_destinations: Optional[list[str]] = None,
 ) -> dict:
-    """Deliver a signed ``goal.alert`` or ``goal.heartbeat`` webhook with SSRF & DNS pinning."""
+    """Deliver a signed goal lifecycle/alert webhook with per-destination status & SSRF/DNS pinning."""
     if event not in GOAL_EVENTS:
         raise ValueError(f'Unsupported goal event: {event}')
-    targets: list[tuple[str, bool]] = []
-    if settings.WEBHOOK_URL:
-        targets.append((settings.WEBHOOK_URL, False))
-    if callback_url:
-        if all(existing_url != callback_url for existing_url, _ in targets):
-            targets.append((callback_url, True))
+    allowed_keys = set(only_destinations) if only_destinations is not None else None
+    targets: list[tuple[str, str, bool]] = []
+    if settings.WEBHOOK_URL and (allowed_keys is None or 'global' in allowed_keys):
+        targets.append(('global', settings.WEBHOOK_URL, False))
+    if callback_url and (allowed_keys is None or 'callback' in allowed_keys):
+        if all(existing_url != callback_url for _, existing_url, _ in targets):
+            targets.append(('callback', callback_url, True))
+    resolved_delivery_id = (delivery_id or '').strip() or uuid.uuid4().hex
     if not targets:
-        return {'delivered': False, 'attempted': 0, 'succeeded': 0}
+        return {
+            'delivered': False,
+            'attempted': 0,
+            'succeeded': 0,
+            'delivery_id': resolved_delivery_id,
+            'succeeded_destinations': [],
+            'failed_destinations': [],
+        }
 
     body_payload = dict(payload or {})
     body_payload['event'] = event
-    body_payload['delivery_id'] = uuid.uuid4().hex
+    body_payload['delivery_id'] = resolved_delivery_id
     body_payload['timestamp'] = utc_now_naive().isoformat()
 
-    succeeded = 0
-    for url, validate_ssrf in targets:
+    succeeded_destinations: list[str] = []
+    failed_destinations: list[str] = []
+    for dest_key, url, validate_ssrf in targets:
         ok = await _deliver_payload(
             url,
             event,
@@ -505,12 +517,16 @@ async def send_goal_event(
             validate_ssrf=validate_ssrf,
         )
         if ok:
-            succeeded += 1
+            succeeded_destinations.append(dest_key)
+        else:
+            failed_destinations.append(dest_key)
     return {
-        'delivered': succeeded > 0,
+        'delivered': len(failed_destinations) == 0 and len(targets) > 0,
         'attempted': len(targets),
-        'succeeded': succeeded,
-        'delivery_id': body_payload['delivery_id'],
+        'succeeded': len(succeeded_destinations),
+        'delivery_id': resolved_delivery_id,
+        'succeeded_destinations': succeeded_destinations,
+        'failed_destinations': failed_destinations,
     }
 
 
