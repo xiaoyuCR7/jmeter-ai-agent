@@ -11,6 +11,18 @@ on:
         description: 'Pull request number to comment on'
         required: false
         type: string
+      head_ref:
+        description: 'Original PR head branch name (required when resuming an approved pull_request ticket)'
+        required: false
+        type: string
+      head_sha:
+        description: 'Original PR head commit SHA (required when resuming an approved pull_request ticket)'
+        required: false
+        type: string
+      base_sha:
+        description: 'Original PR base commit SHA (required when resuming an approved pull_request ticket)'
+        required: false
+        type: string
       approval_ticket_id:
         description: 'Approved ticket ID to resume a previously gated execution via _meta.approval_ticket_id'
         required: false
@@ -57,9 +69,9 @@ jobs:
           TEST_PLAN_ID: ${{ inputs.test_plan_id || vars.JMETER_PERF_PLAN_ID }}
           APPROVAL_TICKET_ID: ${{ inputs.approval_ticket_id || '' }}
           REPO_SLUG: ${{ github.repository }}
-          HEAD_REF: ${{ github.head_ref || github.ref_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_REF: ${{ inputs.head_ref || github.head_ref || github.ref_name }}
+          HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number || '' }}
         run: |
           python3 - << 'PY'
@@ -84,6 +96,11 @@ jobs:
               print('::error::TEST_PLAN_ID / vars.JMETER_PERF_PLAN_ID is required.')
               sys.exit(1)
 
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(_NoRedirect())
           rpc_id = 0
 
           def http_json(method, path, payload=None):
@@ -97,8 +114,14 @@ jobs:
                       'Content-Type': 'application/json',
                   },
               )
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return json.loads(resp.read().decode('utf-8'))
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode('utf-8'))
+              except urllib.error.HTTPError as exc:
+                  if 300 <= exc.code < 400:
+                      print(f'::error::Refusing HTTP redirect ({exc.code}) to protect MCP bearer credentials.')
+                      sys.exit(1)
+                  raise
 
           def mcp_call(method, params=None):
               global rpc_id
@@ -173,17 +196,30 @@ jobs:
               nested = start_data.get('data') if isinstance(start_data, dict) else None
               if isinstance(nested, dict) and nested.get('status') == 'approval_required':
                   tid = nested.get('ticket_id')
+                  resume_kv = [
+                      f"test_plan_id={plan_ref}",
+                      f"approval_ticket_id={tid}",
+                  ]
+                  if pr_raw:
+                      resume_kv.append(f"pr_number={pr_raw}")
+                  if git_context.get('branch'):
+                      resume_kv.append(f"head_ref={git_context['branch']}")
+                  if git_context.get('git_sha'):
+                      resume_kv.append(f"head_sha={git_context['git_sha']}")
+                  if git_context.get('base_sha'):
+                      resume_kv.append(f"base_sha={git_context['base_sha']}")
                   print(
                       f"::error::Approval required (ticket_id={tid}): {nested.get('reason')}. "
                       f"After an operator approves ticket {tid} via POST /api/v1/approvals/{tid}/decide, "
-                      f"re-run this workflow via workflow_dispatch with approval_ticket_id={tid} and the same test_plan_id."
+                      f"re-run this workflow via workflow_dispatch with: {', '.join(resume_kv)}"
                   )
               else:
                   print(f'::error::Failed to start remote JMeter execution: {start_data}')
               sys.exit(1)
 
           exec_id = start_data['execution_id']
-          resolved_plan_id = resolved_plan_id or str(start_data.get('test_plan_id') or '')
+          backend_plan_id = str(start_data.get('test_plan_id') or '').strip()
+          effective_plan_id = backend_plan_id or resolved_plan_id
           print(f'Started execution: {exec_id}')
 
           # 5. Poll at measured intervals until terminal and report parsing settles
@@ -205,7 +241,7 @@ jobs:
                   break
 
           # 6. Fetch deterministic PR comment payload
-          query = f'?test_plan_id={urllib.parse.quote(resolved_plan_id)}' if resolved_plan_id else ''
+          query = f'?test_plan_id={urllib.parse.quote(effective_plan_id)}' if effective_plan_id else ''
           report = http_json('GET', f'/api/v1/executions/{urllib.parse.quote(exec_id)}/pr-comment{query}')
           with open('/tmp/pr_comment.md', 'w', encoding='utf-8') as f:
               f.write(report['markdown'])
