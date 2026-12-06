@@ -197,19 +197,32 @@ async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
+def _is_jsonrpc_response_envelope(obj: dict[str, Any]) -> bool:
+    """Return True for a JSON-RPC 2.0 response (result or error), False for server-initiated requests/notifications."""
+    if obj.get("jsonrpc") != "2.0":
+        return False
+    if "method" in obj:
+        return False
+    return "result" in obj or "error" in obj
+
+
 async def _read_bounded_mcp_sse(
     resp: httpx.Response,
     *,
     max_bytes: int,
     expected_id: Any = None,
 ) -> tuple[dict[str, Any], int]:
-    """Incrementally read a bounded MCP SSE stream and return as soon as a matching JSON-RPC event arrives."""
+    """Incrementally read a bounded MCP SSE stream and return as soon as a matching JSON-RPC reply arrives.
+
+    Recognizes CR, LF, and CRLF line endings across chunk boundaries per the SSE specification and
+    discards any trailing unterminated event at EOF (only complete blank-line-delimited events dispatch).
+    """
     decompressor = _make_decompressor(resp)
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     total_bytes = 0
     line_buf = ""
+    pending_cr = False
     data_lines: list[str] = []
-    candidates: list[dict[str, Any]] = []
 
     def _try_flush_event() -> Optional[dict[str, Any]]:
         if not data_lines:
@@ -222,39 +235,64 @@ async def _read_bounded_mcp_sse(
             obj = json.loads(joined)
         except json.JSONDecodeError:
             return None
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or not _is_jsonrpc_response_envelope(obj):
             return None
         if expected_id is not None:
             if "id" in obj and _jsonrpc_ids_match(obj.get("id"), expected_id):
                 return obj
             return None
-        candidates.append(obj)
-        if "result" in obj or "error" in obj:
-            return obj
+        return obj
+
+    def _consume_line(raw_line: str) -> Optional[dict[str, Any]]:
+        if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
+            raise ValueError("MCP SSE line exceeded maximum allowed size")
+        stripped = raw_line.strip()
+        if not stripped:
+            return _try_flush_event()
+        if stripped.startswith(":"):
+            return None
+        if stripped.startswith("data:"):
+            data_lines.append(stripped[5:].lstrip())
         return None
 
     def _process_text(text_chunk: str) -> Optional[dict[str, Any]]:
-        nonlocal line_buf
+        nonlocal line_buf, pending_cr
         if not text_chunk:
             return None
-        line_buf += text_chunk
-        while "\n" in line_buf:
-            raw_line, line_buf = line_buf.split("\n", 1)
-            raw_line = raw_line.rstrip("\r")
-            if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
-                raise ValueError("MCP SSE line exceeded maximum allowed size")
-            stripped = raw_line.strip()
-            if not stripped:
-                matched = _try_flush_event()
+        start = 0
+        if pending_cr:
+            pending_cr = False
+            if text_chunk.startswith("\n"):
+                start = 1
+        i = start
+        n = len(text_chunk)
+        while i < n:
+            ch = text_chunk[i]
+            if ch == "\n":
+                matched = _consume_line(line_buf)
+                line_buf = ""
                 if matched is not None:
                     return matched
-                continue
-            if stripped.startswith(":"):
-                continue
-            if stripped.startswith("data:"):
-                data_lines.append(stripped[5:].lstrip())
-        if len(line_buf.encode("utf-8")) > MAX_SSE_LINE_BYTES:
-            raise ValueError("MCP SSE line exceeded maximum allowed size")
+                i += 1
+            elif ch == "\r":
+                matched = _consume_line(line_buf)
+                line_buf = ""
+                if matched is not None:
+                    return matched
+                if i + 1 < n and text_chunk[i + 1] == "\n":
+                    i += 2
+                else:
+                    if i + 1 == n:
+                        pending_cr = True
+                    i += 1
+            else:
+                j = i + 1
+                while j < n and text_chunk[j] not in ("\r", "\n"):
+                    j += 1
+                line_buf += text_chunk[i:j]
+                if len(line_buf.encode("utf-8")) > MAX_SSE_LINE_BYTES:
+                    raise ValueError("MCP SSE line exceeded maximum allowed size")
+                i = j
         return None
 
     async for raw_chunk in resp.aiter_raw():
@@ -293,23 +331,12 @@ async def _read_bounded_mcp_sse(
     matched = _process_text(decoder.decode(b"", final=True))
     if matched is not None:
         return matched, total_bytes
-    if line_buf:
-        raw_line = line_buf.rstrip("\r")
-        if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
-            raise ValueError("MCP SSE line exceeded maximum allowed size")
-        stripped = raw_line.strip()
-        if stripped.startswith("data:"):
-            data_lines.append(stripped[5:].lstrip())
-    matched = _try_flush_event()
-    if matched is not None:
-        return matched, total_bytes
-    if expected_id is None and candidates:
-        return candidates[-1], total_bytes
+    # Per SSE specification, an unterminated event without a trailing blank line is discarded on EOF.
     raise ValueError("No matching JSON-RPC payload found in MCP SSE response")
 
 
 def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = None) -> dict[str, Any]:
-    """Parse an SSE Streamable-HTTP response body and extract the matching JSON-RPC object."""
+    """Parse an SSE Streamable-HTTP response body and extract the matching JSON-RPC response object."""
     data_lines: list[str] = []
     candidates: list[dict[str, Any]] = []
 
@@ -324,10 +351,13 @@ def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = Non
             obj = json.loads(joined)
         except json.JSONDecodeError:
             return
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and _is_jsonrpc_response_envelope(obj):
             candidates.append(obj)
 
-    for raw_line in raw_text.splitlines():
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    # Only complete lines (terminated by a line break) participate; a trailing blank line dispatches the last event.
+    for raw_line in lines[:-1]:
         if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
             raise ValueError("MCP SSE line exceeded maximum allowed size")
         line = raw_line.strip()
@@ -338,7 +368,6 @@ def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = Non
             continue
         if line.startswith("data:"):
             data_lines.append(line[5:].lstrip())
-    _flush()
 
     if expected_id is not None:
         for item in candidates:
@@ -466,9 +495,13 @@ async def discover_mcp_server(
                 raise ValueError(f"MCP initialize failed ({init_err})")
 
             session_id = (init_headers.get("mcp-session-id") or "").strip()
+            init_res = init_resp.get("result") if isinstance(init_resp, dict) and isinstance(init_resp.get("result"), dict) else {}
+            negotiated_version = str(init_res.get("protocolVersion") or "").strip()
             session_headers = dict(base_headers)
             if session_id:
                 session_headers["Mcp-Session-Id"] = session_id
+            if negotiated_version:
+                session_headers["MCP-Protocol-Version"] = negotiated_version
 
             # Session is only ready after notifications/initialized succeeds.
             notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
@@ -513,7 +546,7 @@ async def discover_mcp_server(
                         ),
                         timeout=remaining_time,
                     )
-                except asyncio.TimeoutError:
+                except (asyncio.TimeoutError, httpx.TimeoutException):
                     if pages_fetched == 0:
                         raise
                     truncated = True
@@ -552,8 +585,15 @@ async def discover_mcp_server(
                 try:
                     del_headers = dict(base_headers)
                     del_headers["Mcp-Session-Id"] = session_id
+                    if "negotiated_version" in locals() and negotiated_version:
+                        del_headers["MCP-Protocol-Version"] = negotiated_version
+
+                    async def _close_discovery_session() -> None:
+                        async with client.stream("DELETE", cleaned_url, headers=del_headers):
+                            pass
+
                     await asyncio.wait_for(
-                        client.delete(cleaned_url, headers=del_headers),
+                        _close_discovery_session(),
                         timeout=min(2.0, total_timeout),
                     )
                 except Exception:

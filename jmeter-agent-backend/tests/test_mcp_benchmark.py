@@ -472,7 +472,16 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
     monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(tmp_path / "plans"))
     monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(tmp_path / "reports"))
 
-    stats = {"deleted": [], "tool_calls_after_bad_init": 0, "fail_init_notif": False}
+    release_keepopen = threading.Event()
+    stream_entered = threading.Event()
+    stats = {
+        "deleted": [],
+        "delete_versions": [],
+        "tool_versions": [],
+        "tool_calls_after_bad_init": 0,
+        "fail_init_notif": False,
+        "slow_delete_s": 0.0,
+    }
 
     class EdgeMCPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -494,6 +503,9 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
             sid = self.headers.get("Mcp-Session-Id")
             if sid:
                 stats["deleted"].append(sid)
+            stats["delete_versions"].append(self.headers.get("MCP-Protocol-Version"))
+            if stats["slow_delete_s"] > 0:
+                time.sleep(stats["slow_delete_s"])
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -504,7 +516,7 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
             if method == "initialize":
                 return self._send_json(
                     200,
-                    {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26"}},
+                    {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}},
                     sid=f"s-{rid}",
                 )
             if method == "notifications/initialized":
@@ -515,15 +527,18 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
                 self.end_headers()
                 return
             if method == "tools/call":
+                stats["tool_versions"].append(self.headers.get("MCP-Protocol-Version"))
                 if stats["fail_init_notif"]:
                     stats["tool_calls_after_bad_init"] += 1
                 name = (req.get("params") or {}).get("name")
                 if name == "keepopen_sse":
-                    # Sends matching SSE event immediately, then keeps stream open briefly to prove incremental completion
+                    # Sends a server-initiated JSON-RPC request with the SAME numeric id first,
+                    # then the real response using CR-only line endings, then holds stream open until released.
+                    srv_req = json.dumps({"jsonrpc": "2.0", "id": rid, "method": "ping", "params": {}})
                     ev = json.dumps(
                         {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "fast"}]}}
                     )
-                    chunk = f"event: message\ndata: {ev}\n\n".encode("utf-8")
+                    chunk = f"data: {srv_req}\r\rdata: {ev}\r\r".encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Transfer-Encoding", "chunked")
@@ -531,11 +546,24 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
                     try:
                         self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                         self.wfile.flush()
-                        time.sleep(0.6)
+                        stream_entered.set()
+                        release_keepopen.wait(timeout=5.0)
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     except OSError:
                         pass
+                    return
+                if name == "unterminated_sse":
+                    # EOF without trailing blank line must be discarded and marked stream_truncated
+                    ev = json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "partial"}]}}
+                    )
+                    body = f"data: {ev}".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 if name == "bad_gzip":
                     bad = b"not-valid-gzip-bytes"
@@ -570,42 +598,76 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        # 1. Keep-open SSE completes immediately without timing out + DELETE terminates per-request sessions
-        res1 = await run_mcp_benchmark(
-            target_url=f"http://127.0.0.1:{port}/mcp",
-            tool_calls=[{"name": "keepopen_sse", "arguments": {}}],
-            engine="async_stream",
-            concurrency=1,
-            duration_seconds=1,
-            request_timeout_seconds=1.0,
-            session_mode="new_session_per_request",
-        )
-        ex1 = await execution_lifecycle.wait(res1["execution_id"])
-        assert ex1.status == TestExecutionStatus.COMPLETED
-        assert ex1.summary is not None and ex1.summary.total_requests >= 2
-        assert ex1.summary.error_rate == 0.0
-        assert len(stats["deleted"]) >= 1
+        # 1. Keep-open SSE completes while stream is STILL held open, skips server-initiated request with same id,
+        #    handles CR-only endings, excludes slow DELETE from tool latency, and sends negotiated MCP-Protocol-Version.
+        stats["slow_delete_s"] = 0.25
+        try:
+            ex1 = await execution_lifecycle.submit_native_workload(
+                {
+                    "workload_kind": "mcp",
+                    "target_url": f"http://127.0.0.1:{port}/mcp",
+                    "protocol": "mcp_streamable_http",
+                    "protocol_version": "2025-06-18",
+                    "session_mode": "new_session_per_request",
+                    "tool_calls": [{"name": "keepopen_sse", "arguments": {}, "weight": 1}],
+                    "concurrency": 1,
+                    "duration_seconds": 10.0,
+                    "iterations": 1,
+                    "request_timeout_seconds": 2.0,
+                },
+                engine="async_stream",
+                project_id="default",
+            )
+            ex1_done = await execution_lifecycle.wait(ex1.id)
+            assert stream_entered.is_set()
+            assert not release_keepopen.is_set()  # Completed while server stream was still open
+            assert ex1_done.status == TestExecutionStatus.COMPLETED
+            assert ex1_done.summary is not None and ex1_done.summary.total_requests == 1
+            assert ex1_done.summary.error_rate == 0.0
+            recs1 = [
+                json.loads(line)
+                for line in (Path(ex1_done.report_dir) / "stream_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            # Tool latency must exclude the 250ms slow DELETE cleanup
+            assert recs1[0]["total_ms"] < 200.0
+            assert len(stats["deleted"]) >= 1
+            assert "2025-06-18" in stats["tool_versions"]
+            assert "2025-06-18" in stats["delete_versions"]
+        finally:
+            stats["slow_delete_s"] = 0.0
+            release_keepopen.set()
 
-        # 2. Malformed gzip, empty {}, wrong JSON id, and wrong SSE id all fail gracefully without crashing worker
-        res2 = await run_mcp_benchmark(
-            target_url=f"http://127.0.0.1:{port}/mcp",
-            tool_calls=[
-                {"name": "bad_gzip", "arguments": {}},
-                {"name": "empty_obj", "arguments": {}},
-                {"name": "wrong_id_json", "arguments": {}},
-                {"name": "wrong_id_sse", "arguments": {}},
-            ],
+        # 2. Deterministic 5-iteration run covering malformed gzip, empty {}, wrong JSON id, wrong SSE id, and unterminated SSE
+        ex2 = await execution_lifecycle.submit_native_workload(
+            {
+                "workload_kind": "mcp",
+                "target_url": f"http://127.0.0.1:{port}/mcp",
+                "protocol": "mcp_streamable_http",
+                "protocol_version": "2025-03-26",
+                "session_mode": "reuse_session",
+                "tool_calls": [
+                    {"name": "bad_gzip", "arguments": {}, "weight": 1},
+                    {"name": "empty_obj", "arguments": {}, "weight": 1},
+                    {"name": "wrong_id_json", "arguments": {}, "weight": 1},
+                    {"name": "wrong_id_sse", "arguments": {}, "weight": 1},
+                    {"name": "unterminated_sse", "arguments": {}, "weight": 1},
+                ],
+                "concurrency": 1,
+                "duration_seconds": 15.0,
+                "iterations": 5,
+                "request_timeout_seconds": 5.0,
+            },
             engine="async_stream",
-            concurrency=1,
-            duration_seconds=1,
-            session_mode="reuse_session",
+            project_id="default",
         )
-        ex2 = await execution_lifecycle.wait(res2["execution_id"])
-        assert ex2.status == TestExecutionStatus.COMPLETED
-        assert ex2.summary is not None and ex2.summary.error_rate == 100.0
+        ex2_done = await execution_lifecycle.wait(ex2.id)
+        assert ex2_done.status == TestExecutionStatus.COMPLETED
+        assert ex2_done.summary is not None and ex2_done.summary.total_requests == 5
+        assert ex2_done.summary.error_rate == 100.0
         recs = [
             json.loads(line)
-            for line in (Path(ex2.report_dir) / "stream_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in (Path(ex2_done.report_dir) / "stream_metrics.jsonl").read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         codes = {r.get("protocol_error_code") for r in recs}
@@ -614,22 +676,55 @@ async def test_mcp_native_sse_keepopen_malformed_gzip_envelope_and_session_delet
         assert "jsonrpc_id_mismatch" in codes
         assert "stream_truncated" in codes
 
-        # 3. Failed notifications/initialized prevents tools/call on unready session
+        # 3. Failed notifications/initialized prevents tools/call on unready session and cleans up session via DELETE
+        deleted_before = len(stats["deleted"])
         stats["fail_init_notif"] = True
-        res3 = await run_mcp_benchmark(
-            target_url=f"http://127.0.0.1:{port}/mcp",
-            tool_calls=[{"name": "keepopen_sse", "arguments": {}}],
+        ex3 = await execution_lifecycle.submit_native_workload(
+            {
+                "workload_kind": "mcp",
+                "target_url": f"http://127.0.0.1:{port}/mcp",
+                "protocol": "mcp_streamable_http",
+                "protocol_version": "2025-03-26",
+                "session_mode": "reuse_session",
+                "tool_calls": [{"name": "keepopen_sse", "arguments": {}, "weight": 1}],
+                "concurrency": 1,
+                "duration_seconds": 10.0,
+                "iterations": 1,
+                "request_timeout_seconds": 5.0,
+            },
             engine="async_stream",
-            concurrency=1,
-            duration_seconds=1,
-            session_mode="reuse_session",
+            project_id="default",
         )
-        ex3 = await execution_lifecycle.wait(res3["execution_id"])
-        assert ex3.status == TestExecutionStatus.COMPLETED
-        assert ex3.summary is not None and ex3.summary.error_rate == 100.0
+        ex3_done = await execution_lifecycle.wait(ex3.id)
+        assert ex3_done.status == TestExecutionStatus.COMPLETED
+        assert ex3_done.summary is not None and ex3_done.summary.error_rate == 100.0
         assert stats["tool_calls_after_bad_init"] == 0
+        assert len(stats["deleted"]) > deleted_before
     finally:
+        release_keepopen.set()
         srv.shutdown()
+
+
+def test_mcp_environment_retargeting_blocks_metadata_and_updates_dns_pin():
+    from app.services.jmeter import environment as jmeter_env
+
+    plan = generate_mcp_jmx(
+        "https://mcp.example.com/mcp",
+        [{"name": "echo", "arguments": {}}],
+        pinned_ips=("93.184.216.34",),
+    ).encode("utf-8")
+
+    # Retargeting an MCP plan to a cloud metadata address must be rejected
+    with pytest.raises(ValueError, match="metadata|blocked"):
+        jmeter_env.apply(plan, {"base_url": "http://169.254.169.254/latest"}, [])
+
+    # Retargeting to localhost updates DNSCacheManager to pin localhost and removes stale mcp.example.com pin
+    retargeted, applied = jmeter_env.apply(plan, {"base_url": "http://localhost:8080/mcp"}, [])
+    assert applied["hosts_replaced"] == ["mcp.example.com"]
+    xml_out = retargeted.decode("utf-8")
+    assert "mcp.example.com" not in xml_out
+    assert "DNSCacheManager" in xml_out
+    assert "127.0.0.1" in xml_out or "::1" in xml_out
 
 
 @pytest.mark.asyncio

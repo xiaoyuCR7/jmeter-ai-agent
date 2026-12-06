@@ -78,6 +78,7 @@ def _add_response_assertion(
     test_type: int,
     patterns: list[str],
     custom_message: str = "",
+    assume_success: bool = False,
 ) -> None:
     ra = ET.SubElement(
         sampler_tree,
@@ -95,7 +96,7 @@ def _add_response_assertion(
         _prop(coll, "stringProp", str(idx + 1), pat)
     _prop(ra, "stringProp", "Assertion.custom_message", custom_message)
     _prop(ra, "stringProp", "Assertion.test_field", test_field)
-    _prop(ra, "boolProp", "Assertion.assume_success", "false")
+    _prop(ra, "boolProp", "Assertion.assume_success", "true" if assume_success else "false")
     _prop(ra, "intProp", "Assertion.test_type", str(test_type))
     ET.SubElement(sampler_tree, "hashTree")
 
@@ -175,13 +176,65 @@ def _add_jsonrpc_sampler(
     return ET.SubElement(parent_tree, "hashTree")
 
 
-def _jsonrpc_with_counter_id(method: str, params: dict[str, Any]) -> str:
-    """Serialize a JSON-RPC 2.0 request whose integer id comes from JMeter's __counter function."""
+def _add_delete_sampler(
+    parent_tree: ET.Element,
+    *,
+    testname: str,
+    path: str,
+    connect_timeout_ms: int = 2000,
+    response_timeout_ms: int = 2000,
+) -> ET.Element:
+    sampler = ET.SubElement(
+        parent_tree,
+        "HTTPSamplerProxy",
+        {
+            "guiclass": "HttpTestSampleGui",
+            "testclass": "HTTPSamplerProxy",
+            "testname": testname,
+            "enabled": "true",
+        },
+    )
+    args_el = ET.SubElement(
+        sampler,
+        "elementProp",
+        {
+            "name": "HTTPsampler.Arguments",
+            "elementType": "Arguments",
+        },
+    )
+    ET.SubElement(args_el, "collectionProp", {"name": "Arguments.arguments"})
+    _prop(sampler, "stringProp", "HTTPSampler.domain", "")
+    _prop(sampler, "stringProp", "HTTPSampler.port", "")
+    _prop(sampler, "stringProp", "HTTPSampler.protocol", "")
+    _prop(sampler, "stringProp", "HTTPSampler.contentEncoding", "UTF-8")
+    _prop(sampler, "stringProp", "HTTPSampler.path", path)
+    _prop(sampler, "stringProp", "HTTPSampler.method", "DELETE")
+    _prop(sampler, "boolProp", "HTTPSampler.follow_redirects", "false")
+    _prop(sampler, "boolProp", "HTTPSampler.auto_redirects", "false")
+    _prop(sampler, "boolProp", "HTTPSampler.use_keepalive", "true")
+    _prop(sampler, "boolProp", "HTTPSampler.DO_MULTIPART_POST", "false")
+    _prop(sampler, "stringProp", "HTTPSampler.connect_timeout", str(max(200, int(connect_timeout_ms))))
+    _prop(sampler, "stringProp", "HTTPSampler.response_timeout", str(max(200, int(response_timeout_ms))))
+    return ET.SubElement(parent_tree, "hashTree")
+
+
+def _jsonrpc_with_unique_id(method: str, params: dict[str, Any], *, sampler_index: int) -> tuple[str, str]:
+    """Serialize a JSON-RPC 2.0 request with a unique per-thread, per-sampler request ID.
+
+    In JMeter 5.6.3 each ``__counter(TRUE,...)`` expression maintains its own per-thread counter.
+    Embedding ``sampler_index`` and ``${__threadNum()}`` alongside the per-sampler counter guarantees
+    strictly unique JSON-RPC request IDs across all samplers in a session and saves the counter value
+    into ``mcp_req_seq_<sampler_index>`` so ``JSONPathAssertion`` can verify the exact response ID.
+    Returns ``(body_json, expected_id_regex)``.
+    """
+    seq_var = f"mcp_req_seq_{sampler_index}"
+    req_id_expr = f"mcp-${{__threadNum()}}-{sampler_index}-${{__counter(TRUE,{seq_var})}}"
     body = json.dumps(
-        {"jsonrpc": "2.0", "id": "__JMETER_COUNTER_ID__", "method": method, "params": params},
+        {"jsonrpc": "2.0", "id": req_id_expr, "method": method, "params": params},
         ensure_ascii=False,
     )
-    return body.replace('"__JMETER_COUNTER_ID__"', "${__counter(TRUE,)}")
+    expected_regex = f"^mcp-${{__threadNum()}}-{sampler_index}-${{{seq_var}}}$"
+    return body, expected_regex
 
 
 def _add_jsonpath_assertion(
@@ -274,6 +327,7 @@ def _add_mcp_handshake(
     *,
     path: str,
     protocol_version: str,
+    sampler_index: int,
     set_ready_var: bool,
 ) -> ET.Element:
     """Emit initialize -> If(last_sample_ok) -> notifications/initialized.
@@ -281,13 +335,14 @@ def _add_mcp_handshake(
     Returns the hashTree of the IfController wrapping notifications/initialized so per-request
     callers can chain a nested IfController(${JMeterThread.last_sample_ok}) for tools/call.
     """
-    init_body = _jsonrpc_with_counter_id(
+    init_body, init_id_regex = _jsonrpc_with_unique_id(
         "initialize",
         {
             "protocolVersion": protocol_version,
             "capabilities": {},
             "clientInfo": {"name": "jmeter-ai-agent", "version": "1.0.0"},
         },
+        sampler_index=sampler_index,
     )
     init_tree = _add_jsonrpc_sampler(parent_tree, testname="mcp:initialize", path=path, body_json=init_body)
     _add_response_assertion(
@@ -298,11 +353,30 @@ def _add_mcp_handshake(
         patterns=[r"^2\d\d$"],
         custom_message="Expected HTTP 2xx from MCP initialize",
     )
+    _add_response_assertion(
+        init_tree,
+        testname="MCP Initialize JSON Content-Type",
+        test_field="Assertion.response_headers",
+        test_type=2,
+        patterns=[r"(?im)^Content-Type:\s*application/json\b"],
+        custom_message=(
+            "JMeter zero-Groovy MCP template validates application/json responses; "
+            "use engine='async_stream' for SSE-streaming MCP responses"
+        ),
+    )
     _add_jsonpath_assertion(
         init_tree,
         testname="MCP Initialize JSON-RPC 2.0 Envelope",
         json_path="$.jsonrpc",
         expected_value=r"^2\.0$",
+        json_validation=True,
+        is_regex=True,
+    )
+    _add_jsonpath_assertion(
+        init_tree,
+        testname="MCP Initialize Matching Request ID",
+        json_path="$.id",
+        expected_value=init_id_regex,
         json_validation=True,
         is_regex=True,
     )
@@ -325,6 +399,15 @@ def _add_mcp_handshake(
         use_headers="true",
         template="$1$",
         default="",
+    )
+    _add_regex_extractor(
+        init_tree,
+        testname="Detect Assigned MCP Session",
+        refname="mcp_has_session",
+        regex=r"(?im)^Mcp-Session-Id:\s*\S+",
+        use_headers="true",
+        template="true",
+        default="false",
     )
 
     if_init_ok_tree = _add_if_controller(
@@ -358,14 +441,45 @@ def _add_mcp_handshake(
     return if_init_ok_tree
 
 
+def _add_mcp_session_cleanup(parent_tree: ET.Element, *, path: str) -> None:
+    """Best-effort bounded DELETE of an assigned Mcp-Session-Id; never fails the run on 405/404."""
+    cleanup_if_tree = _add_if_controller(
+        parent_tree,
+        testname="If MCP Session Assigned (Cleanup)",
+        condition="${mcp_has_session}",
+    )
+    del_tree = _add_delete_sampler(
+        cleanup_if_tree,
+        testname="mcp:session_cleanup",
+        path=path,
+        connect_timeout_ms=2000,
+        response_timeout_ms=2000,
+    )
+    _add_header_manager(del_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Cleanup Session Header")
+    _add_response_assertion(
+        del_tree,
+        testname="MCP Cleanup Best-Effort",
+        test_field="Assertion.response_code",
+        test_type=2,
+        patterns=[r".*"],
+        custom_message="Best-effort MCP session cleanup",
+        assume_success=True,
+    )
+
+
 def _add_mcp_tool_sampler(
     parent_tree: ET.Element,
     *,
     path: str,
     tool_name: str,
     tool_args: dict[str, Any],
+    sampler_index: int,
 ) -> None:
-    call_body = _jsonrpc_with_counter_id("tools/call", {"name": tool_name, "arguments": tool_args})
+    call_body, call_id_regex = _jsonrpc_with_unique_id(
+        "tools/call",
+        {"name": tool_name, "arguments": tool_args},
+        sampler_index=sampler_index,
+    )
     call_tree = _add_jsonrpc_sampler(parent_tree, testname=f"mcp:{tool_name}", path=path, body_json=call_body)
     _add_header_manager(call_tree, [("Mcp-Session-Id", "${mcp_session_id}")], name="MCP Session Header")
     _add_response_assertion(
@@ -376,11 +490,30 @@ def _add_mcp_tool_sampler(
         patterns=[r"^2\d\d$"],
         custom_message=f"Expected HTTP 2xx for mcp:{tool_name}",
     )
+    _add_response_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} JSON Content-Type",
+        test_field="Assertion.response_headers",
+        test_type=2,
+        patterns=[r"(?im)^Content-Type:\s*application/json\b"],
+        custom_message=(
+            "JMeter zero-Groovy MCP template validates application/json responses; "
+            "use engine='async_stream' for SSE-streaming MCP responses"
+        ),
+    )
     _add_jsonpath_assertion(
         call_tree,
         testname=f"MCP {tool_name} JSON-RPC 2.0 Envelope",
         json_path="$.jsonrpc",
         expected_value=r"^2\.0$",
+        json_validation=True,
+        is_regex=True,
+    )
+    _add_jsonpath_assertion(
+        call_tree,
+        testname=f"MCP {tool_name} Matching Request ID",
+        json_path="$.id",
+        expected_value=call_id_regex,
         json_validation=True,
         is_regex=True,
     )
@@ -484,11 +617,12 @@ def generate_mcp_jmx(
     weight_gcd = math.gcd(*(w for _, _, w in normalized_calls))
     weighted_calls = [(n, a, w // weight_gcd) for n, a, w in normalized_calls]
 
-    # Validate headers before emitting XML.
-    # Zero-Groovy JMeter JSONPathAssertion validates JSON responses; SSE streaming requires async_stream.
+    # Advertise standard Streamable-HTTP Accept header so compliant servers do not reject POST with 406.
+    # Each sampler explicitly asserts Content-Type: application/json + JSONPath envelope checks;
+    # SSE-streaming MCP responses should use engine='async_stream'.
     hdr_list: list[tuple[str, str]] = [
         ("Content-Type", "application/json"),
-        ("Accept", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
     ]
     if isinstance(headers, dict):
         for k, _v in headers.items():
@@ -539,7 +673,7 @@ def generate_mcp_jmx(
         },
     )
     udv_coll = ET.SubElement(udv, "collectionProp", {"name": "Arguments.arguments"})
-    for var_name, var_val in (("mcp_session_id", ""), ("mcp_session_ready", "false")):
+    for var_name, var_val in (("mcp_session_id", ""), ("mcp_has_session", "false"), ("mcp_session_ready", "false")):
         arg_el = ET.SubElement(udv_coll, "elementProp", {"name": var_name, "elementType": "Argument"})
         _prop(arg_el, "stringProp", "Argument.name", var_name)
         _prop(arg_el, "stringProp", "Argument.value", var_val)
@@ -624,6 +758,7 @@ def generate_mcp_jmx(
     tg_tree = ET.SubElement(plan_tree, "hashTree")
     _add_header_manager(tg_tree, hdr_list, name="MCP Default Headers")
 
+    sampler_seq = 0
     if mode == "reuse_session":
         ET.SubElement(
             tg_tree,
@@ -636,7 +771,14 @@ def generate_mcp_jmx(
             },
         )
         once_tree = ET.SubElement(tg_tree, "hashTree")
-        _add_mcp_handshake(once_tree, path=path, protocol_version=protocol_version, set_ready_var=True)
+        sampler_seq += 1
+        _add_mcp_handshake(
+            once_tree,
+            path=path,
+            protocol_version=protocol_version,
+            sampler_index=sampler_seq,
+            set_ready_var=True,
+        )
 
         tools_parent = _add_if_controller(
             tg_tree,
@@ -644,12 +786,19 @@ def generate_mcp_jmx(
             condition="${mcp_session_ready}",
         )
         for tool_name, tool_args, weight in weighted_calls:
+            sampler_seq += 1
             target_tree = (
                 _add_loop_controller(tools_parent, testname=f"Weight x{weight} ({tool_name})", loops=weight)
                 if weight > 1
                 else tools_parent
             )
-            _add_mcp_tool_sampler(target_tree, path=path, tool_name=tool_name, tool_args=tool_args)
+            _add_mcp_tool_sampler(
+                target_tree,
+                path=path,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                sampler_index=sampler_seq,
+            )
     else:
         for tool_name, tool_args, weight in weighted_calls:
             call_scope = (
@@ -657,15 +806,28 @@ def generate_mcp_jmx(
                 if weight > 1
                 else tg_tree
             )
+            sampler_seq += 1
             after_init_tree = _add_mcp_handshake(
-                call_scope, path=path, protocol_version=protocol_version, set_ready_var=False
+                call_scope,
+                path=path,
+                protocol_version=protocol_version,
+                sampler_index=sampler_seq,
+                set_ready_var=False,
             )
             after_notif_tree = _add_if_controller(
                 after_init_tree,
                 testname=f"If Handshake Ready for {tool_name}",
                 condition="${JMeterThread.last_sample_ok}",
             )
-            _add_mcp_tool_sampler(after_notif_tree, path=path, tool_name=tool_name, tool_args=tool_args)
+            sampler_seq += 1
+            _add_mcp_tool_sampler(
+                after_notif_tree,
+                path=path,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                sampler_index=sampler_seq,
+            )
+            _add_mcp_session_cleanup(call_scope, path=path)
 
     ET.indent(root, space="  ")
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")

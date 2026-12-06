@@ -158,6 +158,44 @@ def _override_plan_headers(root, names: set[str]) -> int:
     return removed
 
 
+def _sync_pinned_dns_for_retargeted_plan(root, tree, target: dict, raw_base_url: str) -> None:
+    """Keep MCP / pinned-DNS JMX plans bound to validated non-metadata IPs after environment retargeting."""
+    import ipaddress
+
+    has_pinned_dns = any(
+        el.tag == 'DNSCacheManager' and _text(el, 'DNSCacheManager.isCustomResolver').lower() == 'true'
+        for el in root.iter()
+    )
+    is_mcp_plan = has_pinned_dns or any(
+        el.tag == 'TestPlan' and 'MCP Streamable-HTTP' in _text(el, 'TestPlan.comments')
+        for el in root.iter()
+    )
+    if not is_mcp_plan:
+        return
+
+    from app.services.engines.async_stream_engine import resolve_and_validate_stream_target_url
+    from app.services.jmeter.mcp_template import _add_dns_cache_manager, _is_ip_literal
+
+    _, validated_ips = resolve_and_validate_stream_target_url(raw_base_url)
+
+    # Remove any stale DNSCacheManager mappings for the pre-retargeting host.
+    children = list(tree)
+    for idx, child in enumerate(children):
+        if child.tag == 'DNSCacheManager':
+            tree.remove(child)
+            if idx + 1 < len(children) and children[idx + 1].tag == 'hashTree':
+                tree.remove(children[idx + 1])
+
+    domain = target['domain']
+    if not _is_ip_literal(domain) and validated_ips:
+        ipv4 = [ip for ip in validated_ips if ipaddress.ip_address(ip).version == 4]
+        chosen_ip = ipv4[0] if ipv4 else validated_ips[0]
+        holder = ET.Element('hashTree')
+        _add_dns_cache_manager(holder, domain, chosen_ip)
+        for offset, node in enumerate(list(holder)):
+            tree.insert(offset, node)
+
+
 def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tuple[bytes, dict]:
     """The run's copy of the plan under ``environment`` (with real secret values), and what changed."""
     secret = set(environment.get('secret_keys') or [])
@@ -180,6 +218,8 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
     if target is not None:
         known = [origin for origin in map(_origin, [environment.get('base_url') or '', *other_base_urls]) if origin]
         applied['hosts_replaced'], applied['note'] = _retarget_hosts(root, target, known)
+        if applied['hosts_replaced']:
+            _sync_pinned_dns_for_retargeted_plan(root, tree, target, environment.get('base_url') or '')
     if headers:
         applied['plan_headers_overridden'] = _override_plan_headers(root, {name.lower() for name in headers})
     elements = []

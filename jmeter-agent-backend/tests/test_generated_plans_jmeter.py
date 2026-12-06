@@ -177,6 +177,9 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         "init_count": 0,
         "seen_sessions": [],
         "seen_hosts": [],
+        "seen_accepts": [],
+        "seen_ids": [],
+        "deleted_sessions": [],
         "fail_notif": False,
         "tool_hits": Counter(),
     }
@@ -197,11 +200,23 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
             self.end_headers()
             self.wfile.write(data)
 
+        def do_DELETE(self):
+            sid = self.headers.get('Mcp-Session-Id')
+            if sid:
+                state["deleted_sessions"].append(sid)
+            # Return 405 to verify JMeter tolerates servers that decline DELETE without failing the run
+            self.send_response(405)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode('utf-8')
             req = json.loads(raw)
             method, req_id = req.get('method'), req.get('id')
             state["seen_hosts"].append(self.headers.get('Host'))
+            state["seen_accepts"].append(self.headers.get('Accept') or '')
+            if req_id is not None:
+                state["seen_ids"].append(req_id)
             sid = self.headers.get('Mcp-Session-Id')
             if method == 'initialize':
                 state["init_count"] += 1
@@ -221,7 +236,7 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
                 name = (req.get('params') or {}).get('name')
                 state["seen_sessions"].append((name, sid))
                 state["tool_hits"][name] += 1
-                if name == 'echo':
+                if name in ('echo', 'echo_two'):
                     # Nested "error" and "isError":true text inside valid result must NOT false-fail
                     return self._reply(200, {
                         'jsonrpc': '2.0', 'id': req_id,
@@ -229,6 +244,11 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
                             'content': [{'type': 'text', 'text': '{"error": "nested", "isError": true}'}],
                             'isError': False,
                         },
+                    })
+                if name == 'wrong_id':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': 'wrong-response-id',
+                        'result': {'content': [{'type': 'text', 'text': 'mismatched'}], 'isError': False},
                     })
                 if name == 'empty_obj':
                     return self._reply(200, {})
@@ -248,12 +268,14 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        # 1. Reuse session + DNSCacheManager pinning + weighted tools + JSONPath envelope assertions
+        # 1. Reuse session + DNSCacheManager pinning + weighted tools + unique IDs + response ID & JSONPath assertions
         pinned_url = f'http://mcp-pinned.invalid:{port}/mcp'
         plan = generate_mcp_jmx(
             pinned_url,
             [
                 {'name': 'echo', 'arguments': {'text': 'hi'}, 'weight': 2},
+                {'name': 'echo_two', 'arguments': {}, 'weight': 1},
+                {'name': 'wrong_id', 'arguments': {}, 'weight': 1},
                 {'name': 'empty_obj', 'arguments': {}, 'weight': 1},
                 {'name': 'fail_rpc', 'arguments': {}, 'weight': 1},
                 {'name': 'fail_tool', 'arguments': {}, 'weight': 1},
@@ -273,13 +295,20 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         by_label = {row['label']: row for row in rows}
         assert by_label['mcp:initialize']['success'] == 'true'
         assert by_label['mcp:echo']['success'] == 'true'
+        assert by_label['mcp:echo_two']['success'] == 'true'
+        assert by_label['mcp:wrong_id']['success'] == 'false'
         assert by_label['mcp:empty_obj']['success'] == 'false'
         assert by_label['mcp:fail_rpc']['success'] == 'false'
         assert by_label['mcp:fail_tool']['success'] == 'false'
         assert state["tool_hits"]['echo'] == 2
+        assert state["tool_hits"]['echo_two'] == 1
         assert state["tool_hits"]['fail_rpc'] == 1
         assert all(sid == 'jmeter-sess-1' for _, sid in state["seen_sessions"])
         assert any(h == f'mcp-pinned.invalid:{port}' for h in state["seen_hosts"])
+        # Streamable-HTTP Accept header must advertise both application/json and text/event-stream
+        assert all('application/json' in a and 'text/event-stream' in a for a in state["seen_accepts"])
+        # Every JSON-RPC request in the session must have a unique ID across initialize & all tool samplers
+        assert len(state["seen_ids"]) == len(set(state["seen_ids"]))
 
         # 2. Failed handshake (notifications/initialized 503) must skip tools/call
         state["fail_notif"] = True
@@ -290,13 +319,14 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         assert sum(state["tool_hits"].values()) == 0
         state["fail_notif"] = False
 
-        # 3. new_session_per_request creates a separate session per tool call
+        # 3. new_session_per_request creates a separate session per tool call and sends DELETE cleanup even on failure
         state["seen_sessions"].clear()
+        state["deleted_sessions"].clear()
         per_req_plan = generate_mcp_jmx(
             f'http://127.0.0.1:{port}/mcp',
             [
                 {'name': 'echo', 'arguments': {'text': 'a'}},
-                {'name': 'echo', 'arguments': {'text': 'b'}},
+                {'name': 'fail_tool', 'arguments': {}},
             ],
             concurrency=1,
             duration_seconds=0,
@@ -308,8 +338,12 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         assert script_risk.scan(per_req_plan.encode('utf-8')) == []
         per_req_dir = tmp_path / 'per_req'
         per_req_dir.mkdir()
-        run_plan(per_req_plan, per_req_dir)
-        tool_sids = [sid for name, sid in state["seen_sessions"] if name == 'echo']
+        per_req_rows = run_plan(per_req_plan, per_req_dir)
+        tool_sids = [sid for name, sid in state["seen_sessions"] if name in ('echo', 'fail_tool')]
         assert len(tool_sids) == 2 and len(set(tool_sids)) == 2
+        assert set(tool_sids).issubset(set(state["deleted_sessions"]))
+        # Best-effort cleanup tolerates 405 without failing
+        cleanup_rows = [r for r in per_req_rows if r['label'] == 'mcp:session_cleanup']
+        assert len(cleanup_rows) == 2 and all(r['success'] == 'true' for r in cleanup_rows)
     finally:
         server.shutdown()
