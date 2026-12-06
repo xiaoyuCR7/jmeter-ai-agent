@@ -678,6 +678,11 @@ class ExecutionLifecycle:
             self._runtime_target_urls.pop(execution.id, None)
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
+            execution.status = TestExecutionStatus.CANCELLED
+            execution.end_time = datetime.now()
+            execution.error_message = 'Execution lifecycle is shutting down'
+            execution.report_status = 'skipped'
+            await persist_execution(execution)
             raise RuntimeError('Execution lifecycle is shutting down')
         self._prepared.add(execution.id)
         return execution
@@ -888,11 +893,14 @@ class ExecutionLifecycle:
                     execution.report_error = str(error)
             else:
                 execution.report_status = 'skipped'
+            await persist_execution(execution)
             # Notify on the process result; postprocessing such as AI analysis can take minutes.
             await self.emit('finished', execution)
             if postprocess or self._post_run:
                 previous_report_status = execution.report_status
                 execution.report_status = 'running'
+                await persist_execution(execution)
+                # Independent steps: a failed requirement check must not cost the run its AI report.
                 steps = []
                 if postprocess:
                     steps.append(('postprocess', lambda: postprocess(execution)))
