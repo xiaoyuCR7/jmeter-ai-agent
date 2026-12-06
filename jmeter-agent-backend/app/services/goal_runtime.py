@@ -40,6 +40,8 @@ VALID_GOAL_TYPES = ("watch_plan", "watch_project")
 VALID_GOAL_STATUSES = ("active", "paused", "completed", "failed", "cancelled")
 MAX_CONSECUTIVE_FAILURES = 5
 MAX_BACKOFF_SECONDS = 3600
+MAX_PENDING_ALERTS = 20
+_DB_EXEC_PAGE_SIZE = 50
 
 
 def _iso(dt: Optional[datetime]) -> Optional[str]:
@@ -54,6 +56,48 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
         return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
     except ValueError:
         return None
+
+
+def _extract_pending_alerts(checkpoint: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return normalized list of pending alert delivery entries from a checkpoint."""
+    items: list[dict[str, Any]] = []
+    raw_list = checkpoint.get("pending_alerts")
+    if isinstance(raw_list, list):
+        for entry in raw_list:
+            if isinstance(entry, dict) and isinstance(entry.get("payload"), dict):
+                items.append(dict(entry))
+    legacy = checkpoint.get("pending_alert")
+    if isinstance(legacy, dict) and isinstance(legacy.get("payload"), dict):
+        items.append(dict(legacy))
+    return items
+
+
+def _store_pending_alerts(checkpoint: dict[str, Any], items: list[dict[str, Any]]) -> None:
+    checkpoint.pop("pending_alert", None)
+    if items:
+        checkpoint["pending_alerts"] = items[-MAX_PENDING_ALERTS:]
+    else:
+        checkpoint.pop("pending_alerts", None)
+
+
+def _public_checkpoint(raw_cp: Any) -> dict[str, Any]:
+    """Return checkpoint dict for read APIs without exposing raw queued webhook payloads."""
+    cp = dict(raw_cp or {}) if isinstance(raw_cp, dict) else {}
+    pending = _extract_pending_alerts(cp)
+    cp.pop("pending_alert", None)
+    cp.pop("pending_alerts", None)
+    if pending:
+        cp["pending_alerts_count"] = len(pending)
+        cp["pending_alerts"] = [
+            {
+                "execution_id": item.get("execution_id"),
+                "gate_status": item.get("gate_status"),
+                "delivery_id": item.get("delivery_id"),
+                "failed_destinations": list(item.get("failed_destinations") or []),
+            }
+            for item in pending
+        ]
+    return cp
 
 
 def serialize_goal(row: WatchGoalModel) -> dict[str, Any]:
@@ -73,7 +117,7 @@ def serialize_goal(row: WatchGoalModel) -> dict[str, Any]:
         "deterministic_only": bool(row.deterministic_only),
         "callback_host": row.callback_host,
         "has_callback": bool(row.callback_url_internal),
-        "checkpoint": dict(row.checkpoint_json or {}),
+        "checkpoint": _public_checkpoint(row.checkpoint_json),
         "next_run_at": _iso(row.next_run_at),
         "last_run_at": _iso(row.last_run_at),
         "last_error": row.last_error,
@@ -94,6 +138,17 @@ def serialize_run_log(row: GoalRunLogModel) -> dict[str, Any]:
         "started_at": _iso(row.started_at),
         "finished_at": _iso(row.finished_at),
     }
+
+
+def _failed_destinations_from_result(send_res: dict[str, Any]) -> list[str]:
+    """Extract per-destination failure keys, compatible with simplified test doubles."""
+    if "failed_destinations" in send_res:
+        return [str(d) for d in (send_res.get("failed_destinations") or [])]
+    attempted = int(send_res.get("attempted") or 0)
+    delivered = bool(send_res.get("delivered"))
+    if attempted > 0 and not delivered:
+        return ["callback"]
+    return []
 
 
 class GoalRuntime:
@@ -317,7 +372,7 @@ class GoalRuntime:
 
         factory = get_session_factory()
         async with factory() as session:
-            stmt = (
+            base_stmt = (
                 select(ExecutionModel)
                 .where(
                     ExecutionModel.project_id == project_id,
@@ -325,25 +380,110 @@ class GoalRuntime:
                     ExecutionModel.summary_data.is_not(None),
                 )
                 .order_by(ExecutionModel.end_time.desc(), ExecutionModel.created_at.desc(), ExecutionModel.id.desc())
-                .limit(20)
             )
             if test_plan_id:
-                stmt = stmt.where(ExecutionModel.test_plan_id == test_plan_id)
-            rows = (await session.execute(stmt)).scalars().all()
-            for row in rows:
-                sdata = row.summary_data
-                if isinstance(sdata, dict) and int(sdata.get("total_requests") or 0) > 0:
-                    ts = row.end_time or row.start_time or row.created_at or datetime.min
-                    if isinstance(ts, datetime) and ts.tzinfo is not None:
-                        ts = ts.replace(tzinfo=None)
-                    prev = candidates_by_id.get(row.id)
-                    if prev is None or ts > prev:
-                        candidates_by_id[row.id] = ts
+                base_stmt = base_stmt.where(ExecutionModel.test_plan_id == test_plan_id)
+
+            offset = 0
+            while True:
+                rows = (
+                    await session.execute(base_stmt.offset(offset).limit(_DB_EXEC_PAGE_SIZE))
+                ).scalars().all()
+                if not rows:
+                    break
+                found_usable = False
+                for row in rows:
+                    sdata = row.summary_data
+                    if isinstance(sdata, dict) and int(sdata.get("total_requests") or 0) > 0:
+                        ts = row.end_time or row.start_time or row.created_at or datetime.min
+                        if isinstance(ts, datetime) and ts.tzinfo is not None:
+                            ts = ts.replace(tzinfo=None)
+                        prev = candidates_by_id.get(row.id)
+                        if prev is None or ts > prev:
+                            candidates_by_id[row.id] = ts
+                        found_usable = True
+                        break
+                if found_usable or len(rows) < _DB_EXEC_PAGE_SIZE:
+                    break
+                offset += _DB_EXEC_PAGE_SIZE
 
         if not candidates_by_id:
             return None
         ordered = sorted(candidates_by_id.items(), key=lambda item: (item[1], item[0]), reverse=True)
         return ordered[0][0]
+
+    async def _drain_pending_alerts(
+        self,
+        *,
+        goal_id: str,
+        goal_callback: Optional[str],
+        checkpoint: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Retry queued undelivered alerts in FIFO order, reusing delivery_id & retrying only failed destinations."""
+        pending = _extract_pending_alerts(checkpoint)
+        if not pending:
+            return {
+                "attempted": 0,
+                "delivered_count": 0,
+                "remaining_count": 0,
+                "last_execution_id": None,
+                "last_gate_status": None,
+            }
+
+        remaining: list[dict[str, Any]] = []
+        delivered_count = 0
+        last_exec_id: Optional[str] = None
+        last_gate: Optional[str] = None
+
+        for item in pending:
+            payload = item.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            item_exec_id = item.get("execution_id")
+            item_gate = item.get("gate_status")
+            delivery_id = item.get("delivery_id") or uuid.uuid4().hex
+            only_dests = item.get("failed_destinations")
+            dest_filter = [str(d) for d in only_dests] if isinstance(only_dests, list) and only_dests else None
+
+            send_res = await notifications.send_goal_event(
+                "goal.alert",
+                payload,
+                callback_url=goal_callback,
+                subject_id=goal_id,
+                delivery_id=delivery_id,
+                only_destinations=dest_filter,
+            )
+            attempted = int(send_res.get("attempted") or 0)
+            failed_dests = _failed_destinations_from_result(send_res)
+            last_exec_id = item_exec_id or last_exec_id
+            last_gate = item_gate or last_gate
+
+            if attempted == 0 or not failed_dests:
+                if attempted > 0:
+                    delivered_count += 1
+                    now_done = utc_now_naive()
+                    if item_exec_id:
+                        checkpoint["last_alerted_execution_id"] = item_exec_id
+                        checkpoint["last_alert_at"] = now_done.isoformat()
+            else:
+                remaining.append(
+                    {
+                        "execution_id": item_exec_id,
+                        "gate_status": item_gate,
+                        "delivery_id": send_res.get("delivery_id") or delivery_id,
+                        "failed_destinations": failed_dests,
+                        "payload": payload,
+                    }
+                )
+
+        _store_pending_alerts(checkpoint, remaining)
+        return {
+            "attempted": len(pending),
+            "delivered_count": delivered_count,
+            "remaining_count": len(remaining),
+            "last_execution_id": last_exec_id,
+            "last_gate_status": last_gate,
+        }
 
     async def run_goal_once(self, goal_id: str, *, force: bool = False) -> dict[str, Any]:
         """Execute one strictly read-only watch cycle for ``goal_id``."""
@@ -357,10 +497,21 @@ class GoalRuntime:
                 goal = await session.get(WatchGoalModel, goal_id)
                 if goal is None:
                     raise LookupError(f"Watch goal not found: {goal_id}")
-                if not force and goal.status != "active":
+                checkpoint = dict(goal.checkpoint_json or {})
+                initial_pending = _extract_pending_alerts(checkpoint)
+
+                if goal.status == "completed":
+                    if not initial_pending:
+                        if force:
+                            raise ValueError("Cannot run a completed watch goal")
+                        return {"goal": serialize_goal(goal), "run": None, "skipped": True}
+                    # Completed goal still has undelivered alerts: allow drain-only cycle.
+                elif goal.status == "cancelled":
+                    if force:
+                        raise ValueError("Cannot run a cancelled watch goal")
                     return {"goal": serialize_goal(goal), "run": None, "skipped": True}
-                if force and goal.status in ("completed", "cancelled"):
-                    raise ValueError(f"Cannot run a {goal.status} watch goal")
+                elif not force and goal.status != "active":
+                    return {"goal": serialize_goal(goal), "run": None, "skipped": True}
 
                 # Persist running log before doing any work so crashes are recoverable.
                 run_log = GoalRunLogModel(
@@ -377,6 +528,7 @@ class GoalRuntime:
                 session.add(run_log)
                 await session.commit()
 
+                goal_status_snapshot = goal.status
                 goal_project_id = goal.project_id
                 goal_plan_id = goal.test_plan_id
                 goal_name = goal.name
@@ -384,74 +536,84 @@ class GoalRuntime:
                 goal_cooldown = int(goal.cooldown_seconds)
                 goal_deterministic = bool(goal.deterministic_only)
                 goal_callback = goal.callback_url_internal
-                checkpoint = dict(goal.checkpoint_json or {})
 
             try:
-                latest_exec_id = await self._find_latest_completed_execution_id(goal_project_id, goal_plan_id)
-                last_seen = checkpoint.get("last_seen_execution_id")
-                pending_alert = checkpoint.get("pending_alert")
-                has_pending_alert = isinstance(pending_alert, dict) and isinstance(pending_alert.get("payload"), dict)
+                # 1. Drain any previously queued undelivered alerts first (preserves E1 even if E2 arrives
+                #    and also drains alerts for completed goals without running new investigations).
+                drain_res = await self._drain_pending_alerts(
+                    goal_id=goal_id,
+                    goal_callback=goal_callback,
+                    checkpoint=checkpoint,
+                )
 
-                if not latest_exec_id or (not force and latest_exec_id == last_seen):
-                    # Retry any persisted undelivered alert without repeating investigation or incrementing runs_completed.
-                    if has_pending_alert:
-                        retry_exec_id = pending_alert.get("execution_id") or latest_exec_id
-                        retry_gate = pending_alert.get("gate_status") or checkpoint.get("last_gate_status")
-                        send_res = await notifications.send_goal_event(
-                            "goal.alert",
-                            pending_alert["payload"],
-                            callback_url=goal_callback,
-                            subject_id=goal_id,
-                        )
-                        finished = utc_now_naive()
-                        delivered = bool(send_res.get("delivered"))
-                        attempted = int(send_res.get("attempted") or 0)
-                        if delivered or attempted == 0:
-                            checkpoint.pop("pending_alert", None)
-                            if delivered and retry_exec_id:
-                                checkpoint["last_alerted_execution_id"] = retry_exec_id
-                                checkpoint["last_alert_at"] = finished.isoformat()
-                        async with factory() as session:
-                            goal = await session.get(WatchGoalModel, goal_id)
-                            run_log = await session.get(GoalRunLogModel, run_id)
-                            if run_log is not None:
-                                run_log.execution_id = retry_exec_id
-                                run_log.status = "alerted" if delivered else "alert_pending"
-                                run_log.gate_status = retry_gate
-                                run_log.summary_json = {
-                                    "alert_retry": True,
-                                    "alert_delivered": delivered,
-                                    "alert_pending": bool(attempted > 0 and not delivered),
-                                }
-                                run_log.finished_at = finished
-                            if goal is not None:
-                                goal.checkpoint_json = checkpoint
-                                goal.last_run_at = finished
-                                if goal.status == "active":
-                                    goal.next_run_at = finished + timedelta(seconds=goal_interval)
-                                goal.updated_at = finished
-                            await session.commit()
-                            if goal is not None:
-                                await session.refresh(goal)
-                            if run_log is not None:
-                                await session.refresh(run_log)
-                            return {
-                                "goal": serialize_goal(goal) if goal is not None else None,
-                                "run": serialize_run_log(run_log) if run_log is not None else None,
-                            }
-
+                if goal_status_snapshot == "completed":
                     finished = utc_now_naive()
-                    reason = "no_completed_execution" if not latest_exec_id else "no_new_completed_execution"
+                    still_pending = drain_res["remaining_count"] > 0
                     async with factory() as session:
                         goal = await session.get(WatchGoalModel, goal_id)
                         run_log = await session.get(GoalRunLogModel, run_id)
                         if run_log is not None:
-                            run_log.execution_id = latest_exec_id
-                            run_log.status = "noop"
-                            run_log.gate_status = checkpoint.get("last_gate_status")
-                            run_log.summary_json = {"reason": reason}
+                            run_log.execution_id = drain_res["last_execution_id"]
+                            run_log.status = "alert_pending" if still_pending else "alerted"
+                            run_log.gate_status = drain_res["last_gate_status"] or checkpoint.get("last_gate_status")
+                            run_log.summary_json = {
+                                "alert_retry": True,
+                                "alert_delivered": drain_res["delivered_count"] > 0 and not still_pending,
+                                "alert_pending": still_pending,
+                                "pending_remaining": drain_res["remaining_count"],
+                            }
                             run_log.finished_at = finished
                         if goal is not None:
+                            goal.checkpoint_json = checkpoint
+                            goal.last_run_at = finished
+                            goal.next_run_at = (
+                                finished + timedelta(seconds=goal_interval) if still_pending else None
+                            )
+                            goal.updated_at = finished
+                        await session.commit()
+                        if goal is not None:
+                            await session.refresh(goal)
+                        if run_log is not None:
+                            await session.refresh(run_log)
+                        return {
+                            "goal": serialize_goal(goal) if goal is not None else None,
+                            "run": serialize_run_log(run_log) if run_log is not None else None,
+                        }
+
+                latest_exec_id = await self._find_latest_completed_execution_id(goal_project_id, goal_plan_id)
+                last_seen = checkpoint.get("last_seen_execution_id")
+
+                if not latest_exec_id or (not force and latest_exec_id == last_seen):
+                    finished = utc_now_naive()
+                    if drain_res["attempted"] > 0:
+                        still_pending = drain_res["remaining_count"] > 0
+                        run_status = "alert_pending" if still_pending else "alerted"
+                        summary_payload = {
+                            "alert_retry": True,
+                            "alert_delivered": drain_res["delivered_count"] > 0 and not still_pending,
+                            "alert_pending": still_pending,
+                            "pending_remaining": drain_res["remaining_count"],
+                        }
+                        exec_ref = drain_res["last_execution_id"] or latest_exec_id
+                        gate_ref = drain_res["last_gate_status"] or checkpoint.get("last_gate_status")
+                    else:
+                        reason = "no_completed_execution" if not latest_exec_id else "no_new_completed_execution"
+                        run_status = "noop"
+                        summary_payload = {"reason": reason}
+                        exec_ref = latest_exec_id
+                        gate_ref = checkpoint.get("last_gate_status")
+
+                    async with factory() as session:
+                        goal = await session.get(WatchGoalModel, goal_id)
+                        run_log = await session.get(GoalRunLogModel, run_id)
+                        if run_log is not None:
+                            run_log.execution_id = exec_ref
+                            run_log.status = run_status
+                            run_log.gate_status = gate_ref
+                            run_log.summary_json = summary_payload
+                            run_log.finished_at = finished
+                        if goal is not None:
+                            goal.checkpoint_json = checkpoint
                             goal.last_run_at = finished
                             if goal.status == "active":
                                 goal.next_run_at = finished + timedelta(seconds=goal_interval)
@@ -505,30 +667,36 @@ class GoalRuntime:
                         "recommended_verification": report.recommended_verification,
                         "narrative": notifications._clip(report.narrative or "", notifications.CONCLUSION_LIMIT),
                     }
+                    delivery_id = uuid.uuid4().hex
                     send_res = await notifications.send_goal_event(
                         "goal.alert",
                         alert_payload,
                         callback_url=goal_callback,
                         subject_id=goal_id,
+                        delivery_id=delivery_id,
                     )
-                    alert_delivered = bool(send_res.get("delivered"))
                     attempted = int(send_res.get("attempted") or 0)
-                    if alert_delivered:
-                        checkpoint["last_alerted_execution_id"] = latest_exec_id
-                        checkpoint["last_alert_at"] = finished.isoformat()
-                        checkpoint.pop("pending_alert", None)
-                    elif attempted > 0:
-                        alert_pending = True
-                        checkpoint["pending_alert"] = {
-                            "execution_id": latest_exec_id,
-                            "gate_status": report.gate_status,
-                            "payload": alert_payload,
-                        }
-                    else:
-                        checkpoint["last_alerted_execution_id"] = latest_exec_id
-                        checkpoint["last_alert_at"] = finished.isoformat()
-                        checkpoint.pop("pending_alert", None)
+                    failed_dests = _failed_destinations_from_result(send_res)
+                    alert_delivered = attempted > 0 and len(failed_dests) == 0
 
+                    if alert_delivered or attempted == 0:
+                        checkpoint["last_alerted_execution_id"] = latest_exec_id
+                        checkpoint["last_alert_at"] = finished.isoformat()
+                    else:
+                        alert_pending = True
+                        pending_list = _extract_pending_alerts(checkpoint)
+                        pending_list.append(
+                            {
+                                "execution_id": latest_exec_id,
+                                "gate_status": report.gate_status,
+                                "delivery_id": send_res.get("delivery_id") or delivery_id,
+                                "failed_destinations": failed_dests,
+                                "payload": alert_payload,
+                            }
+                        )
+                        _store_pending_alerts(checkpoint, pending_list)
+
+                has_any_pending = bool(_extract_pending_alerts(checkpoint))
                 if should_alert:
                     run_status = "alert_pending" if alert_pending else "alerted"
                 else:
@@ -569,7 +737,10 @@ class GoalRuntime:
                             if goal.status != "completed":
                                 became_completed = True
                             goal.status = "completed"
-                            goal.next_run_at = None
+                            # Keep scheduled until queued pending alerts finish draining.
+                            goal.next_run_at = (
+                                finished + timedelta(seconds=goal_interval) if has_any_pending else None
+                            )
                         elif goal.status == "active":
                             goal.next_run_at = finished + timedelta(seconds=goal_interval)
                     await session.commit()
@@ -681,6 +852,18 @@ class GoalRuntime:
                 if goal.next_run_at is None:
                     goal.next_run_at = now
                     goal.updated_at = now
+
+            # Also ensure completed goals with undelivered pending alerts remain scheduled to drain.
+            completed_goals = (
+                await session.execute(
+                    select(WatchGoalModel).where(WatchGoalModel.status == "completed")
+                )
+            ).scalars().all()
+            for goal in completed_goals:
+                if _extract_pending_alerts(dict(goal.checkpoint_json or {})) and goal.next_run_at is None:
+                    goal.next_run_at = now
+                    goal.updated_at = now
+
             await session.commit()
             if interrupted_count:
                 logger.info(
@@ -694,19 +877,24 @@ class GoalRuntime:
             }
 
     async def tick_once(self) -> int:
-        """Process all active watch goals whose ``next_run_at`` is due."""
+        """Process all due active goals (plus completed goals still draining pending alerts)."""
         now = utc_now_naive()
         factory = get_session_factory()
         async with factory() as session:
             stmt = (
-                select(WatchGoalModel.id)
+                select(WatchGoalModel)
                 .where(
-                    WatchGoalModel.status == "active",
+                    WatchGoalModel.status.in_(("active", "completed")),
                     (WatchGoalModel.next_run_at.is_(None)) | (WatchGoalModel.next_run_at <= now),
                 )
                 .order_by(WatchGoalModel.next_run_at.asc())
             )
-            due_ids = list((await session.execute(stmt)).scalars().all())
+            rows = (await session.execute(stmt)).scalars().all()
+            due_ids = [
+                row.id
+                for row in rows
+                if row.status == "active" or bool(_extract_pending_alerts(dict(row.checkpoint_json or {})))
+            ]
 
         processed = 0
         for gid in due_ids:

@@ -372,10 +372,10 @@ async def test_goal_http_routes_headless_auth_and_zero_callback_echo(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_failed_alert_delivery_retries_without_reinvestigating(monkeypatch):
+async def test_failed_alert_delivery_retries_per_destination_reuses_delivery_id_and_drains_after_max_runs(monkeypatch):
     await init_db()
     rt = GoalRuntime()
-    monkeypatch.setattr(settings, "WEBHOOK_URL", None)
+    monkeypatch.setattr(settings, "WEBHOOK_URL", "http://127.0.0.1:9998/global")
     monkeypatch.setattr(settings, "WEBHOOK_SECRET", "retry-secret")
     monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["127.0.0.1"])
     monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", True)
@@ -385,6 +385,7 @@ async def test_failed_alert_delivery_retries_without_reinvestigating(monkeypatch
         project_id="goal-proj-retry",
         name="Retry Alert Watch",
         interval_seconds=60,
+        max_runs=1,
         callback_url="http://127.0.0.1:9999/hook",
     )
     gid = goal["id"]
@@ -409,36 +410,68 @@ async def test_failed_alert_delivery_retries_without_reinvestigating(monkeypatch
 
     monkeypatch.setattr(WatchdogAgent, "investigate", fake_investigate)
 
-    # First delivery fails (e.g. 503 exhausted)
     from app.services import notifications as notif_mod
 
-    deliver_results = [
-        {"delivered": False, "attempted": 1, "succeeded": 0},
-        {"delivered": True, "attempted": 1, "succeeded": 1},
-    ]
-    send_calls: list[str] = []
+    # Attempt 1: global succeeds, callback fails -> pending_alerts retains ONLY 'callback'
+    # Attempt 2: goal.completed fires
+    # Attempt 3: drain retries ONLY 'callback' with the exact same delivery_id and succeeds
+    recorded_calls: list[dict] = []
 
     async def fake_send_goal_event(event_type, payload, **kwargs):
-        send_calls.append(event_type)
-        return deliver_results.pop(0)
+        recorded_calls.append(
+            {
+                "event": event_type,
+                "delivery_id": kwargs.get("delivery_id"),
+                "only_destinations": kwargs.get("only_destinations"),
+            }
+        )
+        if event_type == "goal.alert" and len([c for c in recorded_calls if c["event"] == "goal.alert"]) == 1:
+            return {
+                "delivered": False,
+                "attempted": 2,
+                "succeeded": 1,
+                "delivery_id": kwargs.get("delivery_id"),
+                "succeeded_destinations": ["global"],
+                "failed_destinations": ["callback"],
+            }
+        return {
+            "delivered": True,
+            "attempted": 1,
+            "succeeded": 1,
+            "delivery_id": kwargs.get("delivery_id"),
+            "succeeded_destinations": list(kwargs.get("only_destinations") or ["global", "callback"]),
+            "failed_destinations": [],
+        }
 
     monkeypatch.setattr(notif_mod, "send_goal_event", fake_send_goal_event)
 
+    # First run hits max_runs=1 -> status='completed', yet keeps next_run_at so pending alert can drain
     res1 = await rt.run_goal_once(gid, force=False)
     assert res1["run"]["status"] == "alert_pending"
+    assert res1["goal"]["status"] == "completed"
     assert res1["goal"]["runs_completed"] == 1
-    assert "pending_alert" in res1["goal"]["checkpoint"]
+    assert res1["goal"]["next_run_at"] is not None
+    cp1 = res1["goal"]["checkpoint"]
+    assert cp1["pending_alerts_count"] == 1
+    assert cp1["pending_alerts"][0]["failed_destinations"] == ["callback"]
+    # Raw outbound payload is never exposed in serialized checkpoint
+    assert "payload" not in cp1["pending_alerts"][0]
     assert investigate_calls == 1
 
-    # Next scheduled tick retries pending alert without re-running WatchdogAgent or incrementing runs_completed
+    # Drain cycle on completed goal retries ONLY 'callback' with identical delivery_id, no re-investigation
     res2 = await rt.run_goal_once(gid, force=False)
     assert res2["run"]["status"] == "alerted"
     assert res2["run"]["summary"]["alert_retry"] is True
+    assert res2["goal"]["status"] == "completed"
     assert res2["goal"]["runs_completed"] == 1
-    assert "pending_alert" not in res2["goal"]["checkpoint"]
+    assert res2["goal"]["next_run_at"] is None
+    assert "pending_alerts" not in res2["goal"]["checkpoint"]
     assert investigate_calls == 1
-    assert send_calls == ["goal.alert", "goal.alert"]
-    await rt.update_status(gid, "cancel")
+
+    alert_calls = [c for c in recorded_calls if c["event"] == "goal.alert"]
+    assert len(alert_calls) == 2
+    assert alert_calls[0]["delivery_id"] == alert_calls[1]["delivery_id"]
+    assert alert_calls[1]["only_destinations"] == ["callback"]
 
 
 @pytest.mark.asyncio
