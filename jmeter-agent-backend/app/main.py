@@ -32,6 +32,7 @@ from app.services import experiments, notifications, post_run, report_retention
 from app.services.ai.adapters.factory import AIAdapterFactory
 from app.services.ai.memory import fact_ledger, hypothesis_ledger
 from app.services.execution_lifecycle import execution_lifecycle
+from app.services.goal_runtime import goal_runtime
 from app.services.jmeter import resource_monitor
 from app.services.storage import store
 
@@ -80,6 +81,9 @@ async def lifespan(app: FastAPI):
         await execution_lifecycle.recover_abandoned()
         await post_run.recover_interrupted()
         await asyncio.to_thread(experiments.recover_searches)
+        await goal_runtime.recover_interrupted()
+        goal_runtime.start()
+        cleanup.push_async_callback(goal_runtime.stop)
         # Older runs join project history in the background; reading their plans can take a while.
         backfill = asyncio.create_task(post_run.backfill_memory())
 
