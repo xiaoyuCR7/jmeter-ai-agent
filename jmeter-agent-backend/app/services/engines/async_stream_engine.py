@@ -63,15 +63,28 @@ _ALLOWED_ANTHROPIC_ERROR_TYPES = frozenset({
     "overloaded_error",
 })
 
+_ALLOWED_FINISH_REASONS = frozenset({
+    "stop",
+    "length",
+    "content_filter",
+    "tool_calls",
+    "function_call",
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+    "tool_use",
+    "pause_turn",
+    "refusal",
+})
+
 
 def _bound_finish_reason(raw: Any) -> Optional[str]:
     if not isinstance(raw, str):
         return None
-    cleaned = raw.strip()
+    cleaned = raw.strip().lower()
     if not cleaned:
         return None
-    safe = "".join(ch for ch in cleaned[:64] if ch.isalnum() or ch in ("_", "-", "."))
-    return safe or None
+    return cleaned if cleaned in _ALLOWED_FINISH_REASONS else "other"
 
 
 def sanitize_target_url(url: str) -> str:
@@ -274,7 +287,7 @@ async def _iter_bounded_sse_lines(
 
     buf = bytearray()
     skip_next_lf = False
-    chunk_iter = resp.aiter_raw(chunk_size=32768)
+    chunk_iter = resp.aiter_raw()
 
     def _extract_lines():
         nonlocal skip_next_lf
@@ -424,7 +437,14 @@ class AsyncStreamEngine:
 
         raw_target_url = str(runtime_target_url or spec.get("target_url") or "")
         target_url, pinned_ips = await asyncio.to_thread(resolve_and_validate_stream_target_url, raw_target_url)
-        target_host = (httpx.URL(target_url).raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
+        httpx_url = httpx.URL(target_url)
+        if httpx_url.scheme.lower() == "http" and (bool(runtime_headers) or bool(httpx_url.query)):
+            if not (pinned_ips and all(ipaddress.ip_address(ip).is_loopback for ip in pinned_ips)):
+                raise ValueError(
+                    "Refusing to transmit credentials, custom headers, or URL query parameters "
+                    "over plain HTTP to a non-loopback address; use HTTPS"
+                )
+        target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
         sanitized_url = sanitize_target_url(target_url)
 
         concurrency = max(1, min(int(spec.get("concurrency") or 1), MAX_WORKLOAD_CONCURRENCY))
