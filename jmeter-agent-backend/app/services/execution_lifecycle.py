@@ -222,8 +222,9 @@ class ExecutionLifecycle:
                 continue
             execution = (store.get_execution(light.id) or light).model_copy(deep=True)
             stopped = await asyncio.to_thread(stop_recorded_process, execution.report_dir)
-            # The run never masked the secrets its copy of the plan carried.
-            await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+            # The run never masked the secrets its copy of the plan carried (JMeter XML only).
+            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
             execution.status = TestExecutionStatus.FAILED
             execution.end_time = datetime.now()
             execution.error_message = tr('后端在这次运行结束前停止了，运行被中断',
@@ -893,13 +894,14 @@ class ExecutionLifecycle:
                     execution.report_error = str(error)
             else:
                 execution.report_status = 'skipped'
+            has_postprocess = bool(postprocess or self._post_run)
+            previous_report_status = execution.report_status
+            if has_postprocess:
+                execution.report_status = 'running'
             await persist_execution(execution)
             # Notify on the process result; postprocessing such as AI analysis can take minutes.
             await self.emit('finished', execution)
-            if postprocess or self._post_run:
-                previous_report_status = execution.report_status
-                execution.report_status = 'running'
-                await persist_execution(execution)
+            if has_postprocess:
                 # Independent steps: a failed requirement check must not cost the run its AI report.
                 steps = []
                 if postprocess:
