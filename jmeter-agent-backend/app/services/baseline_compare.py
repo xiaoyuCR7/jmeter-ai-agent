@@ -152,7 +152,9 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
 
 _METRIC_TITLES = {'avg_response_time': '平均响应时间', 'p95_response_time': 'P95', 'p99_response_time': 'P99',
                   'max_response_time': '最大响应时间', 'min_response_time': '最小响应时间',
-                  'error_rate': '错误率', 'throughput': '吞吐量'}
+                  'error_rate': '错误率', 'throughput': '吞吐量',
+                  'ttft_p95_ms': 'TTFT P95', 'tokens_per_sec': 'Token 吞吐',
+                  'stream_interruption_rate': '流中断率'}
 
 
 def _format_one(title: str, comparison: dict) -> list[str]:

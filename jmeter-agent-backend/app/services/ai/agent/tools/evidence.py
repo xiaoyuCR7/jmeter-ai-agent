@@ -83,6 +83,14 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
             'p95_response_time': 'p95',
             'p99_response_time': 'p99',
             'count': 'total_requests',
+            'ttft_p50_ms': 'ttft_p50',
+            'ttft_p90_ms': 'ttft_p90',
+            'ttft_p95_ms': 'ttft_p95',
+            'ttft_p99_ms': 'ttft_p99',
+            'ttft_avg_ms': 'ttft_avg',
+            'ttft_max_ms': 'ttft_max',
+            'tpot_avg_ms': 'tpot_avg',
+            'tpot_p95_ms': 'tpot_p95',
         }
         try:
             from app.services import baseline_compare
@@ -120,6 +128,31 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                     for raw_m, val in metrics.items():
                         if isinstance(raw_m, str) and isinstance(val, (int, float)):
                             _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
+                sm_obj = getattr(summary_obj, 'streaming_metrics', None)
+                if sm_obj is not None:
+                    for lbl, metrics in (getattr(sm_obj, 'per_label', None) or {}).items():
+                        if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
+                            continue
+                        lbl_bucket = target['labels'].setdefault(lbl, {})
+                        for raw_m, val in metrics.items():
+                            if isinstance(raw_m, str) and isinstance(val, (int, float)):
+                                _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
+                    sm_overall = (
+                        ('ttft_avg_ms', 'ttft_avg'),
+                        ('ttft_max_ms', 'ttft_max'),
+                        ('tpot_avg_ms', 'tpot_avg'),
+                        ('tpot_p95_ms', 'tpot_p95'),
+                        ('tokens_per_sec', 'tokens_per_sec'),
+                        ('per_stream_tokens_per_sec_avg', 'tokens_per_sec'),
+                        ('stream_interruption_rate', 'stream_interruption_rate'),
+                    )
+                    for attr, m_key in sm_overall:
+                        val = getattr(sm_obj, attr, None)
+                        if isinstance(val, (int, float)):
+                            _add_val(target['overall'], m_key, float(val))
+                    for p_key, p_val in (getattr(sm_obj, 'ttft_percentiles', None) or {}).items():
+                        if isinstance(p_key, str) and isinstance(p_val, (int, float)):
+                            _add_val(target['overall'], f'ttft_{p_key}', float(p_val))
 
             evidence = await build_evidence(execution, execution.summary)
             for item in evidence.requirements.items:
@@ -244,7 +277,8 @@ _REQUIREMENTS_SCHEMA = {
             'transaction': {'type': ['string', 'null'],
                             'description': 'For scope=transaction: endpoint such as "POST /api/order", or sampler label'},
             'metric': {'type': 'string', 'enum': ['avg_response_time', 'p90', 'p95', 'p99', 'max_response_time',
-                                                  'error_rate', 'throughput']},
+                                                  'error_rate', 'throughput', 'ttft_avg', 'ttft_p95', 'ttft_p99',
+                                                  'tpot_avg', 'tokens_per_sec', 'stream_interruption_rate']},
             'operator': {'type': 'string', 'enum': ['lte', 'lt', 'gte', 'gt']},
             'value': {'type': 'number', 'description': 'ms for times, % for error_rate, TPS for throughput'},
             'source': {'type': 'string', 'description': 'Exact clause quoted from the document'},

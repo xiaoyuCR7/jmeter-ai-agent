@@ -17,6 +17,7 @@ from app.core.errors import ServiceError
 
 from app.services.ai.memory.storage import MemoryDatabase
 from app.models.schemas import FactSheet, DetailedTestSummary
+from app.services.engines.base import STREAM_METRICS_FILE
 from app.services.jmeter.report_parser import ReportParser
 from app.services.ai.memory.read_errors import ledger_read_boundary
 
@@ -120,6 +121,7 @@ class FactLedger(MemoryDatabase):
             timeline_segments=summary.timeline_segments,
             error_details=summary.error_details,
             performance_trend=summary.performance_trend,
+            streaming_metrics=summary.streaming_metrics,
             raw_summary=summary,
         )
 
@@ -149,6 +151,17 @@ class FactLedger(MemoryDatabase):
         if jtl_path and (not jtl_hash or (expected_hash and expected_hash != jtl_hash)):
             logger.error('Refusing fact save: source JTL changed or is unavailable')
             return False
+        expected_stream_hash = (
+            fact.streaming_metrics.stream_metrics_sha256
+            if fact.streaming_metrics and fact.streaming_metrics.stream_metrics_sha256
+            else ""
+        )
+        if jtl_path and expected_stream_hash:
+            sidecar_path = os.path.join(os.path.dirname(jtl_path), STREAM_METRICS_FILE)
+            sidecar_hash = await asyncio.to_thread(self._jtl_hash, sidecar_path)
+            if not sidecar_hash or sidecar_hash != expected_stream_hash:
+                logger.error('Refusing fact save: source stream_metrics.jsonl changed or is unavailable')
+                return False
         values['jtl_hash'] = jtl_hash
 
         async with self._get_lock():
@@ -258,6 +271,12 @@ class FactLedger(MemoryDatabase):
                 # Legacy rows stored a 16-character SHA256 prefix; retain compatibility.
                 if not digest or not digest.startswith(row[1]):
                     logger.warning('Skipping fact %s: JTL hash mismatch or file unavailable', fact.execution_id)
+                    return None
+            if fact.jtl_path and fact.streaming_metrics and fact.streaming_metrics.stream_metrics_sha256:
+                sidecar_path = os.path.join(os.path.dirname(fact.jtl_path), STREAM_METRICS_FILE)
+                sidecar_digest = await asyncio.to_thread(self._jtl_hash, sidecar_path)
+                if not sidecar_digest or sidecar_digest != fact.streaming_metrics.stream_metrics_sha256:
+                    logger.warning('Skipping fact %s: stream_metrics.jsonl hash mismatch or unavailable', fact.execution_id)
                     return None
             return fact
         except (ValueError, TypeError, OSError) as error:
