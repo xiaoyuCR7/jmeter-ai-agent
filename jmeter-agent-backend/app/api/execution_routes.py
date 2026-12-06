@@ -156,6 +156,64 @@ async def get_execution_junit(execution_id: str):
     return Response(content, media_type="application/xml")
 
 
+@router.get("/executions/{execution_id}/pr-comment")
+async def get_execution_pr_comment(
+    execution_id: str,
+    test_plan_id: Optional[str] = Query(None, description="Optional test plan ID override for idempotent PR marker"),
+):
+    """生成用于 GitHub PR 评论区的幂等性能门禁报告（含基线对比、需求结论、Git 归因与 FactValidator 核验）"""
+    from app.core.ids import validate_id
+    from app.services import pr_reporter
+    from app.services.confirmations import confirmations
+
+    try:
+        validate_id(execution_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    exe = store.get_execution(execution_id)
+    if exe is None:
+        raise HTTPException(status_code=404, detail=f"Execution not found: {execution_id}")
+    if not exe.summary or not exe.summary.total_requests:
+        raise HTTPException(status_code=409, detail="Execution has no usable parsed report yet")
+
+    pending_tickets: list[dict] = []
+    exec_project_id = (exe.project_id or '').strip()
+    if exec_project_id:
+        try:
+            all_pending = await confirmations.list_tickets(status="pending")
+            for tk in all_pending:
+                args = tk.get("arguments") if isinstance(tk.get("arguments"), dict) else {}
+                tk_pid = str(args.get("project_id") or "").strip()
+                if not tk_pid:
+                    plan_id = args.get("plan_id") or args.get("test_plan_id")
+                    if isinstance(plan_id, str) and plan_id.strip():
+                        plan_obj = store.get_test_plan(plan_id.strip())
+                        if plan_obj and plan_obj.project_id:
+                            tk_pid = str(plan_obj.project_id).strip()
+                if not tk_pid and isinstance(args.get("jmx_path"), str) and args["jmx_path"].strip():
+                    for p in store.test_plans.values():
+                        if p.jmx_path == args["jmx_path"].strip() and p.project_id:
+                            tk_pid = str(p.project_id).strip()
+                            break
+                if tk_pid and tk_pid == exec_project_id:
+                    pending_tickets.append(tk)
+        except Exception:
+            pending_tickets = []
+    try:
+        return await pr_reporter.build_pr_comment(
+            execution_id,
+            test_plan_id=test_plan_id,
+            pending_tickets=pending_tickets,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if 'parsed report' in msg.lower() else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+
+
 LIVE_PUSH_SECONDS = 2.0   # How often the stream looks for something new to send.
 LIVE_KEEPALIVE_SECONDS = 15.0
 

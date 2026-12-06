@@ -18,6 +18,7 @@ SESSION_PATH = '/api/v1/session'
 _PROTECTED = re.compile(r'/(api|ws|reports)(/|$)')
 _HEADLESS_MCP_PATH = re.compile(r'^/api/v1/mcp(/|$)')
 _HEADLESS_READONLY_APPROVAL_PATHS = {'/api/v1/approvals', '/api/v1/confirmations'}
+_HEADLESS_READONLY_PR_COMMENT_PATH = re.compile(r'^/api/v1/executions/[^/]+/pr-comment/?$')
 _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 # The rendered dashboard: metrics and labels only, reached by run ID. Its sandbox gives it an opaque
 # origin, so the browser leaves the same-site cookie off the page's own scripts and styles.
@@ -110,12 +111,14 @@ class LocalAccessMiddleware:
                                        code='local_access_required')
                 if not is_local:
                     is_mcp_route = bool(_HEADLESS_MCP_PATH.match(path))
+                    is_http_get = scope.get('type') == 'http' and scope.get('method', 'GET') == 'GET'
                     is_readonly_approval_list = (
-                        scope.get('type') == 'http'
-                        and scope.get('method', 'GET') == 'GET'
-                        and path.rstrip('/') in _HEADLESS_READONLY_APPROVAL_PATHS
+                        is_http_get and path.rstrip('/') in _HEADLESS_READONLY_APPROVAL_PATHS
                     )
-                    if not (is_mcp_route or is_readonly_approval_list) and not local_access.is_approval_authorized(scope):
+                    is_readonly_pr_comment = (
+                        is_http_get and bool(_HEADLESS_READONLY_PR_COMMENT_PATH.match(path))
+                    )
+                    if not (is_mcp_route or is_readonly_approval_list or is_readonly_pr_comment) and not local_access.is_approval_authorized(scope):
                         return await _deny(
                             scope, receive, send, 403,
                             'Privileged approval token required for non-MCP endpoints',
