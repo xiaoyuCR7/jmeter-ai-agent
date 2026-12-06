@@ -369,7 +369,7 @@ def _add_mcp_handshake(
         },
         sampler_index=sampler_index,
     )
-    init_tree = _add_jsonrpc_sampler(parent_tree, testname="mcp:initialize", path=path, body_json=init_body)
+    init_tree = _add_jsonrpc_sampler(parent_tree, testname="mcp-lifecycle:initialize", path=path, body_json=init_body)
     _add_response_assertion(
         init_tree,
         testname="MCP Initialize HTTP 2xx",
@@ -449,7 +449,7 @@ def _add_mcp_handshake(
     )
     notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, ensure_ascii=False)
     notif_tree = _add_jsonrpc_sampler(
-        if_init_ok_tree, testname="mcp:notifications/initialized", path=path, body_json=notif_body
+        if_init_ok_tree, testname="mcp-lifecycle:notifications/initialized", path=path, body_json=notif_body
     )
     _add_header_manager(
         notif_tree,
@@ -489,7 +489,7 @@ def _add_mcp_session_cleanup(parent_tree: ET.Element, *, path: str) -> None:
     )
     del_tree = _add_delete_sampler(
         cleanup_if_tree,
-        testname="mcp:session_cleanup",
+        testname="mcp-lifecycle:session_cleanup",
         path=path,
         connect_timeout_ms=2000,
         response_timeout_ms=2000,

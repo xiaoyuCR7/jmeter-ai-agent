@@ -612,9 +612,9 @@ def _latency_stats(parser, histogram: Counter, total: int, seconds: float) -> di
 
 
 _MCP_MAINTENANCE_LABELS = frozenset({
-    "mcp:initialize",
-    "mcp:notifications/initialized",
-    "mcp:session_cleanup",
+    "mcp-lifecycle:initialize",
+    "mcp-lifecycle:notifications/initialized",
+    "mcp-lifecycle:session_cleanup",
 })
 
 
