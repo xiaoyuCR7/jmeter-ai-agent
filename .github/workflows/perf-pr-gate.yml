@@ -1,0 +1,229 @@
+name: Performance PR Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_plan_id:
+        description: 'Registered JMeter test plan ID (or .jmx path) on the remote headless backend'
+        required: true
+        type: string
+      pr_number:
+        description: 'Pull request number to comment on'
+        required: false
+        type: string
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  perf-gate:
+    name: Headless Performance Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'perf-test'))
+    steps:
+      - name: Check remote backend secrets
+        id: check_secrets
+        env:
+          JMETER_AGENT_URL: ${{ secrets.JMETER_AGENT_URL }}
+          JMETER_AGENT_MCP_TOKEN: ${{ secrets.JMETER_AGENT_MCP_TOKEN }}
+        run: |
+          if [ -z "$JMETER_AGENT_URL" ] || [ -z "$JMETER_AGENT_MCP_TOKEN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::JMETER_AGENT_URL or JMETER_AGENT_MCP_TOKEN is not configured; skipping remote performance gate."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger remote performance execution and collect PR comment
+        id: perf
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          JMETER_AGENT_URL: ${{ secrets.JMETER_AGENT_URL }}
+          JMETER_AGENT_MCP_TOKEN: ${{ secrets.JMETER_AGENT_MCP_TOKEN }}
+          TEST_PLAN_ID: ${{ inputs.test_plan_id || vars.JMETER_PERF_PLAN_ID }}
+          REPO_SLUG: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number || '' }}
+        run: |
+          python3 - << 'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          base_url = os.environ['JMETER_AGENT_URL'].rstrip('/')
+          token = os.environ['JMETER_AGENT_MCP_TOKEN']
+          plan_ref = os.environ.get('TEST_PLAN_ID', '').strip()
+          if not plan_ref:
+              print('::error::TEST_PLAN_ID / vars.JMETER_PERF_PLAN_ID is required.')
+              sys.exit(1)
+
+          rpc_id = 0
+
+          def http_json(method, path, payload=None):
+              data = json.dumps(payload).encode('utf-8') if payload is not None else None
+              req = urllib.request.Request(
+                  f'{base_url}{path}',
+                  data=data,
+                  method=method,
+                  headers={
+                      'Authorization': f'Bearer {token}',
+                      'Content-Type': 'application/json',
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode('utf-8'))
+
+          def mcp_call(method, params=None):
+              global rpc_id
+              rpc_id += 1
+              body = {'jsonrpc': '2.0', 'id': rpc_id, 'method': method}
+              if params is not None:
+                  body['params'] = params
+              resp = http_json('POST', '/api/v1/mcp', body)
+              if 'error' in resp:
+                  print(f"::error::MCP {method} failed: {resp['error']}")
+                  sys.exit(1)
+              return resp.get('result', {})
+
+          def mcp_tool(name, arguments):
+              result = mcp_call('tools/call', {'name': name, 'arguments': arguments})
+              text = ''
+              contents = result.get('content') or []
+              if contents and isinstance(contents[0], dict):
+                  text = contents[0].get('text', '')
+              try:
+                  parsed = json.loads(text) if text else {}
+              except json.JSONDecodeError:
+                  parsed = {'raw': text}
+              return bool(result.get('isError')), parsed
+
+          # 1. MCP handshake
+          mcp_call('initialize', {
+              'protocolVersion': '2025-06-18',
+              'capabilities': {},
+              'clientInfo': {'name': 'github-perf-pr-gate', 'version': '1.0'},
+          })
+
+          # 2. Resolve test_plan_id -> jmx_path (or accept a .jmx path directly)
+          jmx_path = plan_ref if plan_ref.lower().endswith('.jmx') else ''
+          resolved_plan_id = '' if jmx_path else plan_ref
+          if not jmx_path:
+              res = mcp_call('resources/read', {'uri': 'resource://test-plans'})
+              contents = res.get('contents') or []
+              raw_plans = contents[0].get('text', '{}') if contents else '{}'
+              plans_data = json.loads(raw_plans)
+              plans = plans_data.get('test_plans', []) if isinstance(plans_data, dict) else []
+              match = next((p for p in plans if p.get('id') == plan_ref), None)
+              if not match or not match.get('jmx_path'):
+                  print(f'::error::Test plan not found via MCP resource://test-plans: {plan_ref}')
+                  sys.exit(1)
+              jmx_path = match['jmx_path']
+
+          # 3. Build optional Git attribution metadata
+          git_context = {}
+          if os.environ.get('REPO_SLUG', '').strip():
+              git_context['repo_slug'] = os.environ['REPO_SLUG'].strip()
+          if os.environ.get('HEAD_REF', '').strip():
+              git_context['branch'] = os.environ['HEAD_REF'].strip()
+          if os.environ.get('HEAD_SHA', '').strip():
+              git_context['git_sha'] = os.environ['HEAD_SHA'].strip()
+          if os.environ.get('BASE_SHA', '').strip():
+              git_context['base_sha'] = os.environ['BASE_SHA'].strip()
+          pr_raw = os.environ.get('PR_NUMBER', '').strip()
+          if pr_raw.isdigit():
+              git_context['pr_number'] = int(pr_raw)
+
+          # 4. Trigger execution via MCP execute_test
+          exec_args = {'jmx_path': jmx_path}
+          if git_context:
+              exec_args['git_context'] = git_context
+          is_error, start_data = mcp_tool('execute_test', exec_args)
+          if is_error or 'error' in start_data or not start_data.get('execution_id'):
+              nested = start_data.get('data') if isinstance(start_data, dict) else None
+              if isinstance(nested, dict) and nested.get('status') == 'approval_required':
+                  print(f"::error::Approval required (ticket_id={nested.get('ticket_id')}): {nested.get('reason')}")
+              else:
+                  print(f'::error::Failed to start remote JMeter execution: {start_data}')
+              sys.exit(1)
+
+          exec_id = start_data['execution_id']
+          resolved_plan_id = resolved_plan_id or str(start_data.get('test_plan_id') or '')
+          print(f'Started execution: {exec_id}')
+
+          # 5. Poll at measured intervals until terminal and report parsing settles
+          deadline = time.time() + 1800
+          while True:
+              if time.time() > deadline:
+                  print('::error::Timed out waiting for remote JMeter execution.')
+                  sys.exit(1)
+              time.sleep(15)
+              poll_err, status_data = mcp_tool('get_execution_status', {'execution_id': exec_id})
+              if poll_err or 'error' in status_data:
+                  print(f'::error::Failed to poll execution {exec_id}: {status_data}')
+                  sys.exit(1)
+              status = status_data.get('status', 'pending')
+              report_status = status_data.get('report_status')
+              if status in ('failed', 'cancelled'):
+                  break
+              if status == 'completed' and report_status not in ('pending', 'running'):
+                  break
+
+          # 6. Fetch deterministic PR comment payload
+          query = f'?test_plan_id={urllib.parse.quote(resolved_plan_id)}' if resolved_plan_id else ''
+          report = http_json('GET', f'/api/v1/executions/{urllib.parse.quote(exec_id)}/pr-comment{query}')
+          with open('/tmp/pr_comment.md', 'w', encoding='utf-8') as f:
+              f.write(report['markdown'])
+
+          def clean_out(val):
+              return str(val or '').replace('\r', '').replace('\n', '')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"marker={clean_out(report.get('marker'))}\n")
+              out.write(f"gate_status={clean_out(report.get('gate_status'))}\n")
+              out.write(f"execution_id={clean_out(exec_id)}\n")
+          PY
+
+      - name: Upsert idempotent PR comment
+        if: >
+          steps.check_secrets.outputs.configured == 'true' &&
+          format('{0}', inputs.pr_number || github.event.pull_request.number || '') != ''
+        uses: actions/github-script@v7
+        env:
+          PR_MARKER: ${{ steps.perf.outputs.marker }}
+          PR_NUM: ${{ inputs.pr_number || github.event.pull_request.number }}
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('/tmp/pr_comment.md', 'utf8');
+            const marker = process.env.PR_MARKER;
+            const issue_number = Number(process.env.PR_NUM);
+            if (!Number.isInteger(issue_number) || issue_number <= 0) {
+              core.info(`Skipping PR comment: invalid issue number (${process.env.PR_NUM})`);
+              return;
+            }
+            const { owner, repo } = context.repo;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = marker ? comments.find((c) => c.body && c.body.includes(marker)) : undefined;
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Enforce Performance Gate
+        if: steps.check_secrets.outputs.configured == 'true' && steps.perf.outputs.gate_status != 'pass'
+        run: |
+          echo "::error::Performance gate did not pass (status=${{ steps.perf.outputs.gate_status }}) for execution ${{ steps.perf.outputs.execution_id }}."
+          exit 1
