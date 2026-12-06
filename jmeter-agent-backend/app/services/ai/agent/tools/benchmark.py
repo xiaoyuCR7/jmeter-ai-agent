@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from app.services.ai.agent.tool_registry import Tool
+from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_API_KEY_ENV_PREFIX = "BENCH_"
 
 
 def _resolve_runtime_headers(
@@ -28,8 +34,10 @@ def _resolve_runtime_headers(
     resolved_key = (api_key or "").strip()
     if not resolved_key and api_key_env:
         env_name = str(api_key_env).strip()
-        if not env_name.replace("_", "").isalnum():
-            raise ValueError(f"Invalid api_key_env variable name: {env_name!r}")
+        if not env_name.startswith(_API_KEY_ENV_PREFIX) or not env_name.replace("_", "").isalnum():
+            raise ValueError(
+                f"api_key_env must start with '{_API_KEY_ENV_PREFIX}' and contain only alphanumeric/underscore characters"
+            )
         resolved_key = (os.environ.get(env_name) or "").strip()
         if not resolved_key:
             raise ValueError(f"Environment variable '{env_name}' is not set or empty")
@@ -77,12 +85,11 @@ async def run_llm_benchmark(
         raise ValueError("protocol must be 'openai_sse' or 'anthropic_sse'")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty string")
-    if isinstance(concurrency, bool) or int(concurrency) < 1:
-        raise ValueError("concurrency must be >= 1")
+    if isinstance(concurrency, bool) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
+        raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
     if isinstance(duration_seconds, bool) or float(duration_seconds) <= 0:
         raise ValueError("duration_seconds must be > 0")
 
-    import asyncio
     validated_url = await asyncio.to_thread(validate_stream_target_url, target_url)
     runtime_headers = _resolve_runtime_headers(
         protocol=proto,
@@ -90,6 +97,12 @@ async def run_llm_benchmark(
         api_key_env=api_key_env,
         headers=headers,
     )
+
+    parts = urlsplit(validated_url)
+    host_low = (parts.hostname or "").strip().lower().rstrip(".")
+    is_loopback = host_low in _LOOPBACK_HOSTS or host_low.endswith(".localhost")
+    if runtime_headers and parts.scheme.lower() == "http" and not is_loopback:
+        raise ValueError("Refusing to transmit benchmark credentials or custom headers over plain HTTP to a non-loopback host; use HTTPS")
 
     clean_prompts = [str(p) for p in (prompts or ["Reply with a concise greeting."]) if str(p).strip()]
     if not clean_prompts:
@@ -116,6 +129,7 @@ async def run_llm_benchmark(
         engine="async_stream",
         project_id=project_id or "default",
         runtime_headers=runtime_headers,
+        runtime_target_url=validated_url,
         expected_env_fingerprint=shown.get("env_fingerprint"),
         callback_url=callback_url,
         callback_tag=callback_tag,
@@ -149,14 +163,14 @@ benchmark_tools = [
                 "model": {"type": "string", "description": "Model identifier sent in the request payload"},
                 "protocol": {"type": "string", "enum": ["openai_sse", "anthropic_sse"], "default": "openai_sse"},
                 "prompts": {"type": "array", "items": {"type": "string"}, "description": "List of prompts cycled across virtual users"},
-                "concurrency": {"type": "integer", "minimum": 1, "default": 2},
+                "concurrency": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_CONCURRENCY, "default": 2},
                 "duration_seconds": {"type": "integer", "minimum": 1, "default": 30, "description": "Required finite duration bound in seconds"},
                 "ramp_up_seconds": {"type": "integer", "minimum": 0, "default": 0},
                 "max_tokens": {"type": "integer", "minimum": 1, "default": 128},
                 "first_token_timeout_seconds": {"type": "number", "minimum": 0.5, "default": 15},
                 "request_timeout_seconds": {"type": "number", "minimum": 1, "default": 60},
                 "api_key": {"type": "string", "description": "Optional API key (kept in memory only, redacted in approval tickets)"},
-                "api_key_env": {"type": "string", "description": "Preferred: environment variable name holding the API key (e.g. BENCH_LLM_API_KEY)"},
+                "api_key_env": {"type": "string", "description": "Preferred: BENCH_* environment variable name holding the API key (e.g. BENCH_LLM_API_KEY)"},
                 "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional extra HTTP headers (kept in memory only)"},
                 "project_id": {"type": "string", "default": "default"},
                 "callback_url": {"type": "string", "description": "Optional HTTPS webhook URL (must match WEBHOOK_ALLOWED_HOSTS)"},

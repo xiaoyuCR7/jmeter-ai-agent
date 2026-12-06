@@ -38,6 +38,7 @@ class PolicyConfig(BaseModel):
             "run_mcp_benchmark",
         ]
     )
+    allowed_api_key_envs: list[str] = Field(default_factory=list)
     require_script_approval: bool = True
     ticket_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
 
@@ -53,6 +54,7 @@ class _PlanContext:
     has_scripts: bool = False
     is_production_env: bool = False
     env_name: str | None = None
+    api_key_env: str | None = None
 
 
 def _normalize_host(raw: str) -> str | None:
@@ -337,6 +339,8 @@ def _inspect_plan_context(
         except ValueError:
             pass
 
+    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
+        project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     _, active_env = active_environment(project)
 
@@ -433,12 +437,14 @@ def _inspect_plan_context(
             ctx.has_unbounded_duration = True
         else:
             ctx.duration_seconds = int(raw_dur)
-        raw_conc = arguments.get("concurrency")
-        if raw_conc is not None:
-            if isinstance(raw_conc, bool) or not isinstance(raw_conc, (int, float)) or raw_conc <= 0:
-                ctx.has_unresolved_threads = True
-            else:
-                ctx.threads = int(raw_conc)
+        raw_conc = arguments.get("concurrency", 2)
+        if isinstance(raw_conc, bool) or not isinstance(raw_conc, (int, float)) or raw_conc <= 0:
+            ctx.has_unresolved_threads = True
+        else:
+            ctx.threads = int(raw_conc)
+        raw_env = arguments.get("api_key_env")
+        if isinstance(raw_env, str) and raw_env.strip():
+            ctx.api_key_env = raw_env.strip()
 
     # start_capacity_search and start_verification_run scale ThreadGroup elements via
     # load_variants.scale_threads(), leaving unscaled SetupThreadGroup/PostThreadGroup intact.
@@ -550,6 +556,14 @@ class PolicyEvaluator:
                 action="require_approval",
                 reason="Test plan contains unapproved Groovy/BeanShell scripts or file access",
                 matched_rule="unapproved_script",
+            )
+
+        # 4b. Process-held environment variable credentials require explicit allowlist in policy
+        if ctx.api_key_env and ctx.api_key_env not in self.config.allowed_api_key_envs:
+            return PolicyDecision(
+                action="require_approval",
+                reason=f"Environment credential '{ctx.api_key_env}' is not in policy allowed_api_key_envs",
+                matched_rule="api_key_env_not_allowed",
             )
 
         # 5. Tool allowlist

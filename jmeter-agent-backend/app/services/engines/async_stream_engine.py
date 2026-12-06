@@ -7,7 +7,6 @@ import csv
 import ipaddress
 import json
 import logging
-import os
 import socket
 import time
 from datetime import datetime
@@ -21,7 +20,7 @@ from app.core.config import settings
 from app.core.ids import validate_id
 from app.models.schemas import TestExecutionInfo, TestExecutionStatus
 from app.services.engines.base import STREAM_METRICS_FILE
-from app.services.notifications import _ip_is_blocked
+from app.services.notifications import _PinnedNetworkBackend, _ip_is_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +46,30 @@ JTL_FIELDNAMES = [
 
 MAX_WORKLOAD_CONCURRENCY = 500
 PROGRESS_TICK_SECONDS = 1.0
+MAX_SSE_LINE_BYTES = 256 * 1024
+MAX_SSE_EVENT_BYTES = 512 * 1024
+DEADLINE_GRACE_SECONDS = 2.0
+
+_ALLOWED_ANTHROPIC_ERROR_TYPES = frozenset({
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "request_too_large",
+    "rate_limit_error",
+    "api_error",
+    "overloaded_error",
+})
+
+
+def _bound_finish_reason(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    safe = "".join(ch for ch in cleaned[:64] if ch.isalnum() or ch in ("_", "-", "."))
+    return safe or None
 
 
 def sanitize_target_url(url: str) -> str:
@@ -64,8 +87,8 @@ def sanitize_target_url(url: str) -> str:
     return f"{parts.scheme.lower()}://{netloc}{path}"
 
 
-def validate_stream_target_url(url: str) -> str:
-    """Validate target URL scheme/host and reject cloud metadata IPs via DNS resolution."""
+def resolve_and_validate_stream_target_url(url: str) -> tuple[str, tuple[str, ...]]:
+    """Validate target URL scheme/host, reject cloud metadata IPs, and return pinned IPs."""
     if not isinstance(url, str):
         raise ValueError("Target URL must be a string")
     cleaned = url.strip()
@@ -94,6 +117,7 @@ def validate_stream_target_url(url: str) -> str:
     if not addrinfos:
         raise ValueError(f"Target host '{host}' resolved to no addresses")
 
+    validated_ips: list[str] = []
     for _fam, _st, _proto, _canon, sockaddr in addrinfos:
         try:
             ip_obj = ipaddress.ip_address(sockaddr[0])
@@ -102,8 +126,31 @@ def validate_stream_target_url(url: str) -> str:
         # Cloud metadata IPs are always blocked even when private/loopback targets are allowed by policy.
         if _ip_is_blocked(ip_obj, allow_private=True):
             raise ValueError(f"Target host '{host}' resolved to a blocked cloud metadata IP address")
+        ip_str = str(ip_obj)
+        if ip_str not in validated_ips:
+            validated_ips.append(ip_str)
 
+    return cleaned, tuple(validated_ips)
+
+
+def validate_stream_target_url(url: str) -> str:
+    """Validate target URL scheme/host and reject cloud metadata IPs via DNS resolution."""
+    cleaned, _ = resolve_and_validate_stream_target_url(url)
     return cleaned
+
+
+def _build_pinned_stream_transport(
+    expected_host: str,
+    pinned_ips: tuple[str, ...],
+    *,
+    limits: httpx.Limits,
+) -> httpx.AsyncHTTPTransport:
+    """Pin TCP dialing to DNS-validated IPs so connections cannot rebind to metadata addresses."""
+    transport = httpx.AsyncHTTPTransport(limits=limits)
+    pool = getattr(transport, "_pool", None)
+    if pool is not None and getattr(pool, "_network_backend", None) is not None:
+        pool._network_backend = _PinnedNetworkBackend(pool._network_backend, expected_host, pinned_ips)
+    return transport
 
 
 def _parse_openai_sse_chunk(
@@ -113,7 +160,7 @@ def _parse_openai_sse_chunk(
     req_start_mono: float,
     state: dict[str, Any],
 ) -> bool:
-    """Parse one OpenAI SSE `data:` line. Returns True if stream reached [DONE]."""
+    """Parse one assembled OpenAI SSE event payload. Returns True if stream reached [DONE]."""
     if data_str == "[DONE]":
         state["stream_completed"] = True
         return True
@@ -139,9 +186,9 @@ def _parse_openai_sse_chunk(
             if state["ttft_ms"] is None:
                 state["ttft_ms"] = round((now_mono - req_start_mono) * 1000.0, 3)
             state["chunk_tokens"] += 1
-        finish_reason = choice0.get("finish_reason")
-        if isinstance(finish_reason, str) and finish_reason.strip():
-            state["finish_reason"] = finish_reason.strip()
+        finish_reason = _bound_finish_reason(choice0.get("finish_reason"))
+        if finish_reason:
+            state["finish_reason"] = finish_reason
             state["has_finish_reason"] = True
     return False
 
@@ -154,7 +201,7 @@ def _parse_anthropic_sse_chunk(
     req_start_mono: float,
     state: dict[str, Any],
 ) -> bool:
-    """Parse one Anthropic SSE `data:` line. Returns True if stream reached message_stop."""
+    """Parse one assembled Anthropic SSE event payload. Returns True if stream reached message_stop or error."""
     try:
         payload = json.loads(data_str)
     except json.JSONDecodeError:
@@ -172,9 +219,9 @@ def _parse_anthropic_sse_chunk(
             state["chunk_tokens"] += 1
     elif ev_type == "message_delta":
         delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
-        stop_reason = delta.get("stop_reason")
-        if isinstance(stop_reason, str) and stop_reason.strip():
-            state["finish_reason"] = stop_reason.strip()
+        stop_reason = _bound_finish_reason(delta.get("stop_reason"))
+        if stop_reason:
+            state["finish_reason"] = stop_reason
             state["has_finish_reason"] = True
         usage = payload.get("usage")
         if isinstance(usage, dict):
@@ -186,10 +233,54 @@ def _parse_anthropic_sse_chunk(
         return True
     elif ev_type == "error":
         err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
-        state["protocol_error_code"] = str(err.get("type") or "anthropic_stream_error")
+        raw_err_type = str(err.get("type") or "").strip().lower()
+        state["protocol_error_code"] = (
+            raw_err_type if raw_err_type in _ALLOWED_ANTHROPIC_ERROR_TYPES else "anthropic_stream_error"
+        )
         state["interrupted"] = True
         return True
     return False
+
+
+class _SSEFrameTooLarge(Exception):
+    """Raised when an SSE line or assembled event exceeds safety limits."""
+
+
+async def _iter_bounded_sse_lines(
+    resp: httpx.Response,
+    *,
+    get_timeout: Callable[[], float],
+    stop_event: asyncio.Event,
+):
+    """Yield bounded decoded lines from an httpx streaming response without unbounded line buffering."""
+    buf = bytearray()
+    chunk_iter = resp.aiter_bytes()
+    while True:
+        if stop_event.is_set():
+            return
+        timeout = get_timeout()
+        if timeout <= 0:
+            raise asyncio.TimeoutError()
+        try:
+            chunk = await asyncio.wait_for(chunk_iter.__anext__(), timeout=timeout)
+        except StopAsyncIteration:
+            if buf:
+                yield buf.decode("utf-8", errors="replace").rstrip("\r")
+            return
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        while True:
+            nl_idx = buf.find(b"\n")
+            if nl_idx == -1:
+                if len(buf) > MAX_SSE_LINE_BYTES:
+                    raise _SSEFrameTooLarge()
+                break
+            if nl_idx > MAX_SSE_LINE_BYTES:
+                raise _SSEFrameTooLarge()
+            raw_line = bytes(buf[:nl_idx])
+            del buf[: nl_idx + 1]
+            yield raw_line.decode("utf-8", errors="replace").rstrip("\r")
 
 
 class AsyncStreamEngine:
@@ -239,6 +330,7 @@ class AsyncStreamEngine:
         progress_callback: Optional[Callable[[Optional[int]], None]] = None,
         *,
         runtime_headers: Optional[dict[str, str]] = None,
+        runtime_target_url: Optional[str] = None,
         **_kwargs: Any,
     ) -> TestExecutionInfo:
         validate_id(execution_id)
@@ -256,7 +348,9 @@ class AsyncStreamEngine:
         if workload_kind not in ("llm_sse", "mcp"):
             raise ValueError(f"Unsupported workload_kind: {workload_kind}")
 
-        target_url = await asyncio.to_thread(validate_stream_target_url, str(spec.get("target_url") or ""))
+        raw_target_url = str(runtime_target_url or spec.get("target_url") or "")
+        target_url, pinned_ips = await asyncio.to_thread(resolve_and_validate_stream_target_url, raw_target_url)
+        target_host = (urlsplit(target_url).hostname or "").strip().lower().rstrip(".")
         sanitized_url = sanitize_target_url(target_url)
 
         concurrency = max(1, min(int(spec.get("concurrency") or 1), MAX_WORKLOAD_CONCURRENCY))
@@ -287,13 +381,16 @@ class AsyncStreamEngine:
         stop_event = asyncio.Event()
         request_timeout = max(1.0, float(spec.get("request_timeout_seconds") or 60.0))
         max_connections = int(spec.get("max_connections") or max(concurrency * 2, 20))
+        limits = httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_connections,
+        )
+        transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits)
         client = httpx.AsyncClient(
             follow_redirects=False,
+            trust_env=False,
+            transport=transport,
             timeout=httpx.Timeout(request_timeout, connect=min(10.0, request_timeout)),
-            limits=httpx.Limits(
-                max_connections=max_connections,
-                max_keepalive_connections=max_connections,
-            ),
         )
 
         entry: dict[str, Any] = {
@@ -309,38 +406,42 @@ class AsyncStreamEngine:
         start_mono = time.monotonic()
         deadline = start_mono + duration_seconds
 
-        jtl_file = jtl_path.open("w", encoding="utf-8", newline="")
-        stream_file = stream_path.open("w", encoding="utf-8")
-        jtl_writer = csv.DictWriter(jtl_file, fieldnames=JTL_FIELDNAMES)
-        jtl_writer.writeheader()
-        jtl_file.flush()
-
-        async def _record_sample(jtl_row: dict[str, Any], stream_rec: dict[str, Any]) -> None:
-            async with write_lock:
-                jtl_writer.writerow(jtl_row)
-                jtl_file.flush()
-                stream_file.write(json.dumps(stream_rec, ensure_ascii=False) + "\n")
-                stream_file.flush()
-
-        async def _progress_loop() -> None:
-            if progress_callback is None:
-                return
-            while not stop_event.is_set():
-                elapsed = time.monotonic() - start_mono
-                pct = min(99, int((elapsed / duration_seconds) * 100))
-                try:
-                    progress_callback(pct)
-                except Exception:
-                    logger.debug("Progress callback failed for %s", execution_id, exc_info=True)
-                if elapsed >= duration_seconds:
-                    break
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=PROGRESS_TICK_SECONDS)
-                except asyncio.TimeoutError:
-                    continue
-
-        progress_task = asyncio.create_task(_progress_loop())
+        jtl_file = None
+        stream_file = None
+        progress_task: Optional[asyncio.Task] = None
         try:
+            jtl_file = jtl_path.open("w", encoding="utf-8", newline="")
+            stream_file = stream_path.open("w", encoding="utf-8")
+            jtl_writer = csv.DictWriter(jtl_file, fieldnames=JTL_FIELDNAMES)
+            jtl_writer.writeheader()
+            jtl_file.flush()
+
+            async def _record_sample(jtl_row: dict[str, Any], stream_rec: dict[str, Any]) -> None:
+                async with write_lock:
+                    jtl_writer.writerow(jtl_row)
+                    jtl_file.flush()
+                    stream_file.write(json.dumps(stream_rec, ensure_ascii=False) + "\n")
+                    stream_file.flush()
+
+            async def _progress_loop() -> None:
+                if progress_callback is None:
+                    return
+                while not stop_event.is_set():
+                    elapsed = time.monotonic() - start_mono
+                    pct = min(99, int((elapsed / duration_seconds) * 100))
+                    try:
+                        progress_callback(pct)
+                    except Exception:
+                        logger.debug("Progress callback failed for %s", execution_id, exc_info=True)
+                    if elapsed >= duration_seconds:
+                        break
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=PROGRESS_TICK_SECONDS)
+                    except asyncio.TimeoutError:
+                        continue
+
+            progress_task = asyncio.create_task(_progress_loop())
+
             vu_tasks: list[asyncio.Task] = []
             for vu_idx in range(concurrency):
                 delay = (ramp_up_seconds * vu_idx / concurrency) if (ramp_up_seconds > 0 and concurrency > 1) else 0.0
@@ -363,10 +464,28 @@ class AsyncStreamEngine:
                     raise ValueError(f"Unsupported workload_kind: {workload_kind}")
                 vu_tasks.append(asyncio.create_task(coro))
             entry["tasks"] = vu_tasks
-            await asyncio.gather(*vu_tasks, return_exceptions=True)
 
+            remaining_total = max(0.5, (deadline - time.monotonic()) + DEADLINE_GRACE_SECONDS)
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*vu_tasks, return_exceptions=True),
+                    timeout=remaining_total,
+                )
+            except asyncio.TimeoutError:
+                stop_event.set()
+                for task in vu_tasks:
+                    if not task.done():
+                        task.cancel()
+                results = await asyncio.gather(*vu_tasks, return_exceptions=True)
+
+            unexpected_errors = [
+                res for res in results if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError)
+            ]
             if entry["cancel_requested"]:
                 info.status = TestExecutionStatus.CANCELLED
+            elif unexpected_errors:
+                info.status = TestExecutionStatus.FAILED
+                info.error_message = f"Virtual user worker error: {unexpected_errors[0]}"
             else:
                 info.status = TestExecutionStatus.COMPLETED
                 if progress_callback is not None:
@@ -380,7 +499,8 @@ class AsyncStreamEngine:
             for task in entry["tasks"]:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*entry["tasks"], return_exceptions=True)
+            if entry["tasks"]:
+                await asyncio.gather(*entry["tasks"], return_exceptions=True)
             info.status = TestExecutionStatus.CANCELLED
             raise
         except Exception as exc:
@@ -388,12 +508,20 @@ class AsyncStreamEngine:
             info.error_message = str(exc)
         finally:
             stop_event.set()
-            progress_task.cancel()
-            await asyncio.gather(progress_task, return_exceptions=True)
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
+            for task in entry["tasks"]:
+                if not task.done():
+                    task.cancel()
+            if entry["tasks"]:
+                await asyncio.gather(*entry["tasks"], return_exceptions=True)
             if not client.is_closed:
                 await client.aclose()
-            jtl_file.close()
-            stream_file.close()
+            if jtl_file is not None:
+                jtl_file.close()
+            if stream_file is not None:
+                stream_file.close()
             info.end_time = datetime.now()
             self._running.pop(execution_id, None)
 
@@ -416,11 +544,16 @@ class AsyncStreamEngine:
         record_sample: Callable[[dict[str, Any], dict[str, Any]], Any],
     ) -> None:
         if start_delay > 0:
+            wait_budget = min(start_delay, max(0.0, deadline - time.monotonic()))
+            if wait_budget <= 0:
+                return
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=start_delay)
+                await asyncio.wait_for(stop_event.wait(), timeout=wait_budget)
                 return
             except asyncio.TimeoutError:
                 pass
+            if time.monotonic() >= deadline:
+                return
 
         protocol = str(spec.get("protocol") or "openai_sse").strip().lower()
         model = str(spec.get("model") or "default-model")
@@ -446,28 +579,20 @@ class AsyncStreamEngine:
                 if iterations is not None and completed_iters >= iterations:
                     break
                 prompt = prompts[(vu_idx + completed_iters) % len(prompts)]
-                if protocol == "anthropic_sse":
-                    body: dict[str, Any] = {
-                        "model": model,
-                        "max_tokens": max_tokens,
-                        "stream": True,
-                        "messages": [{"role": "user", "content": prompt}],
-                        **extra_body,
-                    }
-                else:
-                    body = {
-                        "model": model,
-                        "max_tokens": max_tokens,
-                        "stream": True,
-                        "messages": [{"role": "user", "content": prompt}],
-                        **extra_body,
-                    }
-                    if include_usage and "stream_options" not in body:
-                        body["stream_options"] = {"include_usage": True}
+                body: dict[str, Any] = {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": prompt}],
+                    **extra_body,
+                }
+                if protocol != "anthropic_sse" and include_usage and "stream_options" not in body:
+                    body["stream_options"] = {"include_usage": True}
 
                 body_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 start_ts_ms = int(time.time() * 1000)
                 req_start = time.monotonic()
+                ft_deadline = min(req_start + ft_timeout, deadline)
                 state: dict[str, Any] = {
                     "ttft_ms": None,
                     "chunk_tokens": 0,
@@ -484,80 +609,112 @@ class AsyncStreamEngine:
                 recv_bytes = 0
                 success = False
 
-                try:
-                    async with client.stream("POST", target_url, content=body_bytes, headers=headers) as resp:
-                        status_code = resp.status_code
-                        response_msg = resp.reason_phrase or ""
-                        if 300 <= status_code < 400:
-                            state["protocol_error_code"] = "redirect_blocked"
-                            failure_msg = f"redirect_blocked (HTTP {status_code})"
-                        elif not (200 <= status_code < 300):
-                            state["protocol_error_code"] = f"http_{status_code}"
-                            failure_msg = f"HTTP {status_code}"
-                        else:
-                            current_event = ""
-                            line_iter = resp.aiter_lines()
-                            while True:
-                                if stop_event.is_set():
-                                    state["interrupted"] = True
-                                    state["protocol_error_code"] = "cancelled"
-                                    failure_msg = "cancelled"
-                                    break
-                                try:
-                                    if state["ttft_ms"] is None:
-                                        rem = ft_timeout - (time.monotonic() - req_start)
-                                        if rem <= 0:
-                                            raise asyncio.TimeoutError()
-                                        line = await asyncio.wait_for(line_iter.__anext__(), timeout=rem)
-                                    else:
-                                        line = await line_iter.__anext__()
-                                except StopAsyncIteration:
-                                    break
-                                except asyncio.TimeoutError:
-                                    state["interrupted"] = True
-                                    state["protocol_error_code"] = "ttft_timeout"
-                                    failure_msg = "ttft_timeout"
-                                    break
+                def _dispatch_event(ev_name: str, data_lines: list[str]) -> bool:
+                    if not data_lines:
+                        return False
+                    data_str = "\n".join(data_lines).strip()
+                    if not data_str:
+                        return False
+                    now_m = time.monotonic()
+                    if protocol == "anthropic_sse":
+                        return _parse_anthropic_sse_chunk(
+                            ev_name,
+                            data_str,
+                            now_mono=now_m,
+                            req_start_mono=req_start,
+                            state=state,
+                        )
+                    return _parse_openai_sse_chunk(
+                        data_str,
+                        now_mono=now_m,
+                        req_start_mono=req_start,
+                        state=state,
+                    )
 
-                                recv_bytes += len(line.encode("utf-8")) + 1
-                                stripped = line.strip()
-                                if not stripped:
+                stream_ctx = None
+                resp = None
+                try:
+                    setup_budget = min(ft_deadline, deadline) - time.monotonic()
+                    if setup_budget <= 0:
+                        raise asyncio.TimeoutError()
+                    stream_ctx = client.stream("POST", target_url, content=body_bytes, headers=headers)
+                    resp = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=setup_budget)
+                    status_code = resp.status_code
+                    response_msg = resp.reason_phrase or ""
+                    if 300 <= status_code < 400:
+                        state["protocol_error_code"] = "redirect_blocked"
+                        failure_msg = f"redirect_blocked (HTTP {status_code})"
+                    elif not (200 <= status_code < 300):
+                        state["protocol_error_code"] = f"http_{status_code}"
+                        failure_msg = f"HTTP {status_code}"
+                    else:
+                        current_event = ""
+                        event_data_lines: list[str] = []
+                        event_bytes = 0
+
+                        def _next_timeout() -> float:
+                            now_t = time.monotonic()
+                            if state["ttft_ms"] is None:
+                                return min(ft_deadline, deadline) - now_t
+                            return deadline - now_t
+
+                        async for line in _iter_bounded_sse_lines(
+                            resp, get_timeout=_next_timeout, stop_event=stop_event
+                        ):
+                            recv_bytes += len(line.encode("utf-8")) + 1
+                            stripped = line.strip()
+                            if not stripped:
+                                done = _dispatch_event(current_event, event_data_lines)
+                                current_event = ""
+                                event_data_lines = []
+                                event_bytes = 0
+                                if done:
+                                    break
+                                continue
+                            if stripped.startswith(":"):
+                                continue
+                            if stripped.startswith("event:"):
+                                current_event = stripped[6:].strip()
+                                continue
+                            if stripped.startswith("data:"):
+                                data_part = stripped[5:].lstrip()
+                                event_bytes += len(data_part.encode("utf-8")) + 1
+                                if event_bytes > MAX_SSE_EVENT_BYTES:
+                                    raise _SSEFrameTooLarge()
+                                event_data_lines.append(data_part)
+                                if data_part == "[DONE]" and protocol != "anthropic_sse":
+                                    done = _dispatch_event(current_event, event_data_lines)
                                     current_event = ""
-                                    continue
-                                if stripped.startswith(":"):
-                                    continue
-                                if stripped.startswith("event:"):
-                                    current_event = stripped[6:].strip()
-                                    continue
-                                if stripped.startswith("data:"):
-                                    data_str = stripped[5:].strip()
-                                    now_m = time.monotonic()
-                                    if protocol == "anthropic_sse":
-                                        done = _parse_anthropic_sse_chunk(
-                                            current_event,
-                                            data_str,
-                                            now_mono=now_m,
-                                            req_start_mono=req_start,
-                                            state=state,
-                                        )
-                                    else:
-                                        done = _parse_openai_sse_chunk(
-                                            data_str,
-                                            now_mono=now_m,
-                                            req_start_mono=req_start,
-                                            state=state,
-                                        )
+                                    event_data_lines = []
+                                    event_bytes = 0
                                     if done:
                                         break
 
-                            if not state["interrupted"]:
-                                if state["stream_completed"] or state["has_finish_reason"]:
-                                    state["stream_completed"] = True
-                                    success = True
-                                else:
-                                    state["interrupted"] = True
-                                    state["protocol_error_code"] = "stream_truncated"
-                                    failure_msg = "stream_truncated"
+                        if event_data_lines and not state["interrupted"] and not state["stream_completed"]:
+                            _dispatch_event(current_event, event_data_lines)
+
+                        if stop_event.is_set() and not state["stream_completed"]:
+                            state["interrupted"] = True
+                            state["protocol_error_code"] = "cancelled"
+                            failure_msg = "cancelled"
+                        elif not state["interrupted"]:
+                            if state["stream_completed"]:
+                                success = True
+                            else:
+                                state["interrupted"] = True
+                                state["protocol_error_code"] = "stream_truncated"
+                                failure_msg = "stream_truncated"
+                except _SSEFrameTooLarge:
+                    state["interrupted"] = True
+                    state["protocol_error_code"] = "sse_frame_too_large"
+                    failure_msg = "sse_frame_too_large"
+                except asyncio.TimeoutError:
+                    if time.monotonic() >= deadline:
+                        # Benchmark duration window expired mid-stream; stop cleanly without recording a server error.
+                        break
+                    state["interrupted"] = True
+                    state["protocol_error_code"] = "ttft_timeout"
+                    failure_msg = "ttft_timeout"
                 except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.StreamError) as exc:
                     if status_code == 200:
                         state["interrupted"] = True
@@ -571,6 +728,12 @@ class AsyncStreamEngine:
                     state["interrupted"] = True
                     state["protocol_error_code"] = type(exc).__name__.lower()
                     failure_msg = type(exc).__name__
+                finally:
+                    if stream_ctx is not None and resp is not None:
+                        try:
+                            await stream_ctx.__aexit__(None, None, None)
+                        except Exception:
+                            pass
 
                 total_ms = round((time.monotonic() - req_start) * 1000.0, 3)
                 end_ts_ms = start_ts_ms + max(0, int(round(total_ms)))

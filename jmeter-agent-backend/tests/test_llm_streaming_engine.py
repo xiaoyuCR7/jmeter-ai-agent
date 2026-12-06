@@ -26,9 +26,10 @@ from app.services.requirements import PerformanceRequirements, RequirementItem, 
 class _MockSSEServer:
     """Zero-external-network in-process HTTP server for OpenAI & Anthropic SSE tests."""
 
-    def __init__(self, *, interrupt_every: int = 0, redirect_all: bool = False, delay_ms: float = 15.0):
+    def __init__(self, *, interrupt_every: int = 0, redirect_all: bool = False, redirect_target: str = "", delay_ms: float = 15.0):
         self.interrupt_every = interrupt_every
         self.redirect_all = redirect_all
+        self.redirect_target = redirect_target
         self.delay_ms = delay_ms
         self.request_count = 0
         self.received_headers: list[dict[str, str]] = []
@@ -51,7 +52,7 @@ class _MockSSEServer:
 
                 if server_ref.redirect_all:
                     self.send_response(302)
-                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.send_header("Location", server_ref.redirect_target or f"http://127.0.0.1:{server_ref.port}/never")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -157,9 +158,7 @@ async def test_openai_and_anthropic_sse_end_to_end_with_fact_and_pr_check(tmp_pa
                 text = (run_dir / fname).read_text(encoding="utf-8")
                 assert secret_key not in text, f"Secret leaked into {fname}"
                 assert "top-secret-header" not in text, f"Custom header leaked into {fname}"
-                assert "should-not-appear-in-jtl" not in text or fname == "snapshot.workload.json"
-                if fname == "result.jtl":
-                    assert "should-not-appear-in-jtl" not in text
+                assert "should-not-appear-in-jtl" not in text, f"URL query leaked into {fname}"
 
             # FactLedger + FactValidator + PR Reporter check
             fact = FactLedger.compute_from_jtl(str(run_dir / "result.jtl"), execution_id=execution.id)
@@ -239,7 +238,11 @@ async def test_redirect_blocked_and_cancellation_clean(tmp_path, monkeypatch):
     monkeypatch.setattr("app.core.config.load_paths_config", lambda: {})
     monkeypatch.setattr(settings, "POLICY_FILE", "")
 
-    with _MockSSEServer(redirect_all=True, delay_ms=5.0) as srv:
+    with _MockSSEServer(delay_ms=5.0) as redirect_sink, _MockSSEServer(
+        redirect_all=True,
+        redirect_target=f"{redirect_sink.base_url}/redirected",
+        delay_ms=5.0,
+    ) as srv:
         res = await run_llm_benchmark(
             target_url=f"{srv.base_url}/v1/chat/completions",
             model="redirect-test",
@@ -253,6 +256,7 @@ async def test_redirect_blocked_and_cancellation_clean(tmp_path, monkeypatch):
         assert sm is not None
         assert sm.protocol_errors.get("redirect_blocked", 0) >= 1
         assert execution.summary.error_rate == 100.0
+        assert redirect_sink.request_count == 0
 
     # Cancellation during an active run must cleanly stop tasks with zero leaks
     with _MockSSEServer(delay_ms=200.0) as slow_srv:
@@ -306,7 +310,7 @@ async def test_policy_enforcement_and_ticket_credential_redaction(tmp_path, monk
     assert redacted["max_tokens"] == 128
     assert redacted["headers"]["Authorization"] == "<redacted>"
     assert redacted["headers"]["x-api-key"] == "<redacted>"
-    assert redacted["headers"]["X-Trace-Id"] == "trace-1"
+    assert redacted["headers"]["X-Trace-Id"] == "<redacted>"
     assert redacted["callback_url"] == "https://hooks.example.com"
 
     # Full MCPServer policy flow: denied_hosts -> deny; over max_threads -> approval_required with redacted ticket

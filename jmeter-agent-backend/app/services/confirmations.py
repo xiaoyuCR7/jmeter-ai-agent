@@ -145,6 +145,23 @@ _SENSITIVE_KEY_TOKENS = (
     'api_key', 'apikey', 'token', 'secret', 'password', 'authorization', 'cookie', 'x-api-key', 'x_api_key',
 )
 _SAFE_KEY_NAMES = frozenset({'api_key_env', 'max_tokens'})
+_SAFE_STORED_HEADERS = frozenset({'content-type', 'accept'})
+
+
+def _redact_url_credentials(url: str) -> str:
+    """Keep scheme://host[:port]/path and strip userinfo, query string, and fragment."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url.strip())
+    if not parts.scheme or not parts.hostname:
+        return '<redacted>'
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f'{host}:{port}' if port is not None else host
+    path = parts.path or '/'
+    return f'{parts.scheme}://{netloc}{path}'
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -169,15 +186,17 @@ def _redact_dict(mapping: dict) -> dict:
         low = key_str.lower()
         if low == 'callback_url' and isinstance(val, str) and val.strip():
             sanitized[key] = _redact_callback_url(val)
+        elif low in ('target_url', 'base_url', 'url') and isinstance(val, str) and val.strip():
+            sanitized[key] = _redact_url_credentials(val)
         elif _is_sensitive_key(key_str):
             sanitized[key] = '<redacted>' if val not in (None, '') else val
         elif low in ('headers', 'custom_headers') and isinstance(val, dict):
             redacted_hdrs = {}
             for h_key, h_val in val.items():
-                if _is_sensitive_key(str(h_key)):
-                    redacted_hdrs[h_key] = '<redacted>' if h_val not in (None, '') else h_val
-                else:
+                if str(h_key).strip().lower() in _SAFE_STORED_HEADERS:
                     redacted_hdrs[h_key] = h_val
+                else:
+                    redacted_hdrs[h_key] = '<redacted>' if h_val not in (None, '') else h_val
             sanitized[key] = redacted_hdrs
         else:
             sanitized[key] = _redact_value(val)
