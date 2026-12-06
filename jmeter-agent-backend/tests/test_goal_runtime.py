@@ -443,7 +443,7 @@ async def test_failed_alert_delivery_retries_without_reinvestigating(monkeypatch
 
 @pytest.mark.asyncio
 async def test_persisted_newer_execution_beats_older_cached_execution():
-    from app.models.db import ExecutionModel, ProjectModel
+    from app.models.db import ExecutionModel, ProjectModel, TestPlanModel
 
     await init_db()
     rt = GoalRuntime()
@@ -451,31 +451,50 @@ async def test_persisted_newer_execution_beats_older_cached_execution():
     t_new = utc_now_naive() - timedelta(minutes=1)
 
     # Older execution only in memory cache
-    _seed_execution("exec-mem-old", project_id="goal-proj-merge", end_time=t_old, p95=100.0)
+    _seed_execution("exec-mem-old", project_id="goal-proj-merge", test_plan_id="plan-merge-1", end_time=t_old, p95=100.0)
 
-    # Newer execution only in SQLite
+    # Newer execution only in SQLite (with valid FK rows so later store.sync_from_dbstore() stays valid)
     factory = get_session_factory()
     async with factory() as session:
         if await session.get(ProjectModel, "goal-proj-merge") is None:
             session.add(ProjectModel(id="goal-proj-merge", name="Merge Project"))
             await session.flush()
-        session.add(
-            ExecutionModel(
-                id="exec-db-new",
-                project_id="goal-proj-merge",
-                test_plan_id=None,
-                status=TestExecutionStatus.COMPLETED.value,
-                start_time=t_new - timedelta(seconds=10),
-                end_time=t_new,
-                jmx_path="plan.jmx",
-                report_dir="",
-                summary_data={"total_requests": 50, "p95_response_time": 250.0},
+        if await session.get(TestPlanModel, "plan-merge-1") is None:
+            session.add(
+                TestPlanModel(
+                    id="plan-merge-1",
+                    project_id="goal-proj-merge",
+                    name="Merge Plan",
+                    jmx_path="plan.jmx",
+                )
             )
-        )
+            await session.flush()
+        if await session.get(ExecutionModel, "exec-db-new") is None:
+            session.add(
+                ExecutionModel(
+                    id="exec-db-new",
+                    project_id="goal-proj-merge",
+                    test_plan_id="plan-merge-1",
+                    status=TestExecutionStatus.COMPLETED.value,
+                    start_time=t_new - timedelta(seconds=10),
+                    end_time=t_new,
+                    jmx_path="plan.jmx",
+                    report_dir="",
+                    summary_data={"total_requests": 50, "p95_response_time": 250.0},
+                )
+            )
         await session.commit()
 
-    latest = await rt._find_latest_completed_execution_id("goal-proj-merge", None)
-    assert latest == "exec-db-new"
+    try:
+        latest = await rt._find_latest_completed_execution_id("goal-proj-merge", None)
+        assert latest == "exec-db-new"
+    finally:
+        store.executions.pop("exec-mem-old", None)
+        async with factory() as session:
+            row = await session.get(ExecutionModel, "exec-db-new")
+            if row is not None:
+                await session.delete(row)
+                await session.commit()
 
 
 @pytest.mark.asyncio
