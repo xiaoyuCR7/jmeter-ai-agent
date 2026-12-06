@@ -32,7 +32,7 @@ class ReportParser:
             return default
         try:
             return int(val)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return default
 
     @staticmethod
@@ -92,6 +92,7 @@ class ReportParser:
                 "tpot_sum": 0.0,
                 "tpot_count": 0,
                 "tokens": 0,
+                "timed_tokens": 0,
                 "per_stream_tps_sum": 0.0,
                 "per_stream_tps_count": 0,
                 "min_start_ts": None,
@@ -105,7 +106,7 @@ class ReportParser:
                 return None
             try:
                 f = float(val)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
             return f if math.isfinite(f) else None
 
@@ -158,10 +159,15 @@ class ReportParser:
             end_ts = _num(rec.get("end_ts_ms"))
             if end_ts is None and start_ts is not None and elapsed_ms is not None:
                 end_ts = start_ts + elapsed_ms
-            if start_ts is not None:
+            has_timing = False
+            if start_ts is not None and end_ts is not None and end_ts >= start_ts:
                 b["min_start_ts"] = start_ts if b["min_start_ts"] is None else min(b["min_start_ts"], start_ts)
-            if end_ts is not None:
                 b["max_end_ts"] = end_ts if b["max_end_ts"] is None else max(b["max_end_ts"], end_ts)
+                has_timing = True
+            elif elapsed_ms is not None and elapsed_ms > 0:
+                has_timing = True
+            if has_timing:
+                b["timed_tokens"] += out_tokens
 
             err_code = rec.get("protocol_error_code")
             if err_code is not None and str(err_code).strip():
@@ -171,18 +177,18 @@ class ReportParser:
             total = b["total"]
             if b["ttft_count"] > 0:
                 p50, p90, p95, p99 = self._histogram_percentiles(b["ttft_hist"], b["ttft_count"])
-                ttft_pct = {
+                ttft_pct: dict[str, Optional[float]] = {
                     "p50": round(float(p50), 2),
                     "p90": round(float(p90), 2),
                     "p95": round(float(p95), 2),
                     "p99": round(float(p99), 2),
                 }
-                ttft_avg = round(b["ttft_sum"] / b["ttft_count"], 2)
-                ttft_min = round(float(b["ttft_min"] or 0.0), 2)
-                ttft_max = round(float(b["ttft_max"] or 0.0), 2)
+                ttft_avg: Optional[float] = round(b["ttft_sum"] / b["ttft_count"], 2)
+                ttft_min: Optional[float] = round(float(b["ttft_min"] or 0.0), 2)
+                ttft_max: Optional[float] = round(float(b["ttft_max"] or 0.0), 2)
             else:
-                ttft_pct = {"p50": 0.0, "p90": 0.0, "p95": 0.0, "p99": 0.0}
-                ttft_avg = ttft_min = ttft_max = 0.0
+                ttft_pct = {}
+                ttft_avg = ttft_min = ttft_max = None
 
             if b["tpot_count"] > 0:
                 tpot_avg = round(b["tpot_sum"] / b["tpot_count"], 2)
@@ -193,13 +199,18 @@ class ReportParser:
                 tpot_p95 = None
 
             if b["min_start_ts"] is not None and b["max_end_ts"] is not None:
-                duration_s = max((b["max_end_ts"] - b["min_start_ts"]) / 1000.0, 0.001)
+                duration_s: Optional[float] = max((b["max_end_ts"] - b["min_start_ts"]) / 1000.0, 0.001)
             elif b["elapsed_sum_ms"] > 0:
                 duration_s = max(b["elapsed_sum_ms"] / 1000.0, 0.001)
             else:
-                duration_s = 0.001
+                duration_s = None
 
-            tokens_per_sec = round(b["tokens"] / duration_s, 2) if b["tokens"] > 0 else 0.0
+            if duration_s is None:
+                tokens_per_sec: Optional[float] = None
+            elif b["timed_tokens"] > 0:
+                tokens_per_sec = round(b["timed_tokens"] / duration_s, 2)
+            else:
+                tokens_per_sec = 0.0
             per_stream_tps_avg = (
                 round(b["per_stream_tps_sum"] / b["per_stream_tps_count"], 2)
                 if b["per_stream_tps_count"] > 0
@@ -268,10 +279,10 @@ class ReportParser:
                 "ttft_min_ms": lbl_agg["ttft_min_ms"],
                 "ttft_max": lbl_agg["ttft_max_ms"],
                 "ttft_max_ms": lbl_agg["ttft_max_ms"],
-                "ttft_p50": pct["p50"],
-                "ttft_p90": pct["p90"],
-                "ttft_p95": pct["p95"],
-                "ttft_p99": pct["p99"],
+                "ttft_p50": pct.get("p50"),
+                "ttft_p90": pct.get("p90"),
+                "ttft_p95": pct.get("p95"),
+                "ttft_p99": pct.get("p99"),
                 "tpot_avg": lbl_agg["tpot_avg_ms"],
                 "tpot_avg_ms": lbl_agg["tpot_avg_ms"],
                 "tpot_p95": lbl_agg["tpot_p95_ms"],
