@@ -654,6 +654,8 @@ class ExecutionLifecycle:
             report_dir=str(run_dir),
             log_path=str(run_dir / f'{engine}.log'),
         )
+        if self._closed:
+            raise RuntimeError('Execution lifecycle is shutting down')
         from app.services import notifications
         if validated_callback_url:
             notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
@@ -671,6 +673,12 @@ class ExecutionLifecycle:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
             raise
+        if self._closed:
+            self._runtime_headers.pop(execution.id, None)
+            self._runtime_target_urls.pop(execution.id, None)
+            if validated_callback_url:
+                notifications.unregister_execution_callback(execution.id)
+            raise RuntimeError('Execution lifecycle is shutting down')
         self._prepared.add(execution.id)
         return execution
 
@@ -885,8 +893,6 @@ class ExecutionLifecycle:
             if postprocess or self._post_run:
                 previous_report_status = execution.report_status
                 execution.report_status = 'running'
-                await persist_execution(execution)
-                # Independent steps: a failed requirement check must not cost the run its AI report.
                 steps = []
                 if postprocess:
                     steps.append(('postprocess', lambda: postprocess(execution)))
@@ -1007,6 +1013,8 @@ class ExecutionLifecycle:
 
     def submit_prepared(self, execution, **kwargs):
         """Run a prepared execution in its own task, so cancelling the run never cancels the caller."""
+        if self._closed:
+            raise RuntimeError('Execution lifecycle is shutting down')
         task = asyncio.create_task(self._run_prepared(execution, **kwargs))
         self._tasks[execution.id] = task
         def finished(done):
