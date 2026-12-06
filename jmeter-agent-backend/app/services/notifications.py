@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 FINISHED_EVENTS = {'completed': 'test.completed', 'failed': 'test.failed', 'cancelled': 'test.cancelled'}
 CAPACITY_EVENTS = {'finished': 'capacity.completed', 'failed': 'capacity.failed', 'cancelled': 'capacity.cancelled'}
 CALLBACK_EXECUTION_EVENTS = {'test.completed', 'test.failed', 'test.cancelled', 'analysis.completed'}
+GOAL_EVENTS = {'goal.alert', 'goal.heartbeat'}
 # Seconds to wait before each retry; network errors, 408, 429 and 5xx are retried.
 RETRY_DELAYS = (1.0, 5.0, 15.0)
 
@@ -430,7 +431,7 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
             continue
         if 200 <= status < 300:
             logger.info('Webhook fired: %s for %s', event, subject_id)
-            return
+            return True
         if 300 <= status < 400:
             problem = f'HTTP {status}: the URL redirects; set WEBHOOK_URL to the final address'
             break
@@ -438,6 +439,7 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
         if status < 500 and status not in (408, 429):
             break  # the receiver rejected it; resending the same body will not help
     logger.error('Webhook %s for %s to %s not delivered: %s', event, subject_id, host, problem)
+    return False
 
 
 async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]]):
@@ -467,6 +469,49 @@ def _send(event: str, execution):
     if not targets:
         return
     _schedule(_deliver(event, execution, targets=targets))
+
+
+async def send_goal_event(
+    event: str,
+    payload: dict,
+    *,
+    callback_url: Optional[str] = None,
+    subject_id: str = '',
+) -> dict:
+    """Deliver a signed ``goal.alert`` or ``goal.heartbeat`` webhook with SSRF & DNS pinning."""
+    if event not in GOAL_EVENTS:
+        raise ValueError(f'Unsupported goal event: {event}')
+    targets: list[tuple[str, bool]] = []
+    if settings.WEBHOOK_URL:
+        targets.append((settings.WEBHOOK_URL, False))
+    if callback_url:
+        if all(existing_url != callback_url for existing_url, _ in targets):
+            targets.append((callback_url, True))
+    if not targets:
+        return {'delivered': False, 'attempted': 0, 'succeeded': 0}
+
+    body_payload = dict(payload or {})
+    body_payload['event'] = event
+    body_payload['delivery_id'] = uuid.uuid4().hex
+    body_payload['timestamp'] = utc_now_naive().isoformat()
+
+    succeeded = 0
+    for url, validate_ssrf in targets:
+        ok = await _deliver_payload(
+            url,
+            event,
+            body_payload,
+            subject_id=subject_id or str(body_payload.get('goal_id') or 'goal'),
+            validate_ssrf=validate_ssrf,
+        )
+        if ok:
+            succeeded += 1
+    return {
+        'delivered': succeeded > 0,
+        'attempted': len(targets),
+        'succeeded': succeeded,
+        'delivery_id': body_payload['delivery_id'],
+    }
 
 
 def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> None:
