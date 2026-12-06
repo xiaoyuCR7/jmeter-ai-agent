@@ -35,6 +35,7 @@ class ExecutionEvidence(BaseModel):
     # Requests of the plan that produced no sample: a report must not call the others "the only ones tested".
     unrun_requests: list[str] = []
     throughput_cap: Optional[float] = None  # requests/s the plan's throughput timers allow
+    git_context: Optional[dict[str, Any]] = None
 
 
 CONFIGURED_LOAD_FIELDS = ('test_type', 'concurrent_users', 'ramp_up_seconds', 'duration_seconds', 'target_rps',
@@ -94,7 +95,34 @@ async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEv
     except Exception as error:
         logger.warning('Run diagnostics unavailable for %s: %s', get('id'), error)
         run = None
-    config = (get('context_snapshot') or {}).get('test_config') or {}
+    snapshot = get('context_snapshot') or {}
+    config = snapshot.get('test_config') or {}
+    git_meta = dict(snapshot.get('git') or {}) if isinstance(snapshot.get('git'), dict) else None
+    if git_meta and git_meta.get('git_sha') and isinstance(history, dict):
+        bl = history.get('baseline')
+        bl_exec_id = bl.get('execution_id') if isinstance(bl, dict) else None
+        if isinstance(bl_exec_id, str) and bl_exec_id and not git_meta.get('base_sha'):
+            from app.services.storage import store as _store
+            bl_exec = _store.get_execution(bl_exec_id) or _store.executions.get(bl_exec_id)
+            if bl_exec is not None and isinstance(bl_exec.context_snapshot, dict):
+                bl_git = bl_exec.context_snapshot.get('git') or {}
+                if isinstance(bl_git, dict) and bl_git.get('git_sha') and bl_git.get('git_sha') != git_meta.get('git_sha'):
+                    git_meta['base_sha'] = str(bl_git['git_sha'])
+        if git_meta.get('base_sha') and git_meta.get('base_sha') != git_meta.get('git_sha') and not git_meta.get('diff_stat'):
+            try:
+                import asyncio
+                from app.services import git_context as git_context_service
+                inspected = await asyncio.to_thread(
+                    git_context_service.inspect_git_changes,
+                    head_sha=str(git_meta['git_sha']),
+                    base_sha=str(git_meta['base_sha']),
+                )
+                if inspected.changed_files and not git_meta.get('changed_files'):
+                    git_meta['changed_files'] = inspected.changed_files
+                if inspected.diff_stat:
+                    git_meta['diff_stat'] = inspected.diff_stat
+            except Exception:
+                pass
     content = _read(get('jmx_path'))
     return ExecutionEvidence(
         unrun_requests=_unrun_requests(content, summary) if summary.total_requests else [],
@@ -104,7 +132,7 @@ async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEv
         configured_load={key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config else None,
         load_generator=_load_generator(get('resource_snapshot_pre'), get('resource_snapshot_post')),
         requirements=requirement_service.evaluate_run(stored, summary, get('jmx_path')),
-        baseline=history, server_metrics=server)
+        baseline=history, server_metrics=server, git_context=git_meta)
 
 
 def _load_generator(before: Optional[dict], after: Optional[dict]) -> Optional[dict]:
@@ -162,6 +190,7 @@ def format_for_prompt(evidence: ExecutionEvidence) -> str:
         run_diagnostics.format_for_prompt(evidence.run),
         baseline_compare.format_for_prompt(evidence.baseline),
         server_metrics.format_for_prompt(evidence.server_metrics),
+        _format_git(evidence.git_context),
     ]))
 
 
@@ -206,3 +235,8 @@ def comparison_values(evidence: Optional[ExecutionEvidence]) -> list[float]:
         for row in [*((comparison or {}).get('deltas') or []), *((comparison or {}).get('transactions') or [])]:
             values += [row.get('baseline'), row.get('target')]
     return [float(value) for value in values if isinstance(value, (int, float))]
+
+
+def _format_git(git_meta: Optional[dict]) -> str:
+    from app.services import git_context as git_context_service
+    return git_context_service.format_for_prompt(git_meta)
