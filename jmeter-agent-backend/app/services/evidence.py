@@ -75,7 +75,7 @@ def _plan_issues(jmx_path: Optional[str]) -> list[dict]:
     if not _is_jmx_path(jmx_path):
         return []
     content = _read(jmx_path)
-    if not content or not content.lstrip().startswith('<'):
+    if not content:
         return []
     return jmx_lint.lint(content)
 
@@ -247,16 +247,6 @@ def comparison_values(evidence: Optional[ExecutionEvidence]) -> list[float]:
     for comparison in ((evidence.baseline or {}).get('baseline'), (evidence.baseline or {}).get('previous')):
         for row in [*((comparison or {}).get('deltas') or []), *((comparison or {}).get('transactions') or [])]:
             values += [row.get('baseline'), row.get('target')]
-    if isinstance(evidence.streaming_metrics, dict):
-        sm = evidence.streaming_metrics
-        pct = sm.get('ttft_percentiles') or {}
-        values += [
-            sm.get('ttft_avg_ms'), sm.get('ttft_min_ms'), sm.get('ttft_max_ms'),
-            pct.get('p50'), pct.get('p90'), pct.get('p95'), pct.get('p99'),
-            sm.get('tpot_avg_ms'), sm.get('tpot_p95_ms'),
-            sm.get('tokens_per_sec'), sm.get('per_stream_tokens_per_sec_avg'),
-            sm.get('stream_interruption_rate'),
-        ]
     return [float(value) for value in values if isinstance(value, (int, float))]
 
 
@@ -268,8 +258,12 @@ def _format_streaming_metrics(sm: Optional[dict]) -> str:
         f"## 流式 / AI 协议指标（{sm.get('kind', 'llm_sse')}，确定性计算）",
         f"- 总流数 {sm.get('total_streams', 0)}，完成 {sm.get('completed_streams', 0)}，"
         f"中断 {sm.get('interrupted_streams', 0)}（流中断率 {sm.get('stream_interruption_rate', 0)}%）",
-        f"- TTFT: P50 {pct.get('p50', 0)}ms / P95 {pct.get('p95', 0)}ms / P99 {pct.get('p99', 0)}ms / "
-        f"平均 {sm.get('ttft_avg_ms', 0)}ms",
+        (
+            f"- TTFT: P50 {pct.get('p50')}ms / P95 {pct.get('p95')}ms / P99 {pct.get('p99')}ms / "
+            f"平均 {sm.get('ttft_avg_ms')}ms"
+            if sm.get('ttft_avg_ms') is not None
+            else "- TTFT: 未测得"
+        ),
     ]
     if sm.get('tpot_avg_ms') is not None:
         lines.append(f"- TPOT: 平均 {sm.get('tpot_avg_ms')}ms，P95 {sm.get('tpot_p95_ms')}ms")

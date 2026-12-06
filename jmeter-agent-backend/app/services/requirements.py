@@ -317,8 +317,9 @@ def sampler_routes(jmx_path: Optional[str]) -> dict[str, frozenset[str]]:
 
 
 def _matching_labels(summary: DetailedTestSummary, transaction: str,
-                     routes: Optional[dict[str, frozenset[str]]] = None) -> list[str]:
-    labels = list((summary.per_label or {}).keys())
+                     routes: Optional[dict[str, frozenset[str]]] = None,
+                     label_pool: Optional[list[str]] = None) -> list[str]:
+    labels = list((summary.per_label or {}).keys()) if label_pool is None else list(label_pool)
     exact = [label for label in labels if label == transaction]
     if exact:
         return exact
@@ -494,20 +495,21 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
             if item.scope in ('transaction', 'each') and (item.transaction or item.scope == 'each'):
                 if item.metric in _STREAMING_METRICS:
                     sm_per_label = (summary.streaming_metrics.per_label or {}) if summary.streaming_metrics else {}
-                    if item.scope == 'each':
-                        candidates = list(sm_per_label)
-                    else:
-                        needle = (item.transaction or '').lower()
-                        exact = [lbl for lbl in sm_per_label if lbl == item.transaction]
-                        candidates = exact or [lbl for lbl in sm_per_label if needle in lbl.lower()]
+                    candidates = (
+                        list(sm_per_label)
+                        if item.scope == 'each'
+                        else _matching_labels(summary, item.transaction, routes, label_pool=list(sm_per_label))
+                    )
                     values = {label: v for label in candidates
                               if (v := _streaming_label_value(sm_per_label[label], item.metric)) is not None}
+                    has_unmeasured_candidate = bool(candidates) and len(values) < len(candidates)
                 else:
                     per_label = summary.per_label or {}
                     candidates = list(per_label) if item.scope == 'each' else _matching_labels(summary, item.transaction, routes)
                     values = {label: v for label in candidates
                               if (v := _label_value(per_label[label], item.metric)) is not None}
-                actual = _worst(list(values.values()), item.operator) if values else None
+                    has_unmeasured_candidate = False
+                actual = None if has_unmeasured_candidate or not values else _worst(list(values.values()), item.operator)
                 labels = list(values) if item.scope == 'transaction' else \
                     [label for label, v in values.items() if not _passes(v, item.operator, item.value)]
             elif item.metric == 'throughput':
