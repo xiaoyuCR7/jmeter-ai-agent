@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 FINISHED_EVENTS = {'completed': 'test.completed', 'failed': 'test.failed', 'cancelled': 'test.cancelled'}
 CAPACITY_EVENTS = {'finished': 'capacity.completed', 'failed': 'capacity.failed', 'cancelled': 'capacity.cancelled'}
 CALLBACK_EXECUTION_EVENTS = {'test.completed', 'test.failed', 'test.cancelled', 'analysis.completed'}
-GOAL_EVENTS = {'goal.alert', 'goal.heartbeat'}
+GOAL_EVENTS = {'goal.alert', 'goal.heartbeat', 'goal.completed', 'goal.failed'}
 # Seconds to wait before each retry; network errors, 408, 429 and 5xx are retried.
 RETRY_DELAYS = (1.0, 5.0, 15.0)
 

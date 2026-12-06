@@ -52,7 +52,8 @@ async def create_watch_goal(
 
 
 async def update_watch_goal_status(goal_id: str, action: str) -> dict:
-    return await goal_runtime.update_status(goal_id, action)
+    updated = await goal_runtime.update_status(goal_id, action)
+    return {"goal": updated}
 
 
 goal_tools: list[Tool] = [
