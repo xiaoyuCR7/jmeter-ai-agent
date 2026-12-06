@@ -134,6 +134,7 @@ async def start_test(
     skip_resource_check: bool = False,
     callback_url: Optional[str] = None,
     callback_tag: Optional[str] = None,
+    git_context: Optional[dict] = None,
 ) -> dict:
     """Start a JMeter test plan in the background, after a check of the machine's load."""
     return await _start(
@@ -143,6 +144,7 @@ async def start_test(
         wait_for_resources=not skip_resource_check,
         callback_url=callback_url,
         callback_tag=callback_tag,
+        git_context=git_context,
     )
 
 
@@ -307,6 +309,22 @@ jmeter_tools = [
                 "callback_tag": {
                     "type": "string",
                     "description": "Optional caller correlation tag echoed back in the webhook payload",
+                },
+                "git_context": {
+                    "type": "object",
+                    "description": "Optional Git metadata for regression attribution",
+                    "properties": {
+                        "repo_slug": {"type": "string"},
+                        "branch": {"type": "string"},
+                        "git_sha": {"type": "string"},
+                        "base_sha": {"type": "string"},
+                        "pr_number": {"type": "integer"},
+                        "commit_message": {"type": "string"},
+                        "changed_files": {"type": "array", "items": {"type": "string"}},
+                        "diff_stat": {"type": "string"},
+                        "diff_excerpt": {"type": "string"},
+                    },
+                    "additionalProperties": False,
                 },
             },
             "required": ["jmx_path"],

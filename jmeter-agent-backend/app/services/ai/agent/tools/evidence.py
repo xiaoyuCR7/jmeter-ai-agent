@@ -355,6 +355,49 @@ async def start_verification_run(hypothesis_id: str) -> dict:
             'note': 'The hypothesis is judged automatically once this run finishes.'}
 
 
+async def inspect_git_changes(head_sha: str | None = None, base_sha: str | None = None) -> dict:
+    """Read-only inspection of Git commits/diff between base_sha and head_sha."""
+    import asyncio
+    from app.services import git_context as git_context_service
+    try:
+        ctx = await asyncio.to_thread(
+            git_context_service.inspect_git_changes,
+            head_sha=head_sha,
+            base_sha=base_sha,
+        )
+        return ctx.model_dump()
+    except ValueError as err:
+        return {'error': str(err)}
+
+
+async def run_watchdog_investigation(execution_id: str, deterministic_only: bool = False) -> dict:
+    """Run read-only WatchdogAgent triage on one finished execution."""
+    from app.services.ai.agents.watchdog_agent import WatchdogAgent
+    try:
+        report = await WatchdogAgent().investigate(
+            execution_id,
+            deterministic_only=deterministic_only,
+        )
+        return report.model_dump()
+    except (LookupError, ValueError) as err:
+        return {'error': str(err)}
+
+
+inspect_git_changes_tool = Tool(
+    name='inspect_git_changes',
+    description=('Read-only Git diff inspection between two validated commit SHAs (7-40 hex chars) '
+                 'in GIT_REPO_ROOT. Returns changed_files, diff_stat, and truncated diff_excerpt.'),
+    parameters={
+        'type': 'object',
+        'properties': {
+            'head_sha': {'type': 'string', 'description': 'Head commit SHA (7-40 hex chars)'},
+            'base_sha': {'type': 'string', 'description': 'Optional base commit SHA (7-40 hex chars)'},
+        },
+    },
+    handler=inspect_git_changes,
+    risk='read',
+)
+
 evidence_tools = [
     Tool(
         name='get_performance_requirements',
@@ -454,5 +497,22 @@ evidence_tools = [
         handler=start_verification_run,
         risk='execute',
         preview=verification_run_preview,
+    ),
+    inspect_git_changes_tool,
+    Tool(
+        name='run_watchdog_investigation',
+        description=('Read-only proactive triage for a finished execution: correlates baseline/requirement '
+                     'regressions with Git diffs, outputs falsifiable hypotheses and verification guidance '
+                     'without ever triggering JMeter runs.'),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'execution_id': {'type': 'string'},
+                'deterministic_only': {'type': 'boolean', 'description': 'Skip LLM reasoning and return deterministic report only'},
+            },
+            'required': ['execution_id'],
+        },
+        handler=run_watchdog_investigation,
+        risk='read',
     ),
 ]
