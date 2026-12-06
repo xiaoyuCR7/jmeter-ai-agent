@@ -484,12 +484,18 @@ async def send_goal_event(
     if event not in GOAL_EVENTS:
         raise ValueError(f'Unsupported goal event: {event}')
     allowed_keys = set(only_destinations) if only_destinations is not None else None
-    targets: list[tuple[str, str, bool]] = []
+    targets: list[tuple[list[str], str, bool]] = []
     if settings.WEBHOOK_URL and (allowed_keys is None or 'global' in allowed_keys):
-        targets.append(('global', settings.WEBHOOK_URL, False))
+        targets.append((['global'], settings.WEBHOOK_URL, False))
     if callback_url and (allowed_keys is None or 'callback' in allowed_keys):
-        if all(existing_url != callback_url for _, existing_url, _ in targets):
-            targets.append(('callback', callback_url, True))
+        matched = False
+        for keys, existing_url, _ in targets:
+            if existing_url == callback_url:
+                keys.append('callback')
+                matched = True
+                break
+        if not matched:
+            targets.append((['callback'], callback_url, True))
     resolved_delivery_id = (delivery_id or '').strip() or uuid.uuid4().hex
     if not targets:
         return {
@@ -508,7 +514,8 @@ async def send_goal_event(
 
     succeeded_destinations: list[str] = []
     failed_destinations: list[str] = []
-    for dest_key, url, validate_ssrf in targets:
+    succeeded_requests = 0
+    for dest_keys, url, validate_ssrf in targets:
         ok = await _deliver_payload(
             url,
             event,
@@ -517,13 +524,14 @@ async def send_goal_event(
             validate_ssrf=validate_ssrf,
         )
         if ok:
-            succeeded_destinations.append(dest_key)
+            succeeded_requests += 1
+            succeeded_destinations.extend(dest_keys)
         else:
-            failed_destinations.append(dest_key)
+            failed_destinations.extend(dest_keys)
     return {
         'delivered': len(failed_destinations) == 0 and len(targets) > 0,
         'attempted': len(targets),
-        'succeeded': len(succeeded_destinations),
+        'succeeded': succeeded_requests,
         'delivery_id': resolved_delivery_id,
         'succeeded_destinations': succeeded_destinations,
         'failed_destinations': failed_destinations,
