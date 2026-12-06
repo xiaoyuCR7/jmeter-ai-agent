@@ -102,6 +102,7 @@ class CapacitySearch(BaseModel):
     capacity_throughput: Optional[float] = None
     stop_reason: str = ''
     report_execution_id: Optional[str] = None  # The one step whose AI report covers the whole search.
+    callback_tag: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.now)
     finished_at: Optional[datetime] = None
 
@@ -255,7 +256,8 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
                                 max_error_rate: float = 1.0, confirm_stop: bool = True, refine_steps: int = 2,
                                 approved_sha256=None, confirm_production=False,
                                 expected_env_fingerprint: Optional[dict] = None,
-                                via_ticket: bool = False, approved_max_threads: Optional[int] = None):
+                                via_ticket: bool = False, approved_max_threads: Optional[int] = None,
+                                callback_url: Optional[str] = None, callback_tag: Optional[str] = None):
     """Prepare the first step now, so an approval or production prompt reaches the caller; run the rest after.
 
     ``confirm_stop`` runs a stopping load once more before believing it: one run is one sample. ``refine_steps``
@@ -270,6 +272,12 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
     if not 0 <= refine_steps <= MAX_REFINE_STEPS:
         raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                             f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
+    validated_callback_url: Optional[str] = None
+    if callback_url is not None and str(callback_url).strip():
+        from app.services import notifications
+        validated_callback_url = await asyncio.to_thread(
+            notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
+        )
     steps = capacity_steps(start_threads, max_threads, factor)
     step0_violation = _check_step_policy(
         plan,
@@ -281,6 +289,7 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         raise ValueError(step0_violation)
     search = CapacitySearch(id=uuid.uuid4().hex, plan_id=plan_id, project_id=plan.project_id,
                             max_error_rate=max_error_rate, confirm_stop=confirm_stop, refine_steps=refine_steps,
+                            callback_tag=str(callback_tag) if callback_tag else None,
                             steps=[CapacityStep(threads=n) for n in steps])
     first = await execution_lifecycle.prepare(
         plan.jmx_path, test_plan_id=plan_id, approved_sha256=approved_sha256, confirm_production=confirm_production,
@@ -293,6 +302,7 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         expected_env_fingerprint=expected_env_fingerprint,
         via_ticket=via_ticket,
         approved_max_threads=approved_max_threads,
+        callback_url=validated_callback_url,
     ))
     return search
 
@@ -355,6 +365,7 @@ async def _search(
     expected_env_fingerprint: Optional[dict] = None,
     via_ticket: bool = False,
     approved_max_threads: Optional[int] = None,
+    callback_url: Optional[str] = None,
 ) -> None:
     approvals = {
         'approved_sha256': approved_sha256,
@@ -438,6 +449,11 @@ async def _search(
         search.finished_at = datetime.now()
         _save(search)
         _running.pop(search.id, None)
+        try:
+            from app.services import notifications
+            notifications.notify_capacity_finished(search, callback_url=callback_url)
+        except Exception as notify_err:
+            logger.warning('Failed to schedule capacity callback for %s: %s', search.id, notify_err)
 
 
 async def _refine(search: CapacitySearch, plan, approvals: dict, previous: CapacityStep, stopped: CapacityStep,
