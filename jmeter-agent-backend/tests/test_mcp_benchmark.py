@@ -355,7 +355,7 @@ def test_mcp_template_security_and_structural_controls():
     assert "IfController" in xml_text
     assert "Weight x3 (heavy)" in xml_text
     # Separate initialize handshake per tool call in new_session_per_request mode
-    assert xml_text.count('testname="mcp:initialize"') == 2
+    assert xml_text.count('testname="mcp-lifecycle:initialize"') == 2
 
 
 @pytest.mark.asyncio
@@ -754,20 +754,24 @@ def test_report_parser_excludes_mcp_maintenance_labels_from_aggregates_and_sse_b
     jtl = tmp_path / "result.jtl"
     jtl.write_text(
         "timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect\n"
-        "1700000000000,10,mcp:initialize,200,OK,TG 1-1,text,true,,100,100,1,1,http://127.0.0.1/mcp,10,0,1\n"
-        "1700000000015,5,mcp:notifications/initialized,202,Accepted,TG 1-1,text,true,,0,50,1,1,http://127.0.0.1/mcp,5,0,0\n"
+        "1700000000000,10,mcp-lifecycle:initialize,200,OK,TG 1-1,text,true,,100,100,1,1,http://127.0.0.1/mcp,10,0,1\n"
+        "1700000000015,5,mcp-lifecycle:notifications/initialized,202,Accepted,TG 1-1,text,true,,0,50,1,1,http://127.0.0.1/mcp,5,0,0\n"
         "1700000000025,20,mcp:fail_tool,200,OK,TG 1-1,text,false,isError,120,80,1,1,http://127.0.0.1/mcp,20,0,0\n"
-        "1700000000050,500,mcp:session_cleanup,405,Method Not Allowed,TG 1-1,text,true,,0,40,1,1,http://127.0.0.1/mcp,500,0,0\n",
+        "1700000000040,40,mcp:initialize,200,OK,TG 1-1,text,true,,140,90,1,1,http://127.0.0.1/mcp,40,0,0\n"
+        "1700000000050,500,mcp-lifecycle:session_cleanup,405,Method Not Allowed,TG 1-1,text,true,,0,40,1,1,http://127.0.0.1/mcp,500,0,0\n",
         encoding="utf-8",
     )
     summary = ReportParser().parse_jtl(str(jtl))
-    assert summary.total_requests == 1
-    assert summary.error_rate == 100.0
-    assert summary.avg_response_time == 20.0
+    # Both mcp:fail_tool and a user tool literally named "initialize" (mcp:initialize) stay in aggregates;
+    # lifecycle handshake/cleanup rows (mcp-lifecycle:*) remain in per_label with is_maintenance=True.
+    assert summary.total_requests == 2
+    assert summary.error_rate == 50.0
+    assert summary.avg_response_time == 30.0
     assert summary.per_label is not None
     assert "mcp:fail_tool" in summary.per_label
-    assert "mcp:initialize" in summary.per_label and summary.per_label["mcp:initialize"]["is_maintenance"] is True
-    assert "mcp:session_cleanup" in summary.per_label and summary.per_label["mcp:session_cleanup"]["is_maintenance"] is True
+    assert "mcp:initialize" in summary.per_label and not summary.per_label["mcp:initialize"].get("is_maintenance")
+    assert "mcp-lifecycle:initialize" in summary.per_label and summary.per_label["mcp-lifecycle:initialize"]["is_maintenance"] is True
+    assert "mcp-lifecycle:session_cleanup" in summary.per_label and summary.per_label["mcp-lifecycle:session_cleanup"]["is_maintenance"] is True
 
 
 @pytest.mark.asyncio

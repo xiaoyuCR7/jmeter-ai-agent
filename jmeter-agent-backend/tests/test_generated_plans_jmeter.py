@@ -297,7 +297,7 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         reuse_dir.mkdir()
         rows = run_plan(plan, reuse_dir)
         by_label = {row['label']: row for row in rows}
-        assert by_label['mcp:initialize']['success'] == 'true'
+        assert by_label['mcp-lifecycle:initialize']['success'] == 'true'
         assert by_label['mcp:echo']['success'] == 'true'
         assert by_label['mcp:echo_two']['success'] == 'true'
         assert by_label['mcp:wrong_id']['success'] == 'false'
@@ -349,7 +349,7 @@ def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
         assert len(tool_sids) == 2 and len(set(tool_sids)) == 2
         assert set(tool_sids).issubset(set(state["deleted_sessions"]))
         # Best-effort cleanup tolerates 405 without failing and carries negotiated MCP-Protocol-Version
-        cleanup_rows = [r for r in per_req_rows if r['label'] == 'mcp:session_cleanup']
+        cleanup_rows = [r for r in per_req_rows if r['label'] == 'mcp-lifecycle:session_cleanup']
         assert len(cleanup_rows) == 2 and all(r['success'] == 'true' for r in cleanup_rows)
         assert any(kind == 'delete' and ver == '2025-06-18' for kind, ver in state["seen_versions"])
     finally:
