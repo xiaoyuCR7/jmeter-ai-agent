@@ -342,7 +342,7 @@ class ExecutionLifecycle:
     async def prepare(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None, confirm_production=False,
                       threads=None, purpose=None, expected_env_fingerprint: dict | None = None,
-                      callback_url: str | None = None, callback_tag: str | None = None):
+                      callback_url: str | None = None, callback_tag: str | None = None, git_context: dict | None = None):
         """``approved_sha256`` is the user's approval to run these exact bytes on this machine.
 
         ``threads`` runs the plan scaled to that many users (the plan file is not changed);
@@ -356,6 +356,10 @@ class ExecutionLifecycle:
             validated_callback_url = await asyncio.to_thread(
                 notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
             )
+        sanitized_git: dict | None = None
+        if git_context is not None:
+            from app.services import git_context as git_context_service
+            sanitized_git = git_context_service.sanitize_git_context(git_context)
         execution_id = validate_id(execution_id or uuid.uuid4().hex)
         path = await self._validate_source(jmx_path)
         # The bytes checked here are the bytes snapshotted and run.
@@ -444,6 +448,8 @@ class ExecutionLifecycle:
             if callback_tag:
                 cb_entry['tag'] = str(callback_tag)
             context_snapshot['callback'] = cb_entry
+        if sanitized_git:
+            context_snapshot['git'] = sanitized_git
         execution = TestExecutionInfo(
             id=execution_id, project_id=plan.project_id, test_plan_id=plan.id,
             status=TestExecutionStatus.PENDING, jmx_path=str(snapshot),
@@ -675,13 +681,15 @@ class ExecutionLifecycle:
                       project_id='default', test_config=None, approved_sha256=None,
                       confirm_production=False, threads=None, purpose=None,
                       expected_env_fingerprint: dict | None = None,
-                      callback_url: str | None = None, callback_tag: str | None = None, **kwargs):
+                      callback_url: str | None = None, callback_tag: str | None = None,
+                      git_context: dict | None = None, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
                                        threads=threads, purpose=purpose,
                                        expected_env_fingerprint=expected_env_fingerprint,
-                                       callback_url=callback_url, callback_tag=callback_tag)
+                                       callback_url=callback_url, callback_tag=callback_tag,
+                                       git_context=git_context)
         return await self._run_prepared(execution, **kwargs)
 
     async def _run_prepared(self, execution, **kwargs):
@@ -709,13 +717,15 @@ class ExecutionLifecycle:
                      project_id='default', test_config=None, approved_sha256=None,
                      confirm_production=False, threads=None, purpose=None,
                      expected_env_fingerprint: dict | None = None,
-                     callback_url: str | None = None, callback_tag: str | None = None, **kwargs):
+                     callback_url: str | None = None, callback_tag: str | None = None,
+                     git_context: dict | None = None, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
                                        threads=threads, purpose=purpose,
                                        expected_env_fingerprint=expected_env_fingerprint,
-                                       callback_url=callback_url, callback_tag=callback_tag)
+                                       callback_url=callback_url, callback_tag=callback_tag,
+                                       git_context=git_context)
         self.submit_prepared(execution, **kwargs)
         return execution
 
