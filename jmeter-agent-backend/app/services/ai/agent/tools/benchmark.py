@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import ipaddress
 import os
+from pathlib import Path
+import re
+import uuid
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from app.core.config import settings
+from app.core.ids import validate_id
 from app.services.ai.agent.tool_registry import Tool
 from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
 
@@ -57,6 +63,28 @@ def _resolve_runtime_headers(
                 runtime_headers["Authorization"] = f"Bearer {resolved_key}"
 
     return runtime_headers
+
+
+def _validate_mcp_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(tool_calls, list) or not tool_calls:
+        raise ValueError("tool_calls must be a non-empty list of {'name': str, 'arguments'?: dict, 'weight'?: int}")
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(tool_calls):
+        if not isinstance(item, dict):
+            raise ValueError(f"tool_calls[{idx}] must be an object")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"tool_calls[{idx}].name must be a non-empty string")
+        args = item.get("arguments")
+        if args is None:
+            args = {}
+        elif not isinstance(args, dict):
+            raise ValueError(f"tool_calls[{idx}].arguments must be an object")
+        raw_weight = item.get("weight", 1)
+        if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)) or int(raw_weight) < 1:
+            raise ValueError(f"tool_calls[{idx}].weight must be an integer >= 1")
+        normalized.append({"name": name, "arguments": args, "weight": min(20, int(raw_weight))})
+    return normalized
 
 
 async def run_llm_benchmark(
@@ -153,6 +181,270 @@ async def run_llm_benchmark(
     }
 
 
+async def inspect_mcp_server(
+    target_url: str,
+    api_key: Optional[str] = None,
+    api_key_env: Optional[str] = None,
+    headers: Optional[dict[str, str]] = None,
+    timeout_seconds: float = 15.0,
+) -> dict[str, Any]:
+    """Read-only discovery of a Streamable-HTTP MCP server (initialize + tools/list); never invokes tools."""
+    from app.services.mcp_benchmark import discover_mcp_server
+
+    # Enforce policy allowed_api_key_envs before reading process credentials (inspect_mcp_server is risk='read').
+    if api_key_env is not None and str(api_key_env).strip():
+        env_name = str(api_key_env).strip()
+        policy_path = (settings.POLICY_FILE or "").strip()
+        if policy_path or settings.DEPLOY_MODE == "headless":
+            from app.services.policy import load_policy
+
+            evaluator = load_policy(policy_path)
+            if evaluator.config is None:
+                raise ValueError(evaluator.load_error or "Policy file could not be loaded (fail-closed)")
+            if env_name not in evaluator.config.allowed_api_key_envs:
+                raise ValueError(
+                    f"Environment credential '{env_name}' is not in policy allowed_api_key_envs"
+                )
+
+    runtime_headers = _resolve_runtime_headers(
+        protocol="mcp_streamable_http",
+        api_key=api_key,
+        api_key_env=api_key_env,
+        headers=headers,
+    )
+    return await discover_mcp_server(
+        target_url,
+        headers=runtime_headers,
+        timeout_seconds=max(1.0, float(timeout_seconds or 15.0)),
+    )
+
+
+async def generate_mcp_test_plan(
+    target_url: str,
+    tool_calls: list[dict[str, Any]],
+    concurrency: int = 5,
+    duration_seconds: int = 30,
+    ramp_up_seconds: int = 5,
+    session_mode: str = "reuse_session",
+    protocol_version: str = "2025-03-26",
+    headers: Optional[dict[str, str]] = None,
+    project_id: str = "default",
+    name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Generate a zero-Groovy, jmx_lint-clean JMeter JMX test plan for an MCP Streamable-HTTP server."""
+    from app.models.schemas import TestConfig, TestPlanInfo
+    from app.services.engines.async_stream_engine import sanitize_target_url
+    from app.services.execution_lifecycle import execution_lifecycle
+    from app.services.jmeter import jmx_lint, script_risk
+    from app.services.jmeter.mcp_template import generate_mcp_jmx
+    from app.services.mcp_benchmark import resolve_and_validate_mcp_target_url
+
+    if isinstance(concurrency, bool) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
+        raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
+    if isinstance(duration_seconds, bool) or int(duration_seconds) < 1:
+        raise ValueError("duration_seconds must be >= 1")
+    clean_calls = _validate_mcp_tool_calls(tool_calls)
+    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    sanitized_url = sanitize_target_url(validated_url)
+    pid = validate_id(project_id or "default")
+
+    plan_name = (name or f"MCP Load Test ({len(clean_calls)} tools)").strip()
+    xml_text = generate_mcp_jmx(
+        sanitized_url,
+        clean_calls,
+        concurrency=int(concurrency),
+        duration_seconds=int(duration_seconds),
+        ramp_up_seconds=max(0, int(ramp_up_seconds or 0)),
+        session_mode=session_mode,
+        protocol_version=protocol_version,
+        headers=headers,
+        pinned_ips=resolved_ips,
+        test_name=plan_name,
+    )
+    lint_issues = jmx_lint.lint(xml_text)
+    if lint_issues:
+        raise ValueError(f"Generated MCP JMX failed jmx_lint: {lint_issues[:3]}")
+    if script_risk.scan(xml_text.encode("utf-8")):
+        raise ValueError("Generated MCP JMX must remain zero-Groovy / zero-script")
+
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", plan_name).strip("_")[:40] or "mcp_plan"
+    plan_dir = Path(settings.TEST_PLANS_DIR).resolve() / pid
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    plan_id = uuid.uuid4().hex
+    jmx_path = plan_dir / f"mcp_{slug}_{plan_id[:8]}.jmx"
+    jmx_path.write_text(xml_text, encoding="utf-8")
+
+    plan = await execution_lifecycle.register_plan(
+        TestPlanInfo(
+            id=plan_id,
+            project_id=pid,
+            name=plan_name,
+            jmx_path=str(jmx_path),
+            created_at=datetime.now(),
+            test_config=TestConfig(
+                test_type="custom",
+                concurrent_users=int(concurrency),
+                duration_seconds=int(duration_seconds),
+                ramp_up_seconds=max(0, int(ramp_up_seconds or 0)),
+            ),
+            endpoints_count=len(clean_calls),
+        )
+    )
+    return {
+        "test_plan_id": plan.id,
+        "project_id": plan.project_id,
+        "jmx_path": plan.jmx_path,
+        "tool_count": len(clean_calls),
+        "session_mode": session_mode,
+        "target_url": sanitized_url,
+    }
+
+
+async def run_mcp_benchmark(
+    target_url: str,
+    tool_calls: list[dict[str, Any]],
+    engine: str = "async_stream",
+    concurrency: int = 2,
+    duration_seconds: int = 30,
+    ramp_up_seconds: int = 0,
+    session_mode: str = "reuse_session",
+    protocol_version: str = "2025-03-26",
+    request_timeout_seconds: float = 30.0,
+    api_key: Optional[str] = None,
+    api_key_env: Optional[str] = None,
+    headers: Optional[dict[str, str]] = None,
+    project_id: str = "default",
+    callback_url: Optional[str] = None,
+    callback_tag: Optional[str] = None,
+    git_context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Run an MCP Streamable-HTTP load test via native async_stream (default, zero-Java) or JMeter."""
+    from app.services.confirmations import approved_details
+    from app.services.execution_lifecycle import execution_lifecycle
+    from app.services.mcp_benchmark import resolve_and_validate_mcp_target_url
+
+    eng = (engine or "async_stream").strip().lower()
+    if eng not in ("async_stream", "jmeter"):
+        raise ValueError("engine must be 'async_stream' or 'jmeter'")
+    mode = (session_mode or "reuse_session").strip().lower()
+    if mode not in ("reuse_session", "new_session_per_request"):
+        raise ValueError("session_mode must be 'reuse_session' or 'new_session_per_request'")
+    if isinstance(concurrency, bool) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
+        raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
+    if isinstance(duration_seconds, bool) or float(duration_seconds) <= 0:
+        raise ValueError("duration_seconds must be > 0")
+
+    clean_calls = _validate_mcp_tool_calls(tool_calls)
+    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    runtime_headers = _resolve_runtime_headers(
+        protocol="mcp_streamable_http",
+        api_key=api_key,
+        api_key_env=api_key_env,
+        headers=headers,
+    )
+
+    parts = urlsplit(validated_url)
+    all_loopback = bool(resolved_ips) and all(ipaddress.ip_address(ip).is_loopback for ip in resolved_ips)
+    if parts.scheme.lower() == "http" and not all_loopback and (runtime_headers or bool(parts.query)):
+        raise ValueError(
+            "Refusing to transmit MCP credentials, custom headers, or URL query parameters "
+            "over plain HTTP to a non-loopback address; use HTTPS"
+        )
+
+    shown = approved_details.get() or {}
+    pid = project_id or "default"
+
+    if eng == "jmeter":
+        if runtime_headers:
+            raise ValueError(
+                "JMeter MCP engine does not pass runtime credentials/headers in-memory; "
+                "use engine='async_stream' for authenticated MCP benchmarks"
+            )
+        if parts.query:
+            raise ValueError(
+                "JMeter MCP engine cannot forward URL query parameters without persisting them; "
+                "use engine='async_stream' for query-bearing MCP endpoints"
+            )
+        plan_info = await generate_mcp_test_plan(
+            target_url=validated_url,
+            tool_calls=clean_calls,
+            concurrency=int(concurrency),
+            duration_seconds=max(1, int(duration_seconds)),
+            ramp_up_seconds=max(0, int(ramp_up_seconds or 0)),
+            session_mode=mode,
+            protocol_version=protocol_version,
+            project_id=pid,
+        )
+        execution = await execution_lifecycle.submit(
+            plan_info["jmx_path"],
+            test_plan_id=plan_info["test_plan_id"],
+            project_id=pid,
+            confirm_production=bool(shown.get("production_approved")),
+            expected_env_fingerprint=shown.get("env_fingerprint"),
+            callback_url=callback_url,
+            callback_tag=callback_tag,
+            git_context=git_context,
+        )
+        return {
+            "execution_id": execution.id,
+            "test_plan_id": plan_info["test_plan_id"],
+            "status": execution.status.value,
+            "engine": "jmeter",
+            "session_mode": mode,
+            "tool_count": len(clean_calls),
+            "note": "JMeter MCP benchmark started in the background. Poll get_execution_status to monitor progress.",
+        }
+
+    workload_spec = {
+        "workload_kind": "mcp",
+        "target_url": validated_url,
+        "protocol": "mcp_streamable_http",
+        "protocol_version": (protocol_version or "2025-03-26").strip() or "2025-03-26",
+        "session_mode": mode,
+        "tool_calls": clean_calls,
+        "concurrency": int(concurrency),
+        "duration_seconds": float(duration_seconds),
+        "ramp_up_seconds": max(0.0, float(ramp_up_seconds or 0)),
+        "request_timeout_seconds": max(1.0, float(request_timeout_seconds or 30.0)),
+    }
+    execution = await execution_lifecycle.submit_native_workload(
+        workload_spec,
+        engine="async_stream",
+        project_id=pid,
+        runtime_headers=runtime_headers,
+        runtime_target_url=validated_url,
+        expected_env_fingerprint=shown.get("env_fingerprint"),
+        callback_url=callback_url,
+        callback_tag=callback_tag,
+        git_context=git_context,
+    )
+    return {
+        "execution_id": execution.id,
+        "status": execution.status.value,
+        "engine": "async_stream",
+        "session_mode": mode,
+        "tool_count": len(clean_calls),
+        "note": (
+            "MCP Streamable-HTTP benchmark started in the background. Poll get_execution_status at measured intervals, "
+            "then call get_execution_evidence and verify_report_claims once completed."
+        ),
+    }
+
+
+_MCP_TOOL_CALL_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "MCP tool name to invoke via tools/call"},
+            "arguments": {"type": "object", "description": "JSON arguments object passed to the tool"},
+            "weight": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1},
+        },
+        "required": ["name"],
+    },
+    "minItems": 1,
+}
+
 benchmark_tools = [
     Tool(
         name="run_llm_benchmark",
@@ -185,6 +477,93 @@ benchmark_tools = [
             "required": ["target_url", "model", "duration_seconds"],
         },
         handler=run_llm_benchmark,
+        risk="execute",
+    ),
+    Tool(
+        name="inspect_mcp_server",
+        description=(
+            "Read-only discovery of a Streamable-HTTP MCP server. Executes initialize -> notifications/initialized -> "
+            "tools/list and returns discovered tools, input schemas, and skeleton argument templates without calling any tool."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target_url": {"type": "string", "description": "Full http(s) MCP Streamable-HTTP endpoint URL (e.g. http://127.0.0.1:8080/mcp)"},
+                "api_key": {"type": "string", "description": "Optional API key (kept in memory only)"},
+                "api_key_env": {"type": "string", "description": "Preferred: BENCH_* environment variable name holding the API key"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional extra HTTP headers (kept in memory only)"},
+                "timeout_seconds": {"type": "number", "minimum": 1, "default": 15},
+            },
+            "required": ["target_url"],
+        },
+        handler=inspect_mcp_server,
+        risk="read",
+    ),
+    Tool(
+        name="generate_mcp_test_plan",
+        description=(
+            "Generate a zero-Groovy, jmx_lint-clean JMeter JMX test plan for an MCP Streamable-HTTP server "
+            "returning application/json responses (with JSON-RPC 2.0 session initialization, Mcp-Session-Id and "
+            "MCP-Protocol-Version handling, and JSONPath envelope/isError assertions). For SSE-streaming or "
+            "authenticated remote MCP endpoints, use run_mcp_benchmark with engine='async_stream'."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target_url": {"type": "string", "description": "Full http(s) MCP Streamable-HTTP endpoint URL"},
+                "tool_calls": _MCP_TOOL_CALL_SCHEMA,
+                "concurrency": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_CONCURRENCY, "default": 5},
+                "duration_seconds": {"type": "integer", "minimum": 1, "default": 30},
+                "ramp_up_seconds": {"type": "integer", "minimum": 0, "default": 5},
+                "session_mode": {"type": "string", "enum": ["reuse_session", "new_session_per_request"], "default": "reuse_session"},
+                "protocol_version": {"type": "string", "default": "2025-03-26"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional header names (values parameterized via JMeter properties, never written to disk)"},
+                "project_id": {"type": "string", "default": "default"},
+                "name": {"type": "string", "description": "Optional human-readable test plan name"},
+            },
+            "required": ["target_url", "tool_calls"],
+        },
+        handler=generate_mcp_test_plan,
+        risk="write",
+    ),
+    Tool(
+        name="run_mcp_benchmark",
+        description=(
+            "Run a load test against a Streamable-HTTP MCP server using the zero-Java native async_stream engine (default) "
+            "or JMeter. Detects HTTP 200 JSON-RPC error objects and result.isError=true as real failures."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target_url": {"type": "string", "description": "Full http(s) MCP Streamable-HTTP endpoint URL"},
+                "tool_calls": _MCP_TOOL_CALL_SCHEMA,
+                "engine": {
+                    "type": "string",
+                    "enum": ["async_stream", "jmeter"],
+                    "default": "async_stream",
+                    "description": (
+                        "Execution engine: 'async_stream' (default, zero-Java, supports JSON and SSE responses plus "
+                        "authenticated/query-bearing remote MCP targets) or 'jmeter' (zero-Groovy JMX plan for "
+                        "unauthenticated application/json MCP responses only; SSE-streaming servers require 'async_stream')."
+                    ),
+                },
+                "concurrency": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_CONCURRENCY, "default": 2},
+                "duration_seconds": {"type": "integer", "minimum": 1, "default": 30},
+                "ramp_up_seconds": {"type": "integer", "minimum": 0, "default": 0},
+                "session_mode": {"type": "string", "enum": ["reuse_session", "new_session_per_request"], "default": "reuse_session"},
+                "protocol_version": {"type": "string", "default": "2025-03-26"},
+                "request_timeout_seconds": {"type": "number", "minimum": 1, "default": 30},
+                "api_key": {"type": "string", "description": "Optional API key (kept in memory only, redacted in approval tickets)"},
+                "api_key_env": {"type": "string", "description": "Preferred: BENCH_* environment variable name holding the API key"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional extra HTTP headers (kept in memory only)"},
+                "project_id": {"type": "string", "default": "default"},
+                "callback_url": {"type": "string", "description": "Optional HTTPS webhook URL (must match WEBHOOK_ALLOWED_HOSTS)"},
+                "callback_tag": {"type": "string", "description": "Optional correlation tag echoed in callback payload"},
+                "git_context": {"type": "object", "description": "Optional Git commit/PR metadata for regression attribution"},
+            },
+            "required": ["target_url", "tool_calls", "duration_seconds"],
+        },
+        handler=run_mcp_benchmark,
         risk="execute",
     ),
 ]

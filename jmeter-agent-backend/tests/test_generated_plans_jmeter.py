@@ -167,3 +167,190 @@ def test_load_check_tells_jmeter_refusal_from_a_good_plan(service, monkeypatch):
     refused = check(plan.replace('</CookieManager>', '</CookieManager><hashTree/>', 1).replace('<CacheManager', '<NoSuchElement', 1)
                     .replace('</CacheManager>', '</NoSuchElement>', 1))
     assert refused['checked'] and refused['ok'] is False
+
+
+def test_mcp_jmx_template_runs_clean_and_catches_jsonrpc_errors(tmp_path):
+    from app.services.jmeter import script_risk
+    from app.services.jmeter.mcp_template import generate_mcp_jmx
+
+    state = {
+        "init_count": 0,
+        "seen_sessions": [],
+        "seen_hosts": [],
+        "seen_accepts": [],
+        "seen_versions": [],
+        "seen_ids": [],
+        "deleted_sessions": [],
+        "fail_notif": False,
+        "tool_hits": Counter(),
+    }
+
+    class MCPHandler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def _reply(self, status, body, session_id=None):
+            data = json.dumps(body).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            if session_id:
+                self.send_header('Mcp-Session-Id', session_id)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_DELETE(self):
+            sid = self.headers.get('Mcp-Session-Id')
+            if sid:
+                state["deleted_sessions"].append(sid)
+            state["seen_versions"].append(('delete', self.headers.get('MCP-Protocol-Version')))
+            # Return 405 to verify JMeter tolerates servers that decline DELETE without failing the run
+            self.send_response(405)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode('utf-8')
+            req = json.loads(raw)
+            method, req_id = req.get('method'), req.get('id')
+            state["seen_hosts"].append(self.headers.get('Host'))
+            state["seen_accepts"].append(self.headers.get('Accept') or '')
+            if req_id is not None:
+                state["seen_ids"].append(req_id)
+            sid = self.headers.get('Mcp-Session-Id')
+            if method == 'initialize':
+                state["init_count"] += 1
+                return self._reply(200, {
+                    'jsonrpc': '2.0', 'id': req_id,
+                    'result': {'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'mock', 'version': '1.0'}},
+                }, session_id=f'jmeter-sess-{state["init_count"]}')
+            if method == 'notifications/initialized':
+                state["seen_sessions"].append(('notif', sid))
+                state["seen_versions"].append(('notif', self.headers.get('MCP-Protocol-Version')))
+                if state["fail_notif"]:
+                    return self._reply(503, {'error': 'unavailable'})
+                self.send_response(202)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if method == 'tools/call':
+                name = (req.get('params') or {}).get('name')
+                state["seen_sessions"].append((name, sid))
+                state["seen_versions"].append((name, self.headers.get('MCP-Protocol-Version')))
+                state["tool_hits"][name] += 1
+                if name in ('echo', 'echo_two'):
+                    # Nested "error" and "isError":true text inside valid result must NOT false-fail
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'result': {
+                            'content': [{'type': 'text', 'text': '{"error": "nested", "isError": true}'}],
+                            'isError': False,
+                        },
+                    })
+                if name == 'wrong_id':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': 'wrong-response-id',
+                        'result': {'content': [{'type': 'text', 'text': 'mismatched'}], 'isError': False},
+                    })
+                if name == 'empty_obj':
+                    return self._reply(200, {})
+                if name == 'fail_rpc':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'error': {'code': -32000, 'message': 'rpc_boom'},
+                    })
+                if name == 'fail_tool':
+                    return self._reply(200, {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'result': {'content': [{'type': 'text', 'text': 'tool_boom'}], 'isError': True},
+                    })
+            return self._reply(400, {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'unknown'}})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), MCPHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        # 1. Reuse session + DNSCacheManager pinning + weighted tools + unique IDs + response ID & JSONPath assertions
+        pinned_url = f'http://mcp-pinned.invalid:{port}/mcp'
+        plan = generate_mcp_jmx(
+            pinned_url,
+            [
+                {'name': 'echo', 'arguments': {'text': 'hi'}, 'weight': 2},
+                {'name': 'echo_two', 'arguments': {}, 'weight': 1},
+                {'name': 'wrong_id', 'arguments': {}, 'weight': 1},
+                {'name': 'empty_obj', 'arguments': {}, 'weight': 1},
+                {'name': 'fail_rpc', 'arguments': {}, 'weight': 1},
+                {'name': 'fail_tool', 'arguments': {}, 'weight': 1},
+            ],
+            concurrency=1,
+            duration_seconds=0,
+            ramp_up_seconds=0,
+            iterations=1,
+            session_mode='reuse_session',
+            pinned_ips=('127.0.0.1',),
+        )
+        assert jmx_lint.lint(plan) == []
+        assert script_risk.scan(plan.encode('utf-8')) == []
+        reuse_dir = tmp_path / 'reuse'
+        reuse_dir.mkdir()
+        rows = run_plan(plan, reuse_dir)
+        by_label = {row['label']: row for row in rows}
+        assert by_label['mcp-lifecycle:initialize']['success'] == 'true'
+        assert by_label['mcp:echo']['success'] == 'true'
+        assert by_label['mcp:echo_two']['success'] == 'true'
+        assert by_label['mcp:wrong_id']['success'] == 'false'
+        assert by_label['mcp:empty_obj']['success'] == 'false'
+        assert by_label['mcp:fail_rpc']['success'] == 'false'
+        assert by_label['mcp:fail_tool']['success'] == 'false'
+        assert state["tool_hits"]['echo'] == 2
+        assert state["tool_hits"]['echo_two'] == 1
+        assert state["tool_hits"]['fail_rpc'] == 1
+        assert all(sid == 'jmeter-sess-1' for _, sid in state["seen_sessions"])
+        assert any(h == f'mcp-pinned.invalid:{port}' for h in state["seen_hosts"])
+        # Streamable-HTTP Accept header must advertise both application/json and text/event-stream
+        assert all('application/json' in a and 'text/event-stream' in a for a in state["seen_accepts"])
+        # Every JSON-RPC request in the session must have a unique ID across initialize & all tool samplers
+        assert len(state["seen_ids"]) == len(set(state["seen_ids"]))
+        # Negotiated protocolVersion (2025-06-18) must be sent on follow-up requests
+        assert all(ver == '2025-06-18' for _, ver in state["seen_versions"])
+
+        # 2. Failed handshake (notifications/initialized 503) must skip tools/call
+        state["fail_notif"] = True
+        state["tool_hits"].clear()
+        bad_dir = tmp_path / 'bad_handshake'
+        bad_dir.mkdir()
+        run_plan(plan, bad_dir)
+        assert sum(state["tool_hits"].values()) == 0
+        state["fail_notif"] = False
+
+        # 3. new_session_per_request creates a separate session per tool call and sends DELETE cleanup even on failure
+        state["seen_sessions"].clear()
+        state["deleted_sessions"].clear()
+        per_req_plan = generate_mcp_jmx(
+            f'http://127.0.0.1:{port}/mcp',
+            [
+                {'name': 'echo', 'arguments': {'text': 'a'}},
+                {'name': 'fail_tool', 'arguments': {}},
+            ],
+            concurrency=1,
+            duration_seconds=0,
+            ramp_up_seconds=0,
+            iterations=1,
+            session_mode='new_session_per_request',
+        )
+        assert jmx_lint.lint(per_req_plan) == []
+        assert script_risk.scan(per_req_plan.encode('utf-8')) == []
+        per_req_dir = tmp_path / 'per_req'
+        per_req_dir.mkdir()
+        per_req_rows = run_plan(per_req_plan, per_req_dir)
+        tool_sids = [sid for name, sid in state["seen_sessions"] if name in ('echo', 'fail_tool')]
+        assert len(tool_sids) == 2 and len(set(tool_sids)) == 2
+        assert set(tool_sids).issubset(set(state["deleted_sessions"]))
+        # Best-effort cleanup tolerates 405 without failing and carries negotiated MCP-Protocol-Version
+        cleanup_rows = [r for r in per_req_rows if r['label'] == 'mcp-lifecycle:session_cleanup']
+        assert len(cleanup_rows) == 2 and all(r['success'] == 'true' for r in cleanup_rows)
+        assert any(kind == 'delete' and ver == '2025-06-18' for kind, ver in state["seen_versions"])
+    finally:
+        server.shutdown()

@@ -611,6 +611,13 @@ def _latency_stats(parser, histogram: Counter, total: int, seconds: float) -> di
             "throughput": round(count / seconds, 2)}
 
 
+_MCP_MAINTENANCE_LABELS = frozenset({
+    "mcp-lifecycle:initialize",
+    "mcp-lifecycle:notifications/initialized",
+    "mcp-lifecycle:session_cleanup",
+})
+
+
 class _Accumulator:
     """Streaming JTL aggregation shared by the CSV and XML readers.
 
@@ -624,12 +631,14 @@ class _Accumulator:
     ``wants_second_pass``, then ``add_again`` for every row.
     """
 
-    def __init__(self):
+    def __init__(self, *, is_maintenance: bool = False):
+        self._is_maintenance = is_maintenance
         self.total = self.errors = self.received = self.sent = 0
         self.elapsed_sum = self.failed_sum = 0
         self.histogram = Counter()
         self.failed_histogram = Counter()  # Successes are the difference; failures are usually few.
         self.transactions = None  # Parent rows of Transaction Controllers, kept out of the totals.
+        self.maintenance = None  # MCP handshake/cleanup rows, kept in per_label and out of tool aggregates.
         self.bands = dict.fromkeys((name for name, _ in _RT_BANDS), 0)
         self.labels = {}
         self.error_details = defaultdict(lambda: {"count": 0, "messages": [], "labels": Counter()})
@@ -647,7 +656,7 @@ class _Accumulator:
 
     @property
     def has_samples(self) -> bool:
-        return bool(self.total or self.transactions)
+        return bool(self.total or self.transactions or self.maintenance)
 
     def add(self, *, elapsed, label, success, code, message, received, sent, ts,
             failure="", connect=0, latency=0, threads=0):
@@ -658,6 +667,14 @@ class _Accumulator:
             self.transactions.add(elapsed=elapsed, label=label, success=success, code=code, message="",
                                   received=received, sent=sent, ts=ts, failure=failure or message,
                                   connect=connect, latency=latency, threads=threads)
+            return
+        if not self._is_maintenance and label in _MCP_MAINTENANCE_LABELS:
+            # Keep MCP handshake/cleanup metrics in per_label without diluting tool aggregates.
+            if self.maintenance is None:
+                self.maintenance = _Accumulator(is_maintenance=True)
+            self.maintenance.add(elapsed=elapsed, label=label, success=success, code=code, message=message,
+                                 received=received, sent=sent, ts=ts, failure=failure,
+                                 connect=connect, latency=latency, threads=threads)
             return
         self.total += 1
         self.elapsed_sum += elapsed
@@ -744,7 +761,10 @@ class _Accumulator:
 
     def wants_second_pass(self) -> bool:
         """Whether the file must be read again; call once every row has been added."""
-        wanted = self.transactions is not None and self.transactions.wants_second_pass()
+        wanted = (
+            (self.transactions is not None and self.transactions.wants_second_pass())
+            or (self.maintenance is not None and self.maintenance.wants_second_pass())
+        )
         if not self.timed:
             return wanted
         duration = self._duration()
@@ -764,6 +784,11 @@ class _Accumulator:
             if self.transactions is not None:
                 self.transactions.add_again(elapsed=elapsed, label=label, success=success, message="",
                                             ts=ts, connect=connect, latency=latency, threads=threads)
+            return
+        if not self._is_maintenance and label in _MCP_MAINTENANCE_LABELS:
+            if self.maintenance is not None:
+                self.maintenance.add_again(elapsed=elapsed, label=label, success=success, message=message,
+                                           ts=ts, connect=connect, latency=latency, threads=threads)
             return
         if ts <= 0 or not self.width:
             return
@@ -837,7 +862,11 @@ class _Accumulator:
 
     def summary(self, parser) -> DetailedTestSummary:
         if not self.total:
-            return self.transactions.summary(parser)  # The plan only recorded parent samples.
+            if self.transactions is not None:
+                return self.transactions.summary(parser)  # The plan only recorded parent samples.
+            if self.maintenance is not None:
+                return self.maintenance.summary(parser)  # Handshake failed before any tool sample ran.
+            return parser._empty_summary()
         duration, segments = self._timeline()
         per_label = {}
         for label, stats in self.labels.items():
@@ -859,6 +888,9 @@ class _Accumulator:
         if self.transactions is not None:
             for label, stats in (self.transactions.summary(parser).per_label or {}).items():
                 per_label.setdefault(label, {**stats, "is_transaction": True})
+        if self.maintenance is not None:
+            for label, stats in (self.maintenance.summary(parser).per_label or {}).items():
+                per_label.setdefault(label, {**stats, "is_maintenance": True})
         p50, p90, p95, p99 = (round(v, 2) for v in parser._histogram_percentiles(self.histogram, self.total))
         errors = [ErrorDetail(error_type=key[:100], count=data["count"],
                               percentage=round(data["count"] / self.total * 100, 2),
