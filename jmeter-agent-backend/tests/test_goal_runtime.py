@@ -1,0 +1,367 @@
+"""Tests for PR-J: read-only GoalRuntime periodic regression watch, HMAC goal.alert, and crash-resume."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+from unittest.mock import AsyncMock
+
+from httpx import ASGITransport, AsyncClient
+import pytest
+
+from app.core.config import settings
+from app.core.time import utc_now_naive
+from app.main import app
+from app.models.db import GoalRunLogModel, WatchGoalModel, get_session_factory, init_db
+from app.models.schemas import (
+    DetailedTestSummary,
+    TestExecutionInfo,
+    TestExecutionStatus,
+)
+from app.services.ai.agents.watchdog_agent import WatchdogAgent, WatchdogReport
+from app.services.execution_lifecycle import ExecutionLifecycle, execution_lifecycle
+from app.services.goal_runtime import GoalRuntime, MAX_CONSECUTIVE_FAILURES
+from app.services.storage import store
+
+
+@pytest.fixture
+def webhook_receiver():
+    received: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            received.append(
+                {
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "raw_body": raw,
+                    "body": json.loads(raw.decode("utf-8")),
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{port}", received
+    finally:
+        srv.shutdown()
+
+
+def _seed_execution(
+    execution_id: str,
+    *,
+    project_id: str = "goal-proj",
+    test_plan_id: str = "plan-1",
+    end_time: datetime | None = None,
+    p95: float = 120.0,
+) -> TestExecutionInfo:
+    now = end_time or utc_now_naive()
+    exe = TestExecutionInfo(
+        id=execution_id,
+        project_id=project_id,
+        test_plan_id=test_plan_id,
+        status=TestExecutionStatus.COMPLETED,
+        start_time=now - timedelta(seconds=10),
+        end_time=now,
+        jmx_path="plan.jmx",
+        report_dir="",
+        summary=DetailedTestSummary(
+            total_requests=100,
+            avg_response_time=p95 * 0.6,
+            min_response_time=10.0,
+            max_response_time=p95 * 1.5,
+            p95_response_time=p95,
+            p99_response_time=p95 * 1.2,
+            error_rate=0.0,
+            throughput=10.0,
+            received_bytes_per_sec=1024.0,
+            sent_bytes_per_sec=512.0,
+            percentiles={"p50": p95 * 0.5, "p90": p95 * 0.9, "p95": p95, "p99": p95 * 1.2},
+        ),
+    )
+    store.executions[execution_id] = exe
+    return exe
+
+
+@pytest.mark.asyncio
+async def test_goal_creation_validation_and_limits(monkeypatch):
+    await init_db()
+    rt = GoalRuntime()
+    monkeypatch.setattr(settings, "GOAL_MIN_INTERVAL_SECONDS", 60)
+    monkeypatch.setattr(settings, "GOAL_MAX_ACTIVE", 2)
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["hooks.example.com"])
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", False)
+
+    # Interval below minimum rejected
+    with pytest.raises(ValueError, match="interval_seconds"):
+        await rt.create_goal(project_id="goal-proj", name="Too Fast", interval_seconds=10)
+
+    # watch_plan without test_plan_id rejected
+    with pytest.raises(ValueError, match="test_plan_id"):
+        await rt.create_goal(project_id="goal-proj", name="Missing Plan", goal_type="watch_plan")
+
+    # Non-whitelisted / metadata callback URL rejected
+    with pytest.raises(ValueError, match="not allowed|metadata|https"):
+        await rt.create_goal(
+            project_id="goal-proj",
+            name="Bad CB",
+            callback_url="http://169.254.169.254/latest/meta-data",
+        )
+
+    # Active goal limit enforced
+    g1 = await rt.create_goal(project_id="goal-proj", name="Active 1", interval_seconds=60)
+    g2 = await rt.create_goal(project_id="goal-proj", name="Active 2", interval_seconds=60)
+    with pytest.raises(ValueError, match="Active watch goal limit"):
+        await rt.create_goal(project_id="goal-proj", name="Active 3", interval_seconds=60)
+    # Clean up
+    await rt.update_status(g1["id"], "cancel")
+    await rt.update_status(g2["id"], "cancel")
+
+
+@pytest.mark.asyncio
+async def test_goal_watch_hmac_alert_dedup_cooldown_and_readonly_invariant(webhook_receiver, monkeypatch):
+    await init_db()
+    base_url, received = webhook_receiver
+    rt = GoalRuntime()
+
+    monkeypatch.setattr(settings, "WEBHOOK_URL", None)
+    monkeypatch.setattr(settings, "WEBHOOK_SECRET", "top-secret-hmac-key")
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["127.0.0.1"])
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", True)
+    monkeypatch.setattr(settings, "GOAL_MIN_INTERVAL_SECONDS", 60)
+
+    # Strictly read-only ironclad check: ExecutionLifecycle.run & submit must NEVER be called.
+    run_spy = AsyncMock(side_effect=AssertionError("GoalRuntime must never trigger ExecutionLifecycle.run"))
+    submit_spy = AsyncMock(side_effect=AssertionError("GoalRuntime must never trigger execution_lifecycle.submit"))
+    monkeypatch.setattr(ExecutionLifecycle, "run", run_spy)
+    monkeypatch.setattr(execution_lifecycle, "submit", submit_spy)
+
+    secret_cb = f"{base_url}/hooks/alert?token=super-secret-callback-token"
+    goal = await rt.create_goal(
+        project_id="goal-proj-watch",
+        name="Checkout Regression Watch",
+        goal_type="watch_project",
+        interval_seconds=60,
+        max_runs=3,
+        cooldown_seconds=1800,
+        deterministic_only=True,
+        callback_url=secret_cb,
+    )
+    assert goal["callback_host"] == "127.0.0.1"
+    assert goal["has_callback"] is True
+    assert "super-secret-callback-token" not in json.dumps(goal)
+    assert "callback_url_internal" not in goal
+
+    # Seed regression execution #1
+    t0 = utc_now_naive() - timedelta(minutes=2)
+    _seed_execution("exec-reg-1", project_id="goal-proj-watch", end_time=t0, p95=950.0)
+
+    async def fake_investigate(self, execution_id: str, *, deterministic_only: bool = False, persist_hypotheses: bool = True, **kwargs):
+        assert deterministic_only is True
+        assert persist_hypotheses is True
+        return WatchdogReport(
+            execution_id=execution_id,
+            project_id="goal-proj-watch",
+            test_plan_id="plan-1",
+            mode="deterministic",
+            gate_status="fail",
+            gate_reasons=["P95 regression exceeded threshold"],
+            summary_metrics={"total_requests": 100, "p95_response_time": 950.0, "error_rate": 0.0},
+            regression_findings=[{"metric": "p95", "delta_pct": 85.0}],
+            narrative=f"Execution `{execution_id}` gate=fail.",
+        )
+
+    monkeypatch.setattr(WatchdogAgent, "investigate", fake_investigate)
+
+    # 1. First tick detects exec-reg-1 regression and sends HMAC-signed goal.alert
+    processed = await rt.tick_once()
+    assert processed >= 1
+    assert len(received) == 1
+    evt = received[0]
+    assert evt["headers"]["x-jmeter-agent-event"] == "goal.alert"
+    ts = evt["headers"]["x-jmeter-agent-timestamp"]
+    sig = evt["headers"]["x-jmeter-agent-signature"]
+    expected_sig = "sha256=" + hmac.new(
+        b"top-secret-hmac-key",
+        ts.encode("ascii") + b"." + evt["raw_body"],
+        hashlib.sha256,
+    ).hexdigest()
+    assert hmac.compare_digest(sig, expected_sig)
+    assert evt["body"]["event"] == "goal.alert"
+    assert evt["body"]["execution_id"] == "exec-reg-1"
+    assert "super-secret-callback-token" not in evt["raw_body"].decode("utf-8")
+
+    # 2. Watermark dedup: running again with no new execution -> noop (no duplicate alert)
+    res_noop = await rt.run_goal_once(goal["id"], force=False)
+    assert res_noop["run"]["status"] == "noop"
+    assert res_noop["goal"]["runs_completed"] == 1
+    assert len(received) == 1
+
+    # 3. Forced re-check of the SAME execution within cooldown suppresses duplicate alert
+    res_cd = await rt.run_goal_once(goal["id"], force=True)
+    assert res_cd["run"]["status"] == "ok"
+    assert res_cd["run"]["summary"]["cooldown_suppressed"] is True
+    assert res_cd["goal"]["runs_completed"] == 2
+    assert len(received) == 1
+
+    # 4. New regression execution #2 alerts even within cooldown and hits max_runs=3 -> completed
+    _seed_execution("exec-reg-2", project_id="goal-proj-watch", end_time=t0 + timedelta(minutes=1), p95=1200.0)
+    res_new = await rt.run_goal_once(goal["id"], force=False)
+    assert res_new["run"]["status"] == "alerted"
+    assert res_new["run"]["execution_id"] == "exec-reg-2"
+    assert res_new["goal"]["runs_completed"] == 3
+    assert res_new["goal"]["status"] == "completed"
+    assert len(received) == 2
+
+    # Confirm strictly read-only invariant
+    assert run_spy.await_count == 0
+    assert submit_spy.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_goal_restart_recovery_and_consecutive_failure_pause(monkeypatch):
+    await init_db()
+    rt = GoalRuntime()
+    monkeypatch.setattr(settings, "GOAL_MIN_INTERVAL_SECONDS", 60)
+
+    goal = await rt.create_goal(
+        project_id="goal-proj-recover",
+        name="Crash Resume Watch",
+        interval_seconds=60,
+    )
+    gid = goal["id"]
+
+    # Simulate a process crash mid-run: leave a "running" log and a persisted checkpoint in SQLite.
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(WatchGoalModel, gid)
+        assert row is not None
+        row.checkpoint_json = {"last_seen_execution_id": "exec-prev", "last_gate_status": "pass"}
+        row.next_run_at = None
+        session.add(
+            GoalRunLogModel(
+                id="grun-crashed-1",
+                goal_id=gid,
+                execution_id=None,
+                status="running",
+                started_at=utc_now_naive() - timedelta(minutes=3),
+            )
+        )
+        await session.commit()
+
+    rec = await rt.recover_interrupted()
+    assert rec["interrupted_runs"] >= 1
+    assert rec["active_goals"] >= 1
+
+    runs = await rt.list_goal_runs(gid)
+    crashed = next(r for r in runs if r["id"] == "grun-crashed-1")
+    assert crashed["status"] == "interrupted"
+    assert crashed["finished_at"] is not None
+
+    recovered_goal = await rt.get_goal(gid)
+    assert recovered_goal is not None
+    assert recovered_goal["checkpoint"]["last_seen_execution_id"] == "exec-prev"
+    assert recovered_goal["next_run_at"] is not None
+
+    # Consecutive failures auto-pause after MAX_CONSECUTIVE_FAILURES
+    _seed_execution("exec-boom", project_id="goal-proj-recover")
+
+    async def boom_investigate(self, *args, **kwargs):
+        raise RuntimeError("simulated watchdog failure")
+
+    monkeypatch.setattr(WatchdogAgent, "investigate", boom_investigate)
+    last_res = None
+    for _ in range(MAX_CONSECUTIVE_FAILURES):
+        last_res = await rt.run_goal_once(gid, force=True)
+    assert last_res is not None
+    assert last_res["goal"]["consecutive_failures"] == MAX_CONSECUTIVE_FAILURES
+    assert last_res["goal"]["status"] == "paused"
+
+    # Resume resets consecutive_failures and restores active status
+    resumed = await rt.update_status(gid, "resume")
+    assert resumed["status"] == "active"
+    assert resumed["consecutive_failures"] == 0
+    await rt.update_status(gid, "cancel")
+
+
+@pytest.mark.asyncio
+async def test_goal_http_routes_headless_auth_and_zero_callback_echo(monkeypatch):
+    await init_db()
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", ["testserver", "localhost", "127.0.0.1"])
+    monkeypatch.setattr(settings, "MCP_API_TOKENS", ["mcp-reader-token"])
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "approval-admin-token")
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["127.0.0.1"])
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", True)
+    monkeypatch.setattr(settings, "GOAL_MIN_INTERVAL_SECONDS", 60)
+
+    mcp_headers = {"Authorization": "Bearer mcp-reader-token"}
+    admin_headers = {"Authorization": "Bearer approval-admin-token"}
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        # 1. MCP token is forbidden from creating a watch goal (403 privileged_token_required)
+        r_deny = await client.post(
+            "/api/v1/goals",
+            headers=mcp_headers,
+            json={"project_id": "goal-http", "name": "Denied", "interval_seconds": 60},
+        )
+        assert r_deny.status_code == 403
+        assert r_deny.json().get("code") == "privileged_token_required"
+
+        # 2. Approval token creates a watch goal with tokenized callback_url; zero echo verified
+        secret_url = "http://127.0.0.1:9999/hook?api_key=never-echo-me"
+        r_create = await client.post(
+            "/api/v1/goals",
+            headers=admin_headers,
+            json={
+                "project_id": "goal-http",
+                "name": "Headless Watch",
+                "interval_seconds": 60,
+                "callback_url": secret_url,
+            },
+        )
+        assert r_create.status_code == 200
+        created = r_create.json()
+        gid = created["id"]
+        assert created["callback_host"] == "127.0.0.1"
+        assert created["has_callback"] is True
+        assert "never-echo-me" not in r_create.text
+        assert "callback_url_internal" not in r_create.text
+
+        # 3. MCP token can read GET /goals, GET /goals/{id}, GET /goals/{id}/runs (200)
+        for path in ("/api/v1/goals", f"/api/v1/goals/{gid}", f"/api/v1/goals/{gid}/runs"):
+            resp = await client.get(path, headers=mcp_headers)
+            assert resp.status_code == 200, f"{path} failed: {resp.text}"
+            assert "never-echo-me" not in resp.text
+            assert "callback_url_internal" not in resp.text
+
+        # 4. MCP token is blocked from POST lifecycle/run-now endpoints (403)
+        for path in (
+            f"/api/v1/goals/{gid}/pause",
+            f"/api/v1/goals/{gid}/resume",
+            f"/api/v1/goals/{gid}/cancel",
+            f"/api/v1/goals/{gid}/run-now",
+        ):
+            resp = await client.post(path, headers=mcp_headers)
+            assert resp.status_code == 403
+
+        # 5. Approval token can pause & cancel cleanly
+        r_pause = await client.post(f"/api/v1/goals/{gid}/pause", headers=admin_headers)
+        assert r_pause.status_code == 200 and r_pause.json()["status"] == "paused"
+        r_cancel = await client.post(f"/api/v1/goals/{gid}/cancel", headers=admin_headers)
+        assert r_cancel.status_code == 200 and r_cancel.json()["status"] == "cancelled"
