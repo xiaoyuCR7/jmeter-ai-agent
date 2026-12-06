@@ -87,7 +87,7 @@ def compute_request_hash(
     if plan_sha256 is None:
         plan_sha256 = resolve_plan_sha256(arguments, details)
     if env_fingerprint is _UNSET:
-        env_fingerprint = resolve_active_environment_fingerprint(arguments, details)
+        env_fingerprint = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
     payload = {
         'tool': tool_name,
         'arguments': arguments,
@@ -255,7 +255,7 @@ class ConfirmationManager:
 
         use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
         if not use_policy:
-            env_fp = resolve_active_environment_fingerprint(arguments, details)
+            env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
             decision = await self.ask(tool_name, arguments, details)
             return ConfirmationOutcome(
                 status=decision,
@@ -266,7 +266,7 @@ class ConfirmationManager:
         policy_decision = evaluator.evaluate(tool_name, arguments, details)
         if policy_decision.action == 'auto_approve':
             allow_scripts = not evaluator.require_script_approval
-            env_fp = resolve_active_environment_fingerprint(arguments, details)
+            env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
             return ConfirmationOutcome(
                 status='approved',
                 reason=policy_decision.reason,
@@ -340,7 +340,7 @@ class ConfirmationManager:
                 )
         now = _utc_now_naive()
         plan_sha256 = resolve_plan_sha256(arguments, details)
-        env_fp = resolve_active_environment_fingerprint(arguments, details)
+        env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
         expected_hash = compute_request_hash(
             tool_name, arguments, details, plan_sha256=plan_sha256, env_fingerprint=env_fp
         )

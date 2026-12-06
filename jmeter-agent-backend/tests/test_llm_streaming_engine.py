@@ -42,6 +42,14 @@ class _MockSSEServer:
             def log_message(self, format, *args):
                 return
 
+            def do_GET(self):
+                with server_ref._lock:
+                    server_ref.request_count += 1
+                    server_ref.received_headers.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 _ = self.rfile.read(length) if length > 0 else b""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -77,7 +78,7 @@ async def run_llm_benchmark(
 ) -> dict[str, Any]:
     """Run a zero-Java native async LLM SSE streaming load test measuring TTFT, TPOT, Tokens/s, and interruption rate."""
     from app.services.confirmations import approved_details
-    from app.services.engines.async_stream_engine import validate_stream_target_url
+    from app.services.engines.async_stream_engine import resolve_and_validate_stream_target_url
     from app.services.execution_lifecycle import execution_lifecycle
 
     proto = (protocol or "openai_sse").strip().lower()
@@ -90,7 +91,7 @@ async def run_llm_benchmark(
     if isinstance(duration_seconds, bool) or float(duration_seconds) <= 0:
         raise ValueError("duration_seconds must be > 0")
 
-    validated_url = await asyncio.to_thread(validate_stream_target_url, target_url)
+    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_stream_target_url, target_url)
     runtime_headers = _resolve_runtime_headers(
         protocol=proto,
         api_key=api_key,
@@ -99,10 +100,12 @@ async def run_llm_benchmark(
     )
 
     parts = urlsplit(validated_url)
-    host_low = (parts.hostname or "").strip().lower().rstrip(".")
-    is_loopback = host_low in _LOOPBACK_HOSTS or host_low.endswith(".localhost")
-    if runtime_headers and parts.scheme.lower() == "http" and not is_loopback:
-        raise ValueError("Refusing to transmit benchmark credentials or custom headers over plain HTTP to a non-loopback host; use HTTPS")
+    all_loopback = bool(resolved_ips) and all(ipaddress.ip_address(ip).is_loopback for ip in resolved_ips)
+    if parts.scheme.lower() == "http" and not all_loopback and (runtime_headers or bool(parts.query)):
+        raise ValueError(
+            "Refusing to transmit benchmark credentials, custom headers, or URL query parameters "
+            "over plain HTTP to a non-loopback address; use HTTPS"
+        )
 
     clean_prompts = [str(p) for p in (prompts or ["Reply with a concise greeting."]) if str(p).strip()]
     if not clean_prompts:

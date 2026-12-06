@@ -68,7 +68,8 @@ def _normalize_host(raw: str) -> str | None:
         return None
     if not parsed.hostname:
         return None
-    return parsed.hostname.lower()
+    host = parsed.hostname.lower().rstrip(".")
+    return host or None
 
 
 def _extract_hosts(arguments: dict[str, Any], details: dict[str, Any] | None) -> tuple[list[str], bool]:
@@ -269,6 +270,8 @@ def resolve_jmx_path(
 def resolve_active_environment_fingerprint(
     arguments: dict[str, Any],
     details: dict[str, Any] | None = None,
+    *,
+    tool_name: str | None = None,
 ) -> dict[str, Any] | None:
     """Return canonical active environment identity (id, kind, base_url) for ticket binding."""
     from app.core.config import settings
@@ -288,9 +291,14 @@ def resolve_active_environment_fingerprint(
                 project_id = rel.parts[0]
         except ValueError:
             pass
+    is_benchmark = tool_name in ("run_llm_benchmark", "run_mcp_benchmark")
+    if (not isinstance(project_id, str) or not project_id.strip()) and is_benchmark:
+        project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     env_id, active_env = active_environment(project)
     if active_env is None:
+        if is_benchmark:
+            return {"id": None, "kind": "none", "base_url": ""}
         return None
     return {
         "id": env_id,
@@ -501,7 +509,12 @@ def _inspect_plan_context(
 
 
 def _matches_patterns(host: str, patterns: list[str]) -> bool:
-    return any(fnmatch.fnmatch(host, pat.strip().lower()) for pat in patterns if isinstance(pat, str) and pat.strip())
+    norm_host = host.strip().lower().rstrip(".")
+    return any(
+        fnmatch.fnmatch(norm_host, pat.strip().lower().rstrip("."))
+        for pat in patterns
+        if isinstance(pat, str) and pat.strip().rstrip(".")
+    )
 
 
 class PolicyEvaluator:
