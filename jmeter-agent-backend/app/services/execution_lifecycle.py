@@ -543,7 +543,7 @@ class ExecutionLifecycle:
             live_env_fp = (
                 {'id': environment_id, 'kind': active.kind, 'base_url': active.base_url or ''}
                 if active is not None
-                else None
+                else {'id': None, 'kind': 'none', 'base_url': ''}
             )
             if live_env_fp != expected_env_fingerprint:
                 raise ValueError('Active project environment changed after approval; re-approval is required.')
@@ -572,8 +572,26 @@ class ExecutionLifecycle:
             }, ensure_ascii=False), encoding='utf-8')
 
         kind_slug = str(safe_spec.get('workload_kind') or 'stream')
+        workload_identity = json.dumps(
+            {
+                'kind': kind_slug,
+                'protocol': str(safe_spec.get('protocol') or ''),
+                'target_url': str(safe_spec.get('target_url') or ''),
+                'model': str(safe_spec.get('model') or ''),
+                'tools': sorted(
+                    str(tc.get('name') or '')
+                    for tc in (safe_spec.get('tool_calls') or [])
+                    if isinstance(tc, dict)
+                ),
+            },
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+        workload_sig = hashlib.sha256(workload_identity.encode('utf-8')).hexdigest()[:12]
         plan_id = test_plan_id or (
-            f"native-{kind_slug}" if project_id == 'default' else f"native-{kind_slug}-{project_id}"
+            f"native-{kind_slug}-{workload_sig}"
+            if project_id == 'default'
+            else f"native-{kind_slug}-{project_id}-{workload_sig}"
         )
         async with self._registration_lock:
             if not await db_store.get_test_plan(plan_id):
@@ -647,7 +665,7 @@ class ExecutionLifecycle:
             self._runtime_target_urls[execution.id] = full_runtime_url
         try:
             await persist_execution(execution, create=True)
-        except Exception:
+        except BaseException:
             self._runtime_headers.pop(execution.id, None)
             self._runtime_target_urls.pop(execution.id, None)
             if validated_callback_url:
