@@ -395,14 +395,14 @@ class StreamingMetricsSummary(BaseModel):
     completed_streams: int = 0
     interrupted_streams: int = 0
     stream_interruption_rate: float = 0.0
-    ttft_avg_ms: float = 0.0
-    ttft_min_ms: float = 0.0
-    ttft_max_ms: float = 0.0
-    ttft_percentiles: Dict[str, float] = Field(default_factory=dict)
+    ttft_avg_ms: Optional[float] = None
+    ttft_min_ms: Optional[float] = None
+    ttft_max_ms: Optional[float] = None
+    ttft_percentiles: Dict[str, Optional[float]] = Field(default_factory=dict)
     tpot_avg_ms: Optional[float] = None
     tpot_p95_ms: Optional[float] = None
     total_output_tokens: int = 0
-    tokens_per_sec: float = 0.0
+    tokens_per_sec: Optional[float] = None
     per_stream_tokens_per_sec_avg: float = 0.0
     protocol_errors: Dict[str, int] = Field(default_factory=dict)
     per_label: Optional[Dict[str, Dict[str, Any]]] = None

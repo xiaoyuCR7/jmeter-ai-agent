@@ -130,6 +130,13 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                             _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
                 sm_obj = getattr(summary_obj, 'streaming_metrics', None)
                 if sm_obj is not None:
+                    for lbl, metrics in (getattr(sm_obj, 'per_label', None) or {}).items():
+                        if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
+                            continue
+                        lbl_bucket = target['labels'].setdefault(lbl, {})
+                        for raw_m, val in metrics.items():
+                            if isinstance(raw_m, str) and isinstance(val, (int, float)):
+                                _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
                     sm_overall = (
                         ('ttft_avg_ms', 'ttft_avg'),
                         ('ttft_max_ms', 'ttft_max'),
