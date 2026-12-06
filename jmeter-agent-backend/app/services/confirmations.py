@@ -126,6 +126,32 @@ def _serialize_ticket(row) -> dict:
     }
 
 
+def _redact_callback_url(url: str) -> str:
+    """Keep only scheme and host[:port] so tokenized callback URLs are never persisted in tickets."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url.strip())
+    if not parts.scheme or not parts.hostname:
+        return '<redacted>'
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f'{host}:{port}' if port is not None else host
+    return f'{parts.scheme}://{netloc}'
+
+
+def _redact_arguments_for_storage(arguments: dict) -> dict:
+    """Return a copy of tool arguments with sensitive callback_url path/query/userinfo stripped."""
+    if not isinstance(arguments, dict) or 'callback_url' not in arguments:
+        return arguments
+    sanitized = dict(arguments)
+    raw = sanitized.get('callback_url')
+    if isinstance(raw, str) and raw.strip():
+        sanitized['callback_url'] = _redact_callback_url(raw)
+    return sanitized
+
+
 class ConfirmationManager:
     def __init__(self, timeout_seconds=120.0, max_pending=128):
         self.timeout_seconds = timeout_seconds
@@ -222,7 +248,7 @@ class ConfirmationManager:
         row = ApprovalTicketRow(
             ticket_id=ticket_id,
             tool_name=tool_name,
-            arguments_json=json.dumps(arguments, ensure_ascii=False, default=str),
+            arguments_json=json.dumps(_redact_arguments_for_storage(arguments), ensure_ascii=False, default=str),
             details_json=json.dumps(details, ensure_ascii=False, default=str) if details is not None else None,
             request_hash=compute_request_hash(tool_name, arguments, details),
             source=confirmation_source.get(),

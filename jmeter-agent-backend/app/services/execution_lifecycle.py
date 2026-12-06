@@ -451,10 +451,19 @@ class ExecutionLifecycle:
             context_snapshot=context_snapshot,
             report_dir=str(run_dir), log_path=str(run_dir / 'jmeter.log'),
         )
-        await persist_execution(execution, create=True)
+        from app.services import notifications
         if validated_callback_url:
-            from app.services import notifications
-            notifications.register_execution_callback(execution.id, validated_callback_url)
+            notifications.register_execution_callback(
+                execution.id, validated_callback_url, project_id=plan.project_id
+            )
+        else:
+            notifications.unregister_execution_callback(execution.id)
+        try:
+            await persist_execution(execution, create=True)
+        except Exception:
+            if validated_callback_url:
+                notifications.unregister_execution_callback(execution.id)
+            raise
         self._prepared.add(execution.id)
         return execution
 

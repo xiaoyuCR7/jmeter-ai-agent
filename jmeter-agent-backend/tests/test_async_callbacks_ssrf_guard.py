@@ -45,7 +45,7 @@ def mock_webhook_transport(monkeypatch):
     monkeypatch.setattr(
         notifications.httpx,
         'AsyncClient',
-        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+        lambda **kwargs: real_client(**{**kwargs, 'transport': httpx.MockTransport(handler)}),
     )
     monkeypatch.setattr(notifications, 'RETRY_DELAYS', (0, 0, 0))
     monkeypatch.setattr(notifications.settings, 'WEBHOOK_URL', None)
@@ -281,3 +281,79 @@ def test_request_hash_binds_callback_url_and_tag():
     h3 = compute_request_hash('execute_test', {'jmx_path': '/a.jmx', 'callback_url': 'https://hooks.example.com/1', 'callback_tag': 't2'})
     assert h1 != h2
     assert h1 != h3
+
+
+@pytest.mark.asyncio
+async def test_pinned_network_backend_dials_validated_ip_without_redns():
+    dialed: list[tuple[str, int]] = []
+
+    class FakeInnerBackend:
+        async def connect_tcp(self, host: str, port: int, timeout=None, local_address=None, **kwargs):
+            dialed.append((host, port))
+            return 'fake-stream'
+
+    backend = notifications._PinnedNetworkBackend(FakeInnerBackend(), 'hooks.example.com', ('93.184.216.34',))
+    stream = await backend.connect_tcp('hooks.example.com', 443)
+    assert stream == 'fake-stream'
+    assert dialed == [('93.184.216.34', 443)]
+
+    with pytest.raises(httpx.ConnectError, match='Unexpected callback host'):
+        await backend.connect_tcp('evil.example.com', 443)
+
+
+def test_register_execution_callback_does_not_evict_running_executions(monkeypatch):
+    monkeypatch.setattr(notifications, '_execution_callbacks', {})
+    monkeypatch.setattr(notifications, 'MAX_EXECUTION_CALLBACKS', 2)
+
+    e1 = TestExecutionInfo(
+        id='exec-run-1', project_id='p1', test_plan_id='tp1',
+        status=TestExecutionStatus.RUNNING, jmx_path='/a.jmx', report_dir='/r', log_path='/l',
+    )
+    e2 = TestExecutionInfo(
+        id='exec-run-2', project_id='p1', test_plan_id='tp1',
+        status=TestExecutionStatus.PENDING, jmx_path='/a.jmx', report_dir='/r', log_path='/l',
+    )
+    monkeypatch.setitem(store.executions, 'exec-run-1', e1)
+    monkeypatch.setitem(store.executions, 'exec-run-2', e2)
+
+    notifications.register_execution_callback('exec-run-1', 'https://hooks.example.com/1', project_id='p1')
+    notifications.register_execution_callback('exec-run-2', 'https://hooks.example.com/2', project_id='p1')
+
+    with pytest.raises(ValueError, match='Too many active execution callbacks'):
+        notifications.register_execution_callback('exec-run-3', 'https://hooks.example.com/3', project_id='p1')
+
+    assert 'exec-run-1' in notifications._execution_callbacks
+    assert 'exec-run-2' in notifications._execution_callbacks
+
+    # Once exec-run-1 finishes, capacity can be reclaimed cleanly
+    e1.status = TestExecutionStatus.COMPLETED
+    notifications.register_execution_callback('exec-run-3', 'https://hooks.example.com/3', project_id='p1')
+    assert 'exec-run-1' not in notifications._execution_callbacks
+    assert 'exec-run-2' in notifications._execution_callbacks
+    assert 'exec-run-3' in notifications._execution_callbacks
+
+
+def test_execution_callback_meta_blocks_cross_project_id_reuse(monkeypatch):
+    monkeypatch.setattr(notifications, '_execution_callbacks', {})
+    notifications.register_execution_callback('reused-id', 'https://hooks.example.com/old', project_id='proj-a')
+    other_exec = TestExecutionInfo(
+        id='reused-id', project_id='proj-b', test_plan_id='tp1',
+        status=TestExecutionStatus.COMPLETED, jmx_path='/a.jmx', report_dir='/r', log_path='/l',
+    )
+    url, _ = notifications._execution_callback_meta(other_exec)
+    assert url is None
+
+
+def test_redact_callback_url_in_ticket_arguments_keeps_request_hash():
+    from app.services.confirmations import _redact_arguments_for_storage
+    raw_args = {
+        'jmx_path': '/plans/p.jmx',
+        'callback_url': 'https://hooks.example.com:8443/hook/secret-path?token=TOP_SECRET#frag',
+        'callback_tag': 'pr-9',
+    }
+    redacted = _redact_arguments_for_storage(raw_args)
+    assert redacted['callback_url'] == 'https://hooks.example.com:8443'
+    assert 'TOP_SECRET' not in json.dumps(redacted)
+    assert 'secret-path' not in json.dumps(redacted)
+    # Original unredacted arguments still produce a distinct hash per token
+    assert compute_request_hash('execute_test', raw_args) != compute_request_hash('execute_test', redacted)
