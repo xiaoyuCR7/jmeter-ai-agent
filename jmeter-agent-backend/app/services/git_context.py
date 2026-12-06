@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -190,7 +191,7 @@ def _run_git_readonly(
             raise ValueError(f'git {args[0]} failed: {msg}')
         return proc.stdout
 
-    # Bounded streaming capture for potentially large patch output
+    # Cross-platform deadline-enforced bounded streaming capture for stdout & stderr
     deadline = time.monotonic() + GIT_SUBPROCESS_TIMEOUT_SECONDS
     proc_p = subprocess.Popen(
         cmd,
@@ -200,34 +201,73 @@ def _run_git_readonly(
         stderr=subprocess.PIPE,
     )
     chunks: list[bytes] = []
-    total = 0
+    stderr_chunks: list[bytes] = []
     truncated = False
     limit = max(256, int(max_stdout_bytes))
+
+    def _read_stdout() -> None:
+        nonlocal truncated
+        assert proc_p.stdout is not None
+        total = 0
+        try:
+            while True:
+                chunk = proc_p.stdout.read(min(4096, limit + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > limit:
+                    truncated = True
+                    try:
+                        proc_p.terminate()
+                    except OSError:
+                        pass
+                    break
+        except OSError:
+            pass
+
+    def _read_stderr() -> None:
+        assert proc_p.stderr is not None
+        total_err = 0
+        try:
+            while total_err < _MAX_STDERR_BYTES:
+                chunk = proc_p.stderr.read(min(1024, _MAX_STDERR_BYTES - total_err))
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+                total_err += len(chunk)
+        except OSError:
+            pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
     try:
-        assert proc_p.stdout is not None and proc_p.stderr is not None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                proc_p.kill()
-                proc_p.wait()
-                raise subprocess.TimeoutExpired(cmd, GIT_SUBPROCESS_TIMEOUT_SECONDS)
-            chunk = proc_p.stdout.read(min(4096, limit + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > limit:
-                truncated = True
-                proc_p.terminate()
-                break
-        stderr_bytes = proc_p.stderr.read(_MAX_STDERR_BYTES)
-        remaining = max(0.1, deadline - time.monotonic())
+        remaining = max(0.0, deadline - time.monotonic())
+        t_out.join(timeout=remaining)
+        if t_out.is_alive():
+            proc_p.kill()
+            proc_p.wait()
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            raise subprocess.TimeoutExpired(cmd, GIT_SUBPROCESS_TIMEOUT_SECONDS)
+
+        remaining = max(0.0, deadline - time.monotonic())
         try:
             returncode = proc_p.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             proc_p.kill()
             proc_p.wait()
+            t_err.join(timeout=1.0)
             raise
+
+        remaining = max(0.0, deadline - time.monotonic())
+        t_err.join(timeout=max(0.1, remaining))
+        if t_err.is_alive():
+            proc_p.kill()
+            proc_p.wait()
+            raise subprocess.TimeoutExpired(cmd, GIT_SUBPROCESS_TIMEOUT_SECONDS)
     finally:
         if proc_p.stdout:
             proc_p.stdout.close()
@@ -236,7 +276,7 @@ def _run_git_readonly(
 
     raw_bytes = b''.join(chunks)
     if not truncated and returncode != 0:
-        err_text = stderr_bytes.decode('utf-8', errors='replace').strip()
+        err_text = b''.join(stderr_chunks).decode('utf-8', errors='replace').strip()
         err_lines = err_text.splitlines()
         msg = err_lines[0][:200] if err_lines else f'git exited with code {returncode}'
         raise ValueError(f'git {args[0]} failed: {msg}')
@@ -321,8 +361,12 @@ def inspect_git_changes(
     )
 
 
-def format_for_prompt(git_info: Optional[dict[str, Any]]) -> str:
-    """Format Git change context for analysis prompts and reports."""
+def format_for_prompt(git_info: Optional[dict[str, Any]], *, include_diff_excerpt: bool = False) -> str:
+    """Format Git change metadata for analysis prompts and reports.
+
+    Raw source-code ``diff_excerpt`` is omitted by default so unredacted code lines
+    are not automatically exported to external LLM providers unless explicitly requested.
+    """
     if not git_info or not isinstance(git_info, dict):
         return ''
     sha = git_info.get('git_sha') or ''
@@ -330,7 +374,11 @@ def format_for_prompt(git_info: Optional[dict[str, Any]]) -> str:
     files = git_info.get('changed_files') or []
     stat = git_info.get('diff_stat') or ''
     msg = git_info.get('commit_message') or ''
-    excerpt = _clip_utf8(str(git_info.get('diff_excerpt') or ''), MAX_DIFF_EXCERPT_BYTES)
+    excerpt = (
+        _clip_utf8(str(git_info.get('diff_excerpt') or ''), MAX_DIFF_EXCERPT_BYTES)
+        if include_diff_excerpt
+        else ''
+    )
     if not any((sha, base_sha, files, stat, msg, excerpt)):
         return ''
     lines = ['## 代码变更上下文（Git Diff，确定性采集）']

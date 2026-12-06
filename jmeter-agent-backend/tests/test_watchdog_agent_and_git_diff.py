@@ -218,8 +218,9 @@ def test_inspect_git_changes_equal_base_and_head_returns_no_changes(tmp_path):
     assert ctx.diff_excerpt == ''
 
 
-def test_format_for_prompt_includes_diff_excerpt():
-    rendered = git_context.format_for_prompt({'diff_excerpt': '+    return slow_query()'})
+def test_format_for_prompt_omits_diff_excerpt_by_default_and_includes_when_opted_in():
+    assert git_context.format_for_prompt({'diff_excerpt': '+    return slow_query()'}) == ''
+    rendered = git_context.format_for_prompt({'diff_excerpt': '+    return slow_query()'}, include_diff_excerpt=True)
     assert 'slow_query()' in rendered
 
 
@@ -275,7 +276,8 @@ async def test_watchdog_prediction_matches_prediction_checker(tmp_path, monkeypa
     pred = report.root_cause_hypotheses[0]['prediction']
     assert pred['change'] == 'below'
     assert pred['value'] == 120.0
-    assert prediction_mod.checkable(pred) is True
+    assert pred.get('after')
+    assert prediction_mod.checkable(pred) is False
     assert prediction_mod.describe(pred)
 
 

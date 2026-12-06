@@ -162,6 +162,7 @@ def _collect_regressions(ev: evidence_service.ExecutionEvidence) -> list[dict[st
                     'kind': 'requirement_failure',
                     'requirement_id': item.id,
                     'transaction': item.transaction,
+                    'matched_labels': list(getattr(item, 'matched_labels', None) or []),
                     'metric': item.metric,
                     'actual': item.actual,
                     'expected': item.expected,
@@ -294,13 +295,33 @@ class WatchdogAgent:
                 direction_op = 'gte' if prediction_metric == 'throughput' else 'lte'
             prediction_obj: Optional[dict[str, Any]] = None
             target_val = top_reg.get('expected') if top_reg.get('expected') is not None else top_reg.get('baseline')
-            if isinstance(target_val, (int, float)):
+            per_label_keys = set((getattr(execution.summary, 'per_label', None) or {}).keys())
+            is_txn_scoped = bool(top_reg.get('label') or top_reg.get('transaction'))
+            resolved_label: Optional[str] = None
+            if is_txn_scoped:
+                cand_labels: list[str] = []
+                if isinstance(top_reg.get('label'), str) and top_reg['label'].strip():
+                    cand_labels.append(top_reg['label'].strip())
+                for ml in top_reg.get('matched_labels') or []:
+                    if isinstance(ml, str) and ml.strip():
+                        cand_labels.append(ml.strip())
+                if isinstance(top_reg.get('transaction'), str) and top_reg['transaction'].strip():
+                    cand_labels.append(top_reg['transaction'].strip())
+                for cand in cand_labels:
+                    if not per_label_keys or cand in per_label_keys:
+                        resolved_label = cand
+                        break
+            # Never fall back to overall scope for a transaction-scoped regression whose sampler label cannot be resolved
+            if isinstance(target_val, (int, float)) and (not is_txn_scoped or resolved_label is not None):
                 prediction_obj = {
                     'metric': prediction_metric,
                     'change': 'below' if direction_op in ('lte', 'lt') else 'above',
                     'value': float(target_val),
                     'threads': planned_threads or 10,
+                    'after': f'revert or fix {files_hint}',
                 }
+                if resolved_label is not None:
+                    prediction_obj['label'] = resolved_label
 
             hyp_id: Optional[str] = None
             if persist_hypotheses:
@@ -445,11 +466,14 @@ class WatchdogAgent:
             'checked_claims': len(val_result.claims),
             'mismatches': list(val_result.mismatches),
             'unbound_count': val_result.unbound_claims,
+            'source': 'llm' if used_llm else 'deterministic',
         }
         if used_llm:
             if val_result.is_valid:
                 mode = 'llm_verified'
             else:
+                # Preserve the rejected LLM FactValidator diagnostics while returning the safe deterministic narrative.
+                fact_validation['source'] = 'llm_attempt_rejected'
                 mode = 'deterministic'
                 narrative = deterministic_narrative
                 notes.append('LLM narrative failed FactValidator check; fell back to deterministic narrative.')
