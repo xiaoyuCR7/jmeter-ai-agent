@@ -83,6 +83,7 @@ class ReportParser:
                 "total": 0,
                 "completed": 0,
                 "interrupted": 0,
+                "deadline_cutoffs": 0,
                 "ttft_hist": Counter(),
                 "ttft_sum": 0.0,
                 "ttft_count": 0,
@@ -111,6 +112,9 @@ class ReportParser:
             return f if math.isfinite(f) else None
 
         def _record_bucket(b: dict[str, Any], rec: dict[str, Any]) -> None:
+            if bool(rec.get("deadline_cutoff")) or str(rec.get("protocol_error_code") or "").strip() == "benchmark_deadline":
+                b["deadline_cutoffs"] += 1
+                return
             b["total"] += 1
             interrupted = bool(rec.get("interrupted"))
             completed = bool(rec.get("stream_completed", not interrupted))
@@ -221,6 +225,7 @@ class ReportParser:
                 "total_streams": total,
                 "completed_streams": b["completed"],
                 "interrupted_streams": b["interrupted"],
+                "deadline_cutoff_streams": b["deadline_cutoffs"],
                 "stream_interruption_rate": interruption_rate,
                 "ttft_avg_ms": ttft_avg,
                 "ttft_min_ms": ttft_min,
@@ -261,7 +266,7 @@ class ReportParser:
                     by_label[label] = _new_bucket()
                 _record_bucket(by_label[label], rec)
 
-        if overall["total"] == 0:
+        if overall["total"] == 0 and overall["deadline_cutoffs"] == 0:
             return None
 
         agg = _finalize_bucket(overall)
@@ -273,6 +278,7 @@ class ReportParser:
                 "total_streams": lbl_agg["total_streams"],
                 "completed_streams": lbl_agg["completed_streams"],
                 "interrupted_streams": lbl_agg["interrupted_streams"],
+                "deadline_cutoff_streams": lbl_agg["deadline_cutoff_streams"],
                 "stream_interruption_rate": lbl_agg["stream_interruption_rate"],
                 "ttft_avg": lbl_agg["ttft_avg_ms"],
                 "ttft_avg_ms": lbl_agg["ttft_avg_ms"],

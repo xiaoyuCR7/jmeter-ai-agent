@@ -87,7 +87,7 @@ def compute_request_hash(
     if plan_sha256 is None:
         plan_sha256 = resolve_plan_sha256(arguments, details)
     if env_fingerprint is _UNSET:
-        env_fingerprint = resolve_active_environment_fingerprint(arguments, details)
+        env_fingerprint = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
     payload = {
         'tool': tool_name,
         'arguments': arguments,
@@ -141,15 +141,69 @@ def _redact_callback_url(url: str) -> str:
     return f'{parts.scheme}://{netloc}'
 
 
-def _redact_arguments_for_storage(arguments: dict) -> dict:
-    """Return a copy of tool arguments with sensitive callback_url path/query/userinfo stripped."""
-    if not isinstance(arguments, dict) or 'callback_url' not in arguments:
-        return arguments
-    sanitized = dict(arguments)
-    raw = sanitized.get('callback_url')
-    if isinstance(raw, str) and raw.strip():
-        sanitized['callback_url'] = _redact_callback_url(raw)
+_SENSITIVE_KEY_TOKENS = (
+    'api_key', 'apikey', 'token', 'secret', 'password', 'authorization', 'cookie', 'x-api-key', 'x_api_key',
+)
+_SAFE_KEY_NAMES = frozenset({'api_key_env', 'max_tokens'})
+
+
+def _redact_url_credentials(url: str) -> str:
+    """Keep scheme://host[:port]/path and strip userinfo, query string, and fragment."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url.strip())
+    if not parts.scheme or not parts.hostname:
+        return '<redacted>'
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f'{host}:{port}' if port is not None else host
+    path = parts.path or '/'
+    return f'{parts.scheme}://{netloc}{path}'
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = (key or '').strip().lower()
+    if low in _SAFE_KEY_NAMES or low.endswith('_env'):
+        return False
+    return any(tok in low for tok in _SENSITIVE_KEY_TOKENS)
+
+
+def _redact_value(value):
+    if isinstance(value, dict):
+        return _redact_dict(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _redact_dict(mapping: dict) -> dict:
+    sanitized = {}
+    for key, val in mapping.items():
+        key_str = str(key)
+        low = key_str.lower()
+        if low == 'callback_url' and isinstance(val, str) and val.strip():
+            sanitized[key] = _redact_callback_url(val)
+        elif low in ('target_url', 'base_url', 'url') and isinstance(val, str) and val.strip():
+            sanitized[key] = _redact_url_credentials(val)
+        elif _is_sensitive_key(key_str):
+            sanitized[key] = '<redacted>' if val not in (None, '') else val
+        elif low in ('headers', 'custom_headers') and isinstance(val, dict):
+            sanitized[key] = {
+                h_key: ('<redacted>' if h_val not in (None, '') else h_val)
+                for h_key, h_val in val.items()
+            }
+        else:
+            sanitized[key] = _redact_value(val)
     return sanitized
+
+
+def _redact_arguments_for_storage(arguments: dict) -> dict:
+    """Return a copy of tool arguments with callback_url and all sensitive keys/headers redacted."""
+    if not isinstance(arguments, dict):
+        return arguments
+    return _redact_dict(arguments)
 
 
 class ConfirmationManager:
@@ -197,7 +251,7 @@ class ConfirmationManager:
 
         use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
         if not use_policy:
-            env_fp = resolve_active_environment_fingerprint(arguments, details)
+            env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
             decision = await self.ask(tool_name, arguments, details)
             return ConfirmationOutcome(
                 status=decision,
@@ -208,7 +262,7 @@ class ConfirmationManager:
         policy_decision = evaluator.evaluate(tool_name, arguments, details)
         if policy_decision.action == 'auto_approve':
             allow_scripts = not evaluator.require_script_approval
-            env_fp = resolve_active_environment_fingerprint(arguments, details)
+            env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
             return ConfirmationOutcome(
                 status='approved',
                 reason=policy_decision.reason,
@@ -282,7 +336,7 @@ class ConfirmationManager:
                 )
         now = _utc_now_naive()
         plan_sha256 = resolve_plan_sha256(arguments, details)
-        env_fp = resolve_active_environment_fingerprint(arguments, details)
+        env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
         expected_hash = compute_request_hash(
             tool_name, arguments, details, plan_sha256=plan_sha256, env_fingerprint=env_fp
         )

@@ -2,6 +2,7 @@
 
 from typing import Callable
 
+from app.services.engines.async_stream_engine import AsyncStreamEngine
 from app.services.engines.base import ExecutionEngine
 from app.services.engines.jmeter_engine import JMeterEngine
 
@@ -36,3 +37,4 @@ def list_engines() -> list[str]:
 
 
 register_engine("jmeter", JMeterEngine)
+register_engine("async_stream", AsyncStreamEngine)
