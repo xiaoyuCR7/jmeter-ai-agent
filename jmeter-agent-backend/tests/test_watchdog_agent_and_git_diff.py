@@ -22,8 +22,10 @@ from app.services.storage import store
 
 def _init_temp_git_repo(repo_dir: Path) -> tuple[str, str]:
     repo_dir.mkdir(parents=True, exist_ok=True)
+    env = git_context._clean_git_env()
     run = lambda *args: subprocess.run(
         ['git', '-C', str(repo_dir), *args],
+        env=env,
         check=True,
         capture_output=True,
         text=True,
@@ -202,3 +204,120 @@ async def test_watchdog_agent_llm_mode_validates_claims_with_fact_validator(tmp_
     assert report.mode == 'llm_verified'
     assert report.fact_validation['valid'] is True
     assert report.fact_validation['mismatches'] == []
+
+
+def test_inspect_git_changes_equal_base_and_head_returns_no_changes(tmp_path):
+    _, head_sha = _init_temp_git_repo(tmp_path / 'same_sha_repo')
+    ctx = git_context.inspect_git_changes(
+        head_sha=head_sha,
+        base_sha=head_sha,
+        repo_root=str(tmp_path / 'same_sha_repo'),
+    )
+    assert ctx.changed_files == []
+    assert ctx.diff_stat == ''
+    assert ctx.diff_excerpt == ''
+
+
+def test_format_for_prompt_includes_diff_excerpt():
+    rendered = git_context.format_for_prompt({'diff_excerpt': '+    return slow_query()'})
+    assert 'slow_query()' in rendered
+
+
+@pytest.mark.asyncio
+async def test_watchdog_prediction_matches_prediction_checker(tmp_path, monkeypatch):
+    from app.services.ai.memory import prediction as prediction_mod
+
+    repo_dir = tmp_path / 'pred_repo'
+    base_sha, head_sha = _init_temp_git_repo(repo_dir)
+    monkeypatch.setattr(settings, 'GIT_REPO_ROOT', str(repo_dir))
+
+    ex = TestExecutionInfo(
+        id='exec_pred_check',
+        project_id='proj_pred',
+        test_plan_id='plan_pred',
+        jmx_path=str(tmp_path / 'plan.jmx'),
+        report_dir=str(tmp_path / 'report'),
+        status=TestExecutionStatus.COMPLETED,
+        start_time=datetime.now(),
+        context_snapshot={'git': {'git_sha': head_sha, 'base_sha': base_sha}, 'test_config': {'concurrent_users': 20}},
+        summary=DetailedTestSummary(
+            total_requests=500,
+            avg_response_time=420.0,
+            min_response_time=50.0,
+            max_response_time=900.0,
+            p95_response_time=650.0,
+            p99_response_time=800.0,
+            percentiles={'p50': 400.0, 'p90': 600.0, 'p95': 650.0, 'p99': 800.0},
+            error_rate=0.5,
+            throughput=45.0,
+            received_bytes_per_sec=1024.0,
+            sent_bytes_per_sec=512.0,
+        ),
+    )
+    (tmp_path / 'plan.jmx').write_text('<jmeterTestPlan/>', encoding='utf-8')
+    (tmp_path / 'report').mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(store, 'get_execution', lambda eid: ex if eid == ex.id else None)
+    monkeypatch.setattr(
+        baseline_compare,
+        'evidence_for',
+        AsyncMock(return_value={
+            'baseline': {
+                'verdict': 'regression',
+                'summary': 'P95 regressed',
+                'deltas': [{'metric': 'p95_response_time', 'baseline': 120.0, 'target': 650.0, 'delta_pct': 441.7, 'is_regression': True}],
+                'transactions': [],
+            }
+        }),
+    )
+
+    report = await WatchdogAgent().investigate(ex.id, deterministic_only=True, persist_hypotheses=False)
+    assert report.root_cause_hypotheses
+    pred = report.root_cause_hypotheses[0]['prediction']
+    assert pred['change'] == 'below'
+    assert pred['value'] == 120.0
+    assert prediction_mod.checkable(pred) is True
+    assert prediction_mod.describe(pred)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_llm_hallucination_falls_back_to_deterministic(tmp_path, monkeypatch):
+    ex = TestExecutionInfo(
+        id='exec_llm_bad',
+        project_id='proj_llm_bad',
+        test_plan_id='plan_llm_bad',
+        jmx_path=str(tmp_path / 'plan.jmx'),
+        report_dir=str(tmp_path / 'report'),
+        status=TestExecutionStatus.COMPLETED,
+        start_time=datetime.now(),
+        context_snapshot={'test_config': {'concurrent_users': 10}},
+        summary=DetailedTestSummary(
+            total_requests=100,
+            avg_response_time=50.0,
+            min_response_time=10.0,
+            max_response_time=150.0,
+            p95_response_time=100.0,
+            p99_response_time=130.0,
+            percentiles={'p50': 45.0, 'p90': 85.0, 'p95': 100.0, 'p99': 130.0},
+            error_rate=0.0,
+            throughput=50.0,
+            received_bytes_per_sec=1024.0,
+            sent_bytes_per_sec=512.0,
+        ),
+    )
+    (tmp_path / 'plan.jmx').write_text('<jmeterTestPlan/>', encoding='utf-8')
+    (tmp_path / 'report').mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(store, 'get_execution', lambda eid: ex if eid == ex.id else None)
+    monkeypatch.setattr(baseline_compare, 'evidence_for', AsyncMock(return_value=None))
+
+    class HallucinatingAdapter:
+        async def generate(self, prompt: str):
+            class Resp:
+                content = 'P95 响应时间为 9999ms，错误率 88.5%。'
+            return Resp()
+
+    report = await WatchdogAgent(adapter=HallucinatingAdapter()).investigate(
+        ex.id, deterministic_only=False, persist_hypotheses=False
+    )
+    assert report.fact_validation['valid'] is False
+    assert report.mode == 'deterministic'
+    assert '9999ms' not in report.narrative

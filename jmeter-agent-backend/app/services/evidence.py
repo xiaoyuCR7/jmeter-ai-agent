@@ -121,6 +121,8 @@ async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEv
                     git_meta['changed_files'] = inspected.changed_files
                 if inspected.diff_stat:
                     git_meta['diff_stat'] = inspected.diff_stat
+                if inspected.diff_excerpt and not git_meta.get('diff_excerpt'):
+                    git_meta['diff_excerpt'] = inspected.diff_excerpt
             except Exception:
                 pass
     content = _read(get('jmx_path'))

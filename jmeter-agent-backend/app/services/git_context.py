@@ -3,12 +3,13 @@
 Supports two safe paths:
 1. Structured metadata supplied by CI/MCP callers (sanitized and persisted in ``context_snapshot['git']``).
 2. Controlled local read-only ``git`` inspection (``log`` / ``diff --stat`` / ``diff``) with strict
-   SHA validation, argument-injection guards, ``shell=False``, and 16 KB diff truncation.
+   SHA validation, argument-injection guards, ``shell=False``, and 16 KB bounded diff streaming.
 """
 import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,6 +26,23 @@ MAX_DIFF_STAT_BYTES = 4 * 1024
 MAX_CHANGED_FILES = 200
 MAX_COMMIT_MESSAGE_LEN = 500
 GIT_SUBPROCESS_TIMEOUT_SECONDS = 10
+_MAX_STDERR_BYTES = 4 * 1024
+_TRUNCATION_SUFFIX = '\n... [truncated]'
+
+_GIT_ENV_STRIP = frozenset({
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_COMMON_DIR',
+    'GIT_EXTERNAL_DIFF',
+})
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return a copy of os.environ stripped of Git repo-location and external-diff overrides."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
 
 
 class GitChangeContext(BaseModel):
@@ -59,10 +77,9 @@ def _clip_utf8(text: str, max_bytes: int) -> str:
     encoded = text.encode('utf-8', errors='replace')
     if len(encoded) <= max_bytes:
         return text
-    suffix = '\n... [truncated]'
-    budget = max(0, max_bytes - len(suffix.encode('utf-8')))
+    budget = max(0, max_bytes - len(_TRUNCATION_SUFFIX.encode('utf-8')))
     clipped = encoded[:budget].decode('utf-8', errors='ignore')
-    return clipped + suffix
+    return clipped + _TRUNCATION_SUFFIX
 
 
 def sanitize_git_context(raw: dict[str, Any] | GitChangeContext | None) -> Optional[dict[str, Any]]:
@@ -139,28 +156,95 @@ def _resolve_repo_root(repo_root: Optional[str] = None) -> Path:
     return resolved
 
 
-def _run_git_readonly(repo_path: Path, args: list[str]) -> str:
-    """Execute a strictly read-only git subcommand with shell=False and no option injection."""
+def _run_git_readonly(
+    repo_path: Path,
+    args: list[str],
+    *,
+    max_stdout_bytes: Optional[int] = None,
+) -> str:
+    """Execute a strictly read-only git subcommand with shell=False, clean env, and optional bounded capture."""
     if not args:
         raise ValueError('Empty git command')
     allowed_subcommands = {'rev-parse', 'log', 'diff', 'diff-tree', 'show'}
     if args[0] not in allowed_subcommands:
         raise ValueError(f'Disallowed git subcommand: {args[0]}')
-    proc = subprocess.run(
-        ['git', '-C', str(repo_path), *args],
+
+    cmd = ['git', '-C', str(repo_path), *args]
+    env = _clean_git_env()
+
+    if max_stdout_bytes is None:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or '').strip().splitlines()
+            msg = err[0][:200] if err else f'git exited with code {proc.returncode}'
+            raise ValueError(f'git {args[0]} failed: {msg}')
+        return proc.stdout
+
+    # Bounded streaming capture for potentially large patch output
+    deadline = time.monotonic() + GIT_SUBPROCESS_TIMEOUT_SECONDS
+    proc_p = subprocess.Popen(
+        cmd,
         shell=False,
-        capture_output=True,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        timeout=GIT_SUBPROCESS_TIMEOUT_SECONDS,
-        check=False,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or '').strip().splitlines()
-        msg = err[0][:200] if err else f'git exited with code {proc.returncode}'
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    limit = max(256, int(max_stdout_bytes))
+    try:
+        assert proc_p.stdout is not None and proc_p.stderr is not None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc_p.kill()
+                proc_p.wait()
+                raise subprocess.TimeoutExpired(cmd, GIT_SUBPROCESS_TIMEOUT_SECONDS)
+            chunk = proc_p.stdout.read(min(4096, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                truncated = True
+                proc_p.terminate()
+                break
+        stderr_bytes = proc_p.stderr.read(_MAX_STDERR_BYTES)
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            returncode = proc_p.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc_p.kill()
+            proc_p.wait()
+            raise
+    finally:
+        if proc_p.stdout:
+            proc_p.stdout.close()
+        if proc_p.stderr:
+            proc_p.stderr.close()
+
+    raw_bytes = b''.join(chunks)
+    if not truncated and returncode != 0:
+        err_text = stderr_bytes.decode('utf-8', errors='replace').strip()
+        err_lines = err_text.splitlines()
+        msg = err_lines[0][:200] if err_lines else f'git exited with code {returncode}'
         raise ValueError(f'git {args[0]} failed: {msg}')
-    return proc.stdout
+
+    if truncated:
+        budget = max(0, limit - len(_TRUNCATION_SUFFIX.encode('utf-8')))
+        return raw_bytes[:budget].decode('utf-8', errors='ignore') + _TRUNCATION_SUFFIX
+    return _clip_utf8(raw_bytes.decode('utf-8', errors='replace'), limit)
 
 
 def inspect_git_changes(
@@ -198,14 +282,18 @@ def inspect_git_changes(
     diff_excerpt = ''
     cap_bytes = max(256, min(int(max_diff_bytes), MAX_DIFF_EXCERPT_BYTES))
 
-    if safe_base and safe_base != safe_head:
+    if safe_base:
         rev_range = f'{safe_base}..{safe_head}'
         names_out = _run_git_readonly(repo_path, ['diff', '--name-only', rev_range, '--'])
         changed_files = [line.strip() for line in names_out.splitlines() if line.strip()][:MAX_CHANGED_FILES]
-        diff_stat = _clip_utf8(_run_git_readonly(repo_path, ['diff', '--stat', rev_range, '--']).strip(), MAX_DIFF_STAT_BYTES)
-        diff_excerpt = _clip_utf8(
-            _run_git_readonly(repo_path, ['diff', '--no-color', rev_range, '--']),
-            cap_bytes,
+        diff_stat = _clip_utf8(
+            _run_git_readonly(repo_path, ['diff', '--stat', rev_range, '--']).strip(),
+            MAX_DIFF_STAT_BYTES,
+        )
+        diff_excerpt = _run_git_readonly(
+            repo_path,
+            ['diff', '--no-color', '--no-ext-diff', '--no-textconv', rev_range, '--'],
+            max_stdout_bytes=cap_bytes,
         )
     else:
         names_out = _run_git_readonly(
@@ -216,9 +304,10 @@ def inspect_git_changes(
             _run_git_readonly(repo_path, ['show', '--stat', '--format=', safe_head]).strip(),
             MAX_DIFF_STAT_BYTES,
         )
-        diff_excerpt = _clip_utf8(
-            _run_git_readonly(repo_path, ['show', '--no-color', '--format=', safe_head]),
-            cap_bytes,
+        diff_excerpt = _run_git_readonly(
+            repo_path,
+            ['show', '--no-color', '--no-ext-diff', '--no-textconv', '--format=', safe_head],
+            max_stdout_bytes=cap_bytes,
         )
 
     return GitChangeContext(
@@ -241,7 +330,8 @@ def format_for_prompt(git_info: Optional[dict[str, Any]]) -> str:
     files = git_info.get('changed_files') or []
     stat = git_info.get('diff_stat') or ''
     msg = git_info.get('commit_message') or ''
-    if not any((sha, base_sha, files, stat, msg)):
+    excerpt = _clip_utf8(str(git_info.get('diff_excerpt') or ''), MAX_DIFF_EXCERPT_BYTES)
+    if not any((sha, base_sha, files, stat, msg, excerpt)):
         return ''
     lines = ['## 代码变更上下文（Git Diff，确定性采集）']
     if base_sha and sha:
@@ -256,4 +346,6 @@ def format_for_prompt(git_info: Optional[dict[str, Any]]) -> str:
         lines.append(f"- 变更文件（{len(files)} 个）：" + '、'.join(files[:20]))
     if stat:
         lines.append(f'- Diff 统计：\n{stat}')
+    if excerpt:
+        lines.append(f'- Diff 片段（已截断至 16KB）：\n```diff\n{excerpt}\n```')
     return '\n'.join(lines)

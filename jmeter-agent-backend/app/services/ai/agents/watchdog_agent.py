@@ -110,20 +110,26 @@ def _extract_summary_metrics(summary) -> dict[str, Any]:
 
 def _compute_gate(ev: evidence_service.ExecutionEvidence) -> tuple[str, list[str]]:
     reasons: list[str] = []
-    if ev.requirements and ev.requirements.verdict == 'fail':
+    if ev.load_generator and ev.load_generator.get('saturated'):
+        return 'error', ['Load generator was saturated; metrics measure the generator, not the target']
+    req_verdict = ev.requirements.verdict if ev.requirements else 'none'
+    if ev.requirements and req_verdict == 'fail':
         for item in ev.requirements.items:
             if item.status == 'fail':
                 reasons.append(
                     f"Requirement {item.id} failed ({item.metric} actual={item.actual} vs expected {item.operator} {item.expected})"
                 )
+    elif req_verdict == 'incomplete':
+        reasons.append('One or more performance requirements could not be evaluated (incomplete)')
     baseline_comp = (ev.baseline or {}).get('baseline') if isinstance(ev.baseline, dict) else None
-    if isinstance(baseline_comp, dict) and baseline_comp.get('verdict') in ('regression', 'mixed'):
-        reasons.append(f"Baseline comparison verdict: {baseline_comp.get('verdict')} ({baseline_comp.get('summary')})")
+    baseline_verdict = baseline_comp.get('verdict') if isinstance(baseline_comp, dict) else None
+    if baseline_verdict in ('regression', 'mixed'):
+        reasons.append(f"Baseline comparison verdict: {baseline_verdict} ({baseline_comp.get('summary')})")
     if reasons:
         return 'fail', reasons
-    if ev.requirements and ev.requirements.verdict in ('pass', 'none'):
-        return 'pass', ['All evaluated requirements and baseline checks passed']
-    return 'pass', ['No regression detected against recorded requirements or baseline']
+    if req_verdict == 'none' and not baseline_verdict:
+        return 'error', ['Neither performance requirements nor a baseline are recorded for this run']
+    return 'pass', ['All evaluated requirements and baseline checks passed']
 
 
 def _collect_regressions(ev: evidence_service.ExecutionEvidence) -> list[dict[str, Any]]:
@@ -185,6 +191,8 @@ def _build_git_correlation(
                 base_sha = str(base_git['git_sha'])
 
     head_sha = str(git_meta.get('git_sha') or '')
+    if base_sha:
+        git_meta['base_sha'] = base_sha
     if head_sha and (not git_meta.get('changed_files') or (base_sha and base_sha != head_sha and not git_meta.get('diff_stat'))):
         try:
             inspected = git_context_service.inspect_git_changes(
@@ -196,8 +204,6 @@ def _build_git_correlation(
             for k, v in inspected_dict.items():
                 if v and not git_meta.get(k):
                     git_meta[k] = v
-            if base_sha:
-                git_meta['base_sha'] = base_sha
         except Exception as err:
             logger.debug('Local git inspection skipped for %s: %s', execution.id, err)
 
@@ -247,7 +253,7 @@ class WatchdogAgent:
         summary_metrics = _extract_summary_metrics(execution.summary)
         gate_status, gate_reasons = _compute_gate(ev)
         regressions = _collect_regressions(ev)
-        git_meta, suspects = _build_git_correlation(execution, ev, repo_root=repo_root)
+        git_meta, suspects = await asyncio.to_thread(_build_git_correlation, execution, ev, repo_root=repo_root)
 
         notes: list[str] = []
         if ev.load_generator and ev.load_generator.get('saturated'):
@@ -270,16 +276,29 @@ class WatchdogAgent:
                 f"在相同环境与并发负载（{planned_threads or '同基线'} 线程）下回退或修复 {files_hint} 后复测，"
                 f"若 {metric_name} 恢复至基线/需求阈值以内则证实，否则证伪。"
             )
-            prediction_metric = 'p95' if 'p95' in str(metric_name) else (
-                'p99' if 'p99' in str(metric_name) else str(metric_name)
-            )
+            raw_metric_l = str(metric_name).lower()
+            if 'p95' in raw_metric_l:
+                prediction_metric = 'p95'
+            elif 'p99' in raw_metric_l:
+                prediction_metric = 'p99'
+            elif 'avg' in raw_metric_l:
+                prediction_metric = 'avg'
+            elif 'error' in raw_metric_l:
+                prediction_metric = 'error_rate'
+            elif 'throughput' in raw_metric_l or 'tps' in raw_metric_l:
+                prediction_metric = 'throughput'
+            else:
+                prediction_metric = raw_metric_l
+            direction_op = str(top_reg.get('operator') or '').lower()
+            if not direction_op:
+                direction_op = 'gte' if prediction_metric == 'throughput' else 'lte'
             prediction_obj: Optional[dict[str, Any]] = None
             target_val = top_reg.get('expected') if top_reg.get('expected') is not None else top_reg.get('baseline')
             if isinstance(target_val, (int, float)):
                 prediction_obj = {
                     'metric': prediction_metric,
-                    'operator': 'lte',
-                    'threshold': float(target_val),
+                    'change': 'below' if direction_op in ('lte', 'lt') else 'above',
+                    'value': float(target_val),
                     'threads': planned_threads or 10,
                 }
 
@@ -335,7 +354,8 @@ class WatchdogAgent:
         ]
         if hypotheses_out:
             narrative_lines.append(hypotheses_out[0]['statement'])
-        narrative = '\n'.join(narrative_lines)
+        deterministic_narrative = '\n'.join(narrative_lines)
+        narrative = deterministic_narrative
         mode = 'deterministic'
 
         # Optional LLM reasoning when explicitly enabled and adapter available
@@ -347,6 +367,7 @@ class WatchdogAgent:
             except Exception:
                 adapter = None
 
+        used_llm = False
         if not deterministic_only and adapter is not None:
             try:
                 prompt = (
@@ -359,10 +380,51 @@ class WatchdogAgent:
                 llm_text = llm_resp.content if hasattr(llm_resp, 'content') else str(llm_resp)
                 if isinstance(llm_text, str) and llm_text.strip():
                     narrative = llm_text.strip()
-                    mode = 'llm_verified'
+                    used_llm = True
             except Exception as err:
                 logger.warning('Watchdog LLM step skipped for %s, falling back to deterministic mode: %s', execution.id, err)
                 notes.append(f'LLM reasoning unavailable ({type(err).__name__}); returned deterministic report.')
+
+        # Build structured comparison extra_values for FactValidator
+        canonical_map = {
+            'p50': 'p50_response_time', 'p90': 'p90_response_time',
+            'p95': 'p95_response_time', 'p99': 'p99_response_time',
+            'avg': 'avg_response_time', 'tps': 'throughput',
+        }
+        extra_values: dict[str, dict[str, Any]] = {
+            'baseline': {'overall': {}, 'labels': {}},
+            'previous': {'overall': {}, 'labels': {}},
+            'requirement': {'overall': {}, 'labels': {}},
+        }
+        def _add_extra(bucket: dict[str, list[float]], m_key: str, val: Any) -> None:
+            if isinstance(val, (int, float)):
+                vals = bucket.setdefault(canonical_map.get(m_key, m_key), [])
+                fv = float(val)
+                if fv not in vals:
+                    vals.append(fv)
+
+        if ev.requirements:
+            for item in ev.requirements.items:
+                if item.transaction:
+                    lbl_b = extra_values['requirement']['labels'].setdefault(item.transaction, {})
+                    _add_extra(lbl_b, item.metric, item.expected)
+                else:
+                    _add_extra(extra_values['requirement']['overall'], item.metric, item.expected)
+        if ev.throughput_cap:
+            _add_extra(extra_values['requirement']['overall'], 'throughput', ev.throughput_cap)
+        if isinstance(ev.baseline, dict):
+            for subj_key in ('baseline', 'previous'):
+                comp = ev.baseline.get(subj_key)
+                if not isinstance(comp, dict):
+                    continue
+                for row in comp.get('deltas') or []:
+                    if isinstance(row, dict) and row.get('metric'):
+                        _add_extra(extra_values[subj_key]['overall'], str(row['metric']), row.get('baseline'))
+                for row in comp.get('transactions') or []:
+                    if isinstance(row, dict) and row.get('metric') and (row.get('label') or row.get('transaction')):
+                        lbl = str(row.get('label') or row.get('transaction'))
+                        lbl_b = extra_values[subj_key]['labels'].setdefault(lbl, {})
+                        _add_extra(lbl_b, str(row['metric']), row.get('baseline'))
 
         # Always run FactValidator on the final narrative
         jtl_path = os.path.join(execution.report_dir or '', 'result.jtl')
@@ -377,13 +439,20 @@ class WatchdogAgent:
                 version=(git_meta or {}).get('git_sha') or 'unknown',
                 test_type=str(config.get('test_type') or ''),
             )
-        val_result = await asyncio.to_thread(FactValidator().validate, narrative, fact)
+        val_result = await asyncio.to_thread(FactValidator().validate, narrative, fact, extra_values)
         fact_validation = {
             'valid': val_result.is_valid,
             'checked_claims': len(val_result.claims),
             'mismatches': list(val_result.mismatches),
             'unbound_count': val_result.unbound_claims,
         }
+        if used_llm:
+            if val_result.is_valid:
+                mode = 'llm_verified'
+            else:
+                mode = 'deterministic'
+                narrative = deterministic_narrative
+                notes.append('LLM narrative failed FactValidator check; fell back to deterministic narrative.')
 
         return WatchdogReport(
             execution_id=execution.id,

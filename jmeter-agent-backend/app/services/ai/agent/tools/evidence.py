@@ -355,6 +355,7 @@ async def start_verification_run(hypothesis_id: str) -> dict:
             'note': 'The hypothesis is judged automatically once this run finishes.'}
 
 
+
 async def inspect_git_changes(head_sha: str | None = None, base_sha: str | None = None) -> dict:
     """Read-only inspection of Git commits/diff between base_sha and head_sha."""
     import asyncio
@@ -377,6 +378,7 @@ async def run_watchdog_investigation(execution_id: str, deterministic_only: bool
         report = await WatchdogAgent().investigate(
             execution_id,
             deterministic_only=deterministic_only,
+            persist_hypotheses=False,
         )
         return report.model_dump()
     except (LookupError, ValueError) as err:
