@@ -19,13 +19,22 @@ from app.models.schemas import AIChatMessage, DetailedTestSummary
 
 logger = logging.getLogger(__name__)
 
-Metric = Literal['avg_response_time', 'p90', 'p95', 'p99', 'max_response_time', 'error_rate', 'throughput']
+Metric = Literal[
+    'avg_response_time', 'p90', 'p95', 'p99', 'max_response_time', 'error_rate', 'throughput',
+    'ttft_avg', 'ttft_p95', 'ttft_p99', 'tpot_avg', 'tokens_per_sec', 'stream_interruption_rate',
+]
 Operator = Literal['lte', 'lt', 'gte', 'gt']
 
 METRIC_LABELS = {
     'avg_response_time': '平均响应时间(ms)', 'p90': 'P90(ms)', 'p95': 'P95(ms)', 'p99': 'P99(ms)',
     'max_response_time': '最大响应时间(ms)', 'error_rate': '错误率(%)', 'throughput': '吞吐量(TPS)',
+    'ttft_avg': 'TTFT 均值(ms)', 'ttft_p95': 'TTFT P95(ms)', 'ttft_p99': 'TTFT P99(ms)',
+    'tpot_avg': 'TPOT 均值(ms)', 'tokens_per_sec': 'Token 吞吐(tok/s)',
+    'stream_interruption_rate': '流中断率(%)',
 }
+_STREAMING_METRICS = frozenset({
+    'ttft_avg', 'ttft_p95', 'ttft_p99', 'tpot_avg', 'tokens_per_sec', 'stream_interruption_rate',
+})
 _SUMMARY_FIELDS = {
     'avg_response_time': 'avg_response_time', 'p95': 'p95_response_time', 'p99': 'p99_response_time',
     'max_response_time': 'max_response_time', 'error_rate': 'error_rate', 'throughput': 'throughput',
@@ -336,7 +345,41 @@ def _label_value(stats: dict, metric: str) -> Optional[float]:
     return float(value) if isinstance(value, (int, float)) else None
 
 
+def _streaming_global_value(summary: DetailedTestSummary, metric: str) -> Optional[float]:
+    sm = summary.streaming_metrics
+    if sm is None:
+        return None
+    mapping = {
+        'ttft_avg': sm.ttft_avg_ms,
+        'ttft_p95': (sm.ttft_percentiles or {}).get('p95'),
+        'ttft_p99': (sm.ttft_percentiles or {}).get('p99'),
+        'tpot_avg': sm.tpot_avg_ms,
+        'tokens_per_sec': sm.tokens_per_sec,
+        'stream_interruption_rate': sm.stream_interruption_rate,
+    }
+    value = mapping.get(metric)
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _streaming_label_value(stats: dict, metric: str) -> Optional[float]:
+    key_map = {
+        'ttft_avg': ('ttft_avg', 'ttft_avg_ms'),
+        'ttft_p95': ('ttft_p95',),
+        'ttft_p99': ('ttft_p99',),
+        'tpot_avg': ('tpot_avg', 'tpot_avg_ms'),
+        'tokens_per_sec': ('tokens_per_sec',),
+        'stream_interruption_rate': ('stream_interruption_rate',),
+    }
+    for key in key_map.get(metric, (metric,)):
+        value = stats.get(key)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+
+
 def _global_value(summary: DetailedTestSummary, metric: str) -> Optional[float]:
+    if metric in _STREAMING_METRICS:
+        return _streaming_global_value(summary, metric)
     if metric != 'error_rate' and summary.success:
         return _label_value({'success': summary.success}, metric)
     if metric == 'p90':
@@ -449,10 +492,21 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
         note = None
         if summary.total_requests > 0:
             if item.scope in ('transaction', 'each') and (item.transaction or item.scope == 'each'):
-                per_label = summary.per_label or {}
-                candidates = list(per_label) if item.scope == 'each' else _matching_labels(summary, item.transaction, routes)
-                values = {label: v for label in candidates
-                          if (v := _label_value(per_label[label], item.metric)) is not None}
+                if item.metric in _STREAMING_METRICS:
+                    sm_per_label = (summary.streaming_metrics.per_label or {}) if summary.streaming_metrics else {}
+                    if item.scope == 'each':
+                        candidates = list(sm_per_label)
+                    else:
+                        needle = (item.transaction or '').lower()
+                        exact = [lbl for lbl in sm_per_label if lbl == item.transaction]
+                        candidates = exact or [lbl for lbl in sm_per_label if needle in lbl.lower()]
+                    values = {label: v for label in candidates
+                              if (v := _streaming_label_value(sm_per_label[label], item.metric)) is not None}
+                else:
+                    per_label = summary.per_label or {}
+                    candidates = list(per_label) if item.scope == 'each' else _matching_labels(summary, item.transaction, routes)
+                    values = {label: v for label in candidates
+                              if (v := _label_value(per_label[label], item.metric)) is not None}
                 actual = _worst(list(values.values()), item.operator) if values else None
                 labels = list(values) if item.scope == 'transaction' else \
                     [label for label, v in values.items() if not _passes(v, item.operator, item.value)]

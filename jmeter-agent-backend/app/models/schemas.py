@@ -388,6 +388,27 @@ class PerformanceTrend(BaseModel):
     description: str = Field(..., description="趋势描述")
 
 
+class StreamingMetricsSummary(BaseModel):
+    """Deterministic streaming / AI protocol telemetry parsed from stream_metrics.jsonl."""
+    kind: Literal["llm_sse", "mcp"] = "llm_sse"
+    total_streams: int = 0
+    completed_streams: int = 0
+    interrupted_streams: int = 0
+    stream_interruption_rate: float = 0.0
+    ttft_avg_ms: float = 0.0
+    ttft_min_ms: float = 0.0
+    ttft_max_ms: float = 0.0
+    ttft_percentiles: Dict[str, float] = Field(default_factory=dict)
+    tpot_avg_ms: Optional[float] = None
+    tpot_p95_ms: Optional[float] = None
+    total_output_tokens: int = 0
+    tokens_per_sec: float = 0.0
+    per_stream_tokens_per_sec_avg: float = 0.0
+    protocol_errors: Dict[str, int] = Field(default_factory=dict)
+    per_label: Optional[Dict[str, Dict[str, Any]]] = None
+    stream_metrics_sha256: str = ""
+
+
 class DetailedTestSummary(BaseModel):
     total_requests: int
     avg_response_time: float
@@ -407,6 +428,7 @@ class DetailedTestSummary(BaseModel):
     per_label: Optional[Dict[str, Dict[str, Any]]] = Field(None, description="按接口标签(采样器名称)的详细统计")
     success: Optional[Dict[str, Any]] = Field(None, description="只按成功样本计算的时延和吞吐")
     diagnostics: Optional[Dict[str, Any]] = Field(None, description="负载、稳定段、耗时拆解和最慢样本")
+    streaming_metrics: Optional[StreamingMetricsSummary] = Field(None, description="流式/AI 协议确定性指标摘要")
 
 
 class TestSummary(BaseModel):
@@ -604,6 +626,7 @@ class FactSheet(BaseModel):
     timeline_segments: List[TimelineSegment] = Field(default_factory=list, description="时间段指标")
     error_details: List[ErrorDetail] = Field(default_factory=list, description="错误详情")
     performance_trend: Optional[PerformanceTrend] = Field(None, description="性能趋势")
+    streaming_metrics: Optional[StreamingMetricsSummary] = Field(None, description="流式/AI 协议确定性指标摘要")
 
     # 原始引用
     raw_summary: Optional[DetailedTestSummary] = Field(None, description="原始 DetailedTestSummary 快照")
