@@ -269,6 +269,47 @@ class ApprovalTicketRow(Base):
     decided_at = Column(DateTime, nullable=True)
 
 
+class WatchGoalModel(Base):
+    """Read-only periodic regression watch goals (never triggers load tests)."""
+    __tablename__ = "watch_goals"
+
+    id = Column(String(64), primary_key=True)
+    project_id = Column(String(50), nullable=False, index=True)
+    test_plan_id = Column(String(50), nullable=True, index=True)
+    name = Column(String(200), nullable=False)
+    goal_type = Column(String(32), nullable=False, default="watch_project")
+    status = Column(String(20), nullable=False, default="active", index=True)
+    interval_seconds = Column(Integer, nullable=False, default=300)
+    max_runs = Column(Integer, nullable=True)
+    runs_completed = Column(Integer, nullable=False, default=0)
+    consecutive_failures = Column(Integer, nullable=False, default=0)
+    cooldown_seconds = Column(Integer, nullable=False, default=1800)
+    deterministic_only = Column(Boolean, nullable=False, default=True)
+    callback_url_internal = Column(Text, nullable=True)
+    callback_host = Column(String(255), nullable=True)
+    checkpoint_json = Column(JSON, nullable=False, default=dict)
+    next_run_at = Column(DateTime, nullable=True, index=True)
+    last_run_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(DateTime, nullable=False, default=utc_now_naive)
+
+
+class GoalRunLogModel(Base):
+    """Per-cycle audit log for GoalRuntime watch checks and crash recovery."""
+    __tablename__ = "goal_run_logs"
+
+    id = Column(String(64), primary_key=True)
+    goal_id = Column(String(64), ForeignKey("watch_goals.id", ondelete="CASCADE"), nullable=False, index=True)
+    execution_id = Column(String(64), nullable=True, index=True)
+    status = Column(String(20), nullable=False, default="running", index=True)
+    gate_status = Column(String(20), nullable=True)
+    summary_json = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    started_at = Column(DateTime, nullable=False, default=utc_now_naive, index=True)
+    finished_at = Column(DateTime, nullable=True)
+
+
 MIGRATIONS = (
     (1, "drop the tables of the multi-user, scheduling and cross-process versions", _drop_multi_user_tables),
     (2, "drop the unused environments table and test_plans.jmx_content", _drop_unused_plan_storage),

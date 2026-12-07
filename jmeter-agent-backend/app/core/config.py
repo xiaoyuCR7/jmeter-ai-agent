@@ -174,6 +174,12 @@ class Settings(BaseSettings):
     WEBHOOK_ALLOW_PRIVATE_IPS: bool = False      # Allow loopback/private callback targets (off by default for SSRF protection)
     GIT_REPO_ROOT: str = ""                      # Optional local Git repo root for read-only diff attribution
 
+    # Goal Runtime (read-only periodic regression watch & crash-resume)
+    GOAL_RUNTIME_ENABLED: bool = True
+    GOAL_TICK_SECONDS: int = Field(default=15, ge=1)
+    GOAL_MIN_INTERVAL_SECONDS: int = Field(default=60, ge=1)
+    GOAL_MAX_ACTIVE: int = Field(default=50, ge=1)
+
     # JMeter JVM configuration (local mode; a HEAP, GC_ALGO or JVM_ARGS environment variable wins).
     # Container mode uses the image's own defaults inside JMETER_CONTAINER_MEMORY_MB.
     JMETER_HEAP_MIN: str = "256m"                # -Xms initial heap

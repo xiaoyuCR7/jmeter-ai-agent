@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 FINISHED_EVENTS = {'completed': 'test.completed', 'failed': 'test.failed', 'cancelled': 'test.cancelled'}
 CAPACITY_EVENTS = {'finished': 'capacity.completed', 'failed': 'capacity.failed', 'cancelled': 'capacity.cancelled'}
 CALLBACK_EXECUTION_EVENTS = {'test.completed', 'test.failed', 'test.cancelled', 'analysis.completed'}
+GOAL_EVENTS = {'goal.alert', 'goal.heartbeat', 'goal.completed', 'goal.failed'}
 # Seconds to wait before each retry; network errors, 408, 429 and 5xx are retried.
 RETRY_DELAYS = (1.0, 5.0, 15.0)
 
@@ -430,7 +431,7 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
             continue
         if 200 <= status < 300:
             logger.info('Webhook fired: %s for %s', event, subject_id)
-            return
+            return True
         if 300 <= status < 400:
             problem = f'HTTP {status}: the URL redirects; set WEBHOOK_URL to the final address'
             break
@@ -438,6 +439,7 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
         if status < 500 and status not in (408, 429):
             break  # the receiver rejected it; resending the same body will not help
     logger.error('Webhook %s for %s to %s not delivered: %s', event, subject_id, host, problem)
+    return False
 
 
 async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]]):
@@ -467,6 +469,73 @@ def _send(event: str, execution):
     if not targets:
         return
     _schedule(_deliver(event, execution, targets=targets))
+
+
+async def send_goal_event(
+    event: str,
+    payload: dict,
+    *,
+    callback_url: Optional[str] = None,
+    subject_id: str = '',
+    delivery_id: Optional[str] = None,
+    only_destinations: Optional[list[str]] = None,
+) -> dict:
+    """Deliver a signed goal lifecycle/alert webhook with per-destination status & SSRF/DNS pinning."""
+    if event not in GOAL_EVENTS:
+        raise ValueError(f'Unsupported goal event: {event}')
+    allowed_keys = set(only_destinations) if only_destinations is not None else None
+    targets: list[tuple[list[str], str, bool]] = []
+    if settings.WEBHOOK_URL and (allowed_keys is None or 'global' in allowed_keys):
+        targets.append((['global'], settings.WEBHOOK_URL, False))
+    if callback_url and (allowed_keys is None or 'callback' in allowed_keys):
+        matched = False
+        for keys, existing_url, _ in targets:
+            if existing_url == callback_url:
+                keys.append('callback')
+                matched = True
+                break
+        if not matched:
+            targets.append((['callback'], callback_url, True))
+    resolved_delivery_id = (delivery_id or '').strip() or uuid.uuid4().hex
+    if not targets:
+        return {
+            'delivered': False,
+            'attempted': 0,
+            'succeeded': 0,
+            'delivery_id': resolved_delivery_id,
+            'succeeded_destinations': [],
+            'failed_destinations': [],
+        }
+
+    body_payload = dict(payload or {})
+    body_payload['event'] = event
+    body_payload['delivery_id'] = resolved_delivery_id
+    body_payload['timestamp'] = utc_now_naive().isoformat()
+
+    succeeded_destinations: list[str] = []
+    failed_destinations: list[str] = []
+    succeeded_requests = 0
+    for dest_keys, url, validate_ssrf in targets:
+        ok = await _deliver_payload(
+            url,
+            event,
+            body_payload,
+            subject_id=subject_id or str(body_payload.get('goal_id') or 'goal'),
+            validate_ssrf=validate_ssrf,
+        )
+        if ok:
+            succeeded_requests += 1
+            succeeded_destinations.extend(dest_keys)
+        else:
+            failed_destinations.extend(dest_keys)
+    return {
+        'delivered': len(failed_destinations) == 0 and len(targets) > 0,
+        'attempted': len(targets),
+        'succeeded': succeeded_requests,
+        'delivery_id': resolved_delivery_id,
+        'succeeded_destinations': succeeded_destinations,
+        'failed_destinations': failed_destinations,
+    }
 
 
 def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> None:
