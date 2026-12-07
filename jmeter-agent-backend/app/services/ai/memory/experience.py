@@ -1,12 +1,15 @@
 """Lessons people confirmed: known issues, defect reviews and request standards, kept per project.
 
 Nothing here is written by a model. A person saves a lesson from a report; later reports of the
-same project see it, newest and most cited first, until someone retires it.
+same project see it via hybrid label + SQLite FTS5 BM25 retrieval with time-decay ranking and
+stale-review penalty, until someone retires it.
 """
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -20,9 +23,12 @@ from app.services.ai.memory.storage import memory_db_path, MIGRATED_SUFFIX
 logger = logging.getLogger(__name__)
 
 KINDS = {'known_issue': '已知问题', 'defect_retrospective': '缺陷复盘', 'module_standard': '接口标准'}
-REVIEW_AFTER_DAYS = 90  # Older lessons are still shown, marked for a second look.
+REVIEW_AFTER_DAYS = 90  # Older lessons are still shown, marked for a second look and penalized in rank.
+HALF_LIFE_DAYS = 45.0
 MAX_IN_PROMPT = 5
 LEGACY_DIR = 'rag_lancedb'  # Where lessons lived before they moved into the app's database.
+
+_FTS_TOKEN_RE = re.compile(r'[\w\u4e00-\u9fff]+')
 
 
 @dataclass
@@ -44,19 +50,34 @@ _COLUMNS = ('id', 'doc_type', 'module', 'title', 'content', 'keywords', 'source_
             'metadata', 'created_at', 'updated_at')
 
 
+def _build_fts_query(query: str) -> str:
+    tokens = [tok.strip() for tok in _FTS_TOKEN_RE.findall(query or '') if tok.strip()]
+    if not tokens:
+        return ''
+    # Quote each token to avoid FTS5 syntax errors on operators/special punctuation; OR-join for recall.
+    seen: list[str] = []
+    for tok in tokens[:16]:
+        if tok not in seen:
+            seen.append(tok)
+    return ' OR '.join(f'"{tok}"' for tok in seen)
+
+
 class LessonStore:
-    """The lessons table. Calls block; async callers run them in a thread."""
+    """The lessons table + SQLite FTS5 full-text index. Calls block; async callers run them in a thread."""
 
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or memory_db_path()
         self._lock = threading.Lock()
         self._ready = False
+        self._fts_enabled = False
         self._adopt = db_path is None  # Only the app's own database takes over the old LanceDB lessons.
 
     @contextmanager
     def _db(self):
         db = sqlite3.connect(self.db_path, timeout=30)
         try:
+            db.execute('PRAGMA busy_timeout=30000')
+            db.execute('PRAGMA synchronous=NORMAL')
             if not self._ready:
                 with self._lock:
                     if not self._ready:
@@ -69,6 +90,7 @@ class LessonStore:
 
     def _create(self, db):
         db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA foreign_keys=ON')
         db.execute("""CREATE TABLE IF NOT EXISTS lessons (
             id TEXT PRIMARY KEY, doc_type TEXT NOT NULL, module TEXT NOT NULL, title TEXT NOT NULL,
             content TEXT NOT NULL, keywords TEXT NOT NULL DEFAULT '[]', source_execution_id TEXT,
@@ -79,6 +101,40 @@ class LessonStore:
             for lesson in _legacy_lessons():
                 db.execute(f"INSERT OR IGNORE INTO lessons ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
                            _row(lesson))
+        try:
+            db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+                lesson_id UNINDEXED,
+                project_id UNINDEXED,
+                title,
+                content,
+                keywords,
+                tokenize='unicode61'
+            )""")
+            # Backfill any existing rows missing from FTS5
+            existing_ids = {row[0] for row in db.execute('SELECT lesson_id FROM lessons_fts').fetchall()}
+            rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons").fetchall()
+            for r in rows:
+                lesson = _lesson(r)
+                if lesson.id not in existing_ids:
+                    self._fts_upsert(db, lesson)
+            self._fts_enabled = True
+        except sqlite3.OperationalError as err:
+            logger.warning('SQLite FTS5 unavailable for lessons; falling back to keyword/substring search: %s', err)
+            self._fts_enabled = False
+
+    def _fts_upsert(self, db, lesson: Lesson) -> None:
+        if not self._fts_enabled:
+            return
+        db.execute('DELETE FROM lessons_fts WHERE lesson_id = ?', (lesson.id,))
+        db.execute(
+            'INSERT INTO lessons_fts (lesson_id, project_id, title, content, keywords) VALUES (?, ?, ?, ?, ?)',
+            (lesson.id, lesson.module, lesson.title, lesson.content, ' '.join(lesson.keywords)),
+        )
+
+    def _fts_delete(self, db, lesson_id: str) -> None:
+        if not self._fts_enabled:
+            return
+        db.execute('DELETE FROM lessons_fts WHERE lesson_id = ?', (lesson_id,))
 
     def get(self, lesson_id: str) -> Optional[Lesson]:
         with self._db() as db:
@@ -89,6 +145,7 @@ class LessonStore:
         with self._db() as db:
             db.execute(f"INSERT INTO lessons ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
                        _row(lesson))
+            self._fts_upsert(db, lesson)
         return lesson.id
 
     def update(self, lesson_id: str, **fields) -> Optional[Lesson]:
@@ -102,16 +159,57 @@ class LessonStore:
         with self._db() as db:
             db.execute(f"UPDATE lessons SET {', '.join(f'{c} = ?' for c in _COLUMNS[1:])} WHERE id = ?",
                        (*_row(lesson)[1:], lesson.id))
+            self._fts_upsert(db, lesson)
         return lesson
 
     def delete(self, lesson_id: str) -> None:
         with self._db() as db:
             db.execute('DELETE FROM lessons WHERE id = ?', (lesson_id,))
+            self._fts_delete(db, lesson_id)
 
     def for_project(self, project_id: str) -> list[Lesson]:
         with self._db() as db:
             rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE module = ?", (project_id,)).fetchall()
         return [_lesson(row) for row in rows]
+
+    def fts_scores(self, project_id: str, query: str, limit: int = 50) -> dict[str, float]:
+        """Return {lesson_id: relevance_score} (> 0) using SQLite FTS5 BM25 (or substring fallback)."""
+        q = (query or '').strip()
+        if not q:
+            return {}
+        with self._db() as db:
+            if self._fts_enabled:
+                fts_q = _build_fts_query(q)
+                if not fts_q:
+                    return {}
+                try:
+                    rows = db.execute(
+                        'SELECT lesson_id, bm25(lessons_fts) AS rank '
+                        'FROM lessons_fts WHERE lessons_fts MATCH ? AND project_id = ? '
+                        'ORDER BY rank LIMIT ?',
+                        (fts_q, project_id, limit),
+                    ).fetchall()
+                    # SQLite bm25() is lower (more negative) for better matches; convert to positive score.
+                    scores: dict[str, float] = {}
+                    for lid, raw_bm25 in rows:
+                        val = float(raw_bm25) if raw_bm25 is not None else 0.0
+                        scores[lid] = max(0.2, 2.0 / (1.0 + math.exp(val)))
+                    return scores
+                except sqlite3.OperationalError:
+                    pass
+            # Substring fallback when FTS5 is unavailable or query has no indexable tokens
+            terms = [t.lower() for t in _FTS_TOKEN_RE.findall(q) if t.strip()]
+            if not terms:
+                return {}
+            rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE module = ?", (project_id,)).fetchall()
+            out: dict[str, float] = {}
+            for r in rows:
+                doc = _lesson(r)
+                haystack = f"{doc.title} {doc.content} {' '.join(doc.keywords)}".lower()
+                hits = sum(1 for t in terms if t in haystack)
+                if hits:
+                    out[doc.id] = float(hits) / len(terms)
+            return out
 
 
 def _row(lesson: Lesson) -> tuple:
@@ -183,6 +281,36 @@ def needs_review(doc: Lesson, now: Optional[datetime] = None) -> bool:
     return (now or datetime.now()) - reviewed > timedelta(days=REVIEW_AFTER_DAYS)
 
 
+def _age_days(doc: Lesson, now: Optional[datetime] = None) -> float:
+    try:
+        ref = datetime.fromisoformat(doc.metadata.get('reviewed_at') or doc.created_at)
+    except (TypeError, ValueError):
+        return float(REVIEW_AFTER_DAYS * 2)
+    delta = (now or datetime.now()) - ref
+    return max(0.0, delta.total_seconds() / 86400.0)
+
+
+def _score_lesson(
+    doc: Lesson,
+    labels: set[str],
+    fts_score: float = 0.0,
+    now: Optional[datetime] = None,
+) -> float:
+    """Hybrid score: label overlap + FTS5 BM25 + bounded log citations, decayed by age and stale penalty."""
+    label_overlap = len(set(doc.keywords) & labels) if labels else 0
+    if label_overlap:
+        base = 3.0 + min(label_overlap, 3) * 0.5
+    elif not doc.keywords:
+        base = 1.0  # Project-wide lesson
+    else:
+        base = 0.2  # Matched only via FTS5 query across another label
+    cited = max(0, int(doc.metadata.get('cited_count', 0) or 0))
+    cite_boost = math.log1p(cited) * 0.35
+    decay = 0.5 ** (_age_days(doc, now=now) / HALF_LIFE_DAYS)
+    review_factor = 0.35 if needs_review(doc, now=now) else 1.0
+    return (base + fts_score * 2.5 + cite_boost) * (0.4 + 0.6 * decay) * review_factor
+
+
 def view(doc: Lesson) -> dict:
     """What the API returns for a lesson."""
     return {'id': doc.id, 'kind': doc.doc_type, 'title': doc.title, 'content': doc.content,
@@ -222,17 +350,59 @@ def for_project(project_id: str, *, include_retired: bool = False, limit: int = 
     return sorted(found, key=lambda doc: doc.updated_at, reverse=True)[:limit]
 
 
-def relevant(project_id: str, labels: set[str]) -> list[Lesson]:
-    """Lessons for the requests this run has, then project-wide ones; most cited and newest first."""
-    def rank(doc):
-        about_run = bool(set(doc.keywords) & labels)
-        return (about_run, doc.metadata.get('cited_count', 0), doc.created_at)
-    usable = [doc for doc in for_project(project_id) if not doc.keywords or set(doc.keywords) & labels]
-    return sorted(usable, key=rank, reverse=True)[:MAX_IN_PROMPT]
+def search(
+    project_id: str,
+    query: str = '',
+    labels: Optional[set[str]] = None,
+    *,
+    include_retired: bool = False,
+    limit: int = MAX_IN_PROMPT,
+    now: Optional[datetime] = None,
+) -> list[Lesson]:
+    """Hybrid search across project lessons using label overlap + SQLite FTS5 BM25 + decay ranking."""
+    label_set = set(labels or ())
+    all_docs = for_project(project_id, include_retired=include_retired, limit=500)
+    if not all_docs:
+        return []
+    fts_map = lesson_store.fts_scores(project_id, query) if query and query.strip() else {}
+    candidates: list[Lesson] = []
+    for doc in all_docs:
+        has_label = bool(set(doc.keywords) & label_set)
+        has_fts = doc.id in fts_map
+        is_project_wide = not doc.keywords
+        if query and query.strip():
+            # When a query is specified, include FTS5 matches (even across other labels) or label hits.
+            if has_fts or has_label:
+                candidates.append(doc)
+        else:
+            if not label_set or is_project_wide or has_label:
+                candidates.append(doc)
+    candidates.sort(
+        key=lambda doc: (_score_lesson(doc, label_set, fts_map.get(doc.id, 0.0), now=now), doc.created_at),
+        reverse=True,
+    )
+    return candidates[:limit]
+
+
+def relevant(project_id: str, labels: set[str], query: str = '', *, now: Optional[datetime] = None) -> list[Lesson]:
+    """Lessons for the requests this run has, FTS5 symptom matches, and project-wide ones; decayed hybrid rank."""
+    all_active = for_project(project_id, include_retired=False, limit=500)
+    if not all_active:
+        return []
+    fts_map = lesson_store.fts_scores(project_id, query) if query and query.strip() else {}
+    usable = [
+        doc for doc in all_active
+        if not doc.keywords or (set(doc.keywords) & labels) or (doc.id in fts_map)
+    ]
+    usable.sort(
+        key=lambda doc: (_score_lesson(doc, labels, fts_map.get(doc.id, 0.0), now=now), doc.created_at),
+        reverse=True,
+    )
+    return usable[:MAX_IN_PROMPT]
 
 
 def cite(docs: list[Lesson]) -> None:
-    """Count each time a lesson reaches a report, so the overview shows which ones are used."""
+    """Count each time a lesson is actually referenced in a completed report or marked useful."""
     now = datetime.now().isoformat()
     for doc in docs:
         metadata = {**doc.metadata, 'cited_count': doc.metadata.get('cited_count', 0) + 1, 'last_cited_at': now}
@@ -240,6 +410,15 @@ def cite(docs: list[Lesson]) -> None:
             lesson_store.update(doc.id, metadata=metadata)
         except Exception as error:
             logger.warning('Could not count a citation of %s: %s', doc.id, error)
+
+
+def mark_useful(doc_id: str) -> Optional[Lesson]:
+    """Record an explicit useful citation for a lesson."""
+    doc = lesson_store.get(doc_id)
+    if doc is None or doc.doc_type not in KINDS:
+        return None
+    cite([doc])
+    return lesson_store.get(doc_id)
 
 
 def set_status(doc_id: str, status: str, reason: str = '') -> Optional[Lesson]:
