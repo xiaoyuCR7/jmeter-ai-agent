@@ -573,3 +573,113 @@ async def test_stage3_full_chain_mcp_llm_goal_pr_comment_and_benchmark_cli(tmp_p
         for pid in created_plan_ids:
             store.test_plans.pop(pid, None)
         store.projects.pop(project_id, None)
+
+
+@pytest.mark.asyncio
+async def test_benchmark_runner_anthropic_demo_redaction_validation_and_prometheus_rendering(tmp_path):
+    """Verify Anthropic demo route, CWE-200 URL path redaction, finite duration check, and analyzed Prometheus table."""
+    # 1. Non-finite duration must be rejected before starting any step
+    bad_args = run_ai_benchmark.build_arg_parser().parse_args(
+        ["--mode", "demo", "--concurrency-steps", "1", "--duration", "inf", "--output-dir", str(tmp_path / "inf")]
+    )
+    with pytest.raises(ValueError, match="finite"):
+        await run_ai_benchmark.run_benchmark(bad_args)
+
+    # 2. Safe endpoint label & reproduction command never leak URL path tokens and preserve MCP tool args
+    assert (
+        run_ai_benchmark.safe_endpoint_label("https://gw.example.internal:8443/secret-token-path/v1/chat/completions?k=1")
+        == "https://gw.example.internal:8443"
+    )
+    mcp_args = run_ai_benchmark.build_arg_parser().parse_args(
+        [
+            "--mode",
+            "mcp",
+            "--target-url",
+            "https://mcp.example.internal/opaque-secret-segment/mcp",
+            "--tool-name",
+            "query_metrics_window",
+            "--tool-args-json",
+            '{"service": "checkout", "window_minutes": 15}',
+            "--concurrency-steps",
+            "1,4",
+            "--duration",
+            "5",
+            "--ramp-up",
+            "1",
+            "--prometheus-url",
+            "https://prom.example.internal/secret-prom-path",
+            "--output-dir",
+            str(tmp_path / "mcp_repro"),
+        ]
+    )
+    repro_cmd = run_ai_benchmark._build_repro_command(mcp_args, "mcp_repro")
+    assert "opaque-secret-segment" not in repro_cmd
+    assert "secret-prom-path" not in repro_cmd
+    assert "<TARGET_URL>" in repro_cmd
+    assert "<PROMETHEUS_URL>" in repro_cmd
+    assert "--tool-args-json" in repro_cmd
+    assert "window_minutes" in repro_cmd
+    assert "--ramp-up" in repro_cmd
+
+    # 3. Anthropic demo mode routes to /v1/messages and passes FactValidator with 0 mismatches
+    anth_out = tmp_path / "bench_anthropic_demo"
+    anth_args = run_ai_benchmark.build_arg_parser().parse_args(
+        [
+            "--mode",
+            "demo",
+            "--protocol",
+            "anthropic_sse",
+            "--concurrency-steps",
+            "1,4",
+            "--duration",
+            "2",
+            "--output-dir",
+            str(anth_out),
+        ]
+    )
+    summary = await run_ai_benchmark.run_benchmark(anth_args)
+    assert summary["all_steps_completed"] is True
+    assert summary["fact_check"]["valid"] is True
+    assert summary["fact_check"]["mismatch_count"] == 0
+    assert "/v1/messages" not in summary["target_endpoint"]
+
+    # 4. Analyzed Prometheus rows render peak, avg, saturated, below-threshold, and no-data accurately
+    prom_lines = run_ai_benchmark._format_prometheus_section(
+        [
+            {
+                "concurrency": 4,
+                "prometheus": {
+                    "status": "ok",
+                    "metrics": [
+                        {
+                            "name": "CPU",
+                            "series": "instance=node1",
+                            "unit": "%",
+                            "max": 92.5,
+                            "avg": 88.1,
+                            "saturation": 85,
+                            "above_saturation_pct": 75.0,
+                        },
+                        {
+                            "name": "Memory",
+                            "series": "instance=node1",
+                            "unit": "%",
+                            "max": 60.0,
+                            "avg": 55.0,
+                            "saturation": 90,
+                            "above_saturation_pct": 0.0,
+                        },
+                        {
+                            "name": "GPU",
+                            "unit": "%",
+                            "no_data": True,
+                        },
+                    ],
+                },
+            }
+        ]
+    )
+    prom_md = "\n".join(prom_lines)
+    assert "92.5" in prom_md and "88.1" in prom_md and "Yes (75% >= 85%)" in prom_md
+    assert "No (< 90%)" in prom_md
+    assert "no data" in prom_md

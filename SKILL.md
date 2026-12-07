@@ -43,8 +43,8 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
   - Prefer passing `api_key_env` (an environment variable name) instead of raw `api_key`; runtime credentials stay in memory only and are never written to disk or approval tickets.
 - **MCP Server Discovery & Load Testing (`inspect_mcp_server`, `generate_mcp_test_plan`, `run_mcp_benchmark`)**:
   - Call `inspect_mcp_server(target_url)` first to safely discover `tools/list` schemas under `policy.yaml` host-whitelist and SSRF enforcement. Select only safe read-only tools for load testing.
-  - Use `run_mcp_benchmark(target_url, tool_calls, ...)` with `engine="async_stream"` (default zero-Java) to test `reuse_session` or `new_session_per_request` concurrency and catch HTTP 200 JSON-RPC / `isError` failures.
-  - Use `generate_mcp_test_plan` (or `run_mcp_benchmark(..., engine="jmeter")`) when you need a zero-Groovy standard JMeter 5.6.3 `.jmx` plan for GUI inspection or distributed JMeter runs.
+  - Use `generate_mcp_test_plan` when you only want to produce a zero-Groovy standard JMeter 5.6.3 `.jmx` plan for GUI inspection or later review without starting load.
+  - Use `run_mcp_benchmark(target_url, tool_calls, ...)` to start load execution: `engine="async_stream"` (default zero-Java) tests `reuse_session` or `new_session_per_request` concurrency and catches HTTP 200 JSON-RPC / `isError` failures; `engine="jmeter"` generates the `.jmx` plan and immediately submits it for JMeter load execution.
 
 ## Read-Only Continuous Watch Goals (GoalRuntime)
 

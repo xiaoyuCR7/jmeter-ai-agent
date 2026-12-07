@@ -19,13 +19,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKEND_DIR = REPO_ROOT / "jmeter-agent-backend"
@@ -54,6 +58,24 @@ from benchmarks.mock_targets import (
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_PROM_HOST_RE = re.compile(r"^https?://", re.IGNORECASE)
+
+
+def safe_endpoint_label(url: str) -> str:
+    """Return ``scheme://host[:port]`` with path, query, fragment, and userinfo stripped.
+
+    Prevents opaque credential-bearing URL path segments (CWE-200) from leaking into
+    workload snapshots, JSON summaries, or Markdown reports.
+    """
+    parts = urlsplit((url or "").strip())
+    if not parts.scheme or not parts.hostname:
+        return ""
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return f"{parts.scheme.lower()}://{netloc}"
 
 
 def parse_concurrency_steps(raw: str) -> list[int]:
@@ -98,15 +120,35 @@ def _build_runtime_headers(protocol: str, api_key_env: Optional[str]) -> dict[st
     return {"Authorization": f"Bearer {secret}"}
 
 
-def _build_repro_command(args: argparse.Namespace, sanitized_target: str, output_label: str) -> str:
-    """Build a copy-pasteable reproduction command without secrets or host absolute paths."""
+def _build_repro_command(args: argparse.Namespace, output_label: str) -> str:
+    """Build a shell-safe reproduction command preserving effective workload without secrets or host paths."""
     parts = ["python3", "benchmarks/run_ai_benchmark.py", "--mode", args.mode]
-    if args.mode != "demo" and sanitized_target:
-        parts.extend(["--target-url", sanitized_target])
+    if args.mode != "demo":
+        parts.extend(["--target-url", "<TARGET_URL>"])
     if args.mode in ("demo", "llm-sse"):
-        parts.extend(["--model", args.model, "--protocol", args.protocol])
+        parts.extend(
+            [
+                "--model",
+                args.model,
+                "--protocol",
+                args.protocol,
+                "--prompt",
+                args.prompt,
+                "--max-tokens",
+                str(args.max_tokens),
+            ]
+        )
     elif args.mode == "mcp":
-        parts.extend(["--tool-name", args.tool_name, "--session-mode", args.session_mode])
+        parts.extend(
+            [
+                "--tool-name",
+                args.tool_name,
+                "--tool-args-json",
+                args.tool_args_json or "{}",
+                "--session-mode",
+                args.session_mode,
+            ]
+        )
     if args.api_key_env:
         parts.extend(["--api-key-env", args.api_key_env])
     parts.extend(
@@ -115,13 +157,14 @@ def _build_repro_command(args: argparse.Namespace, sanitized_target: str, output
             args.concurrency_steps,
             "--duration",
             str(args.duration),
-            "--output-dir",
-            output_label,
         ]
     )
+    if float(args.ramp_up or 0.0) > 0.0:
+        parts.extend(["--ramp-up", str(args.ramp_up)])
+    parts.extend(["--output-dir", output_label])
     if args.prometheus_url:
-        parts.extend(["--prometheus-url", sanitize_target_url(args.prometheus_url)])
-    return " ".join(parts)
+        parts.extend(["--prometheus-url", "<PROMETHEUS_URL>"])
+    return " ".join(shlex.quote(str(p)) for p in parts)
 
 
 def detect_ttft_knee(step_records: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
@@ -257,24 +300,40 @@ def _format_prometheus_section(step_records: list[dict[str, Any]]) -> list[str]:
             continue
         lines.append(f"### Concurrency {rec['concurrency']}")
         lines.append("")
+        if prom.get("error"):
+            lines.append(f"- Collection error: {_sanitize_markdown_text(str(prom['error']))}")
+            lines.append("")
+            continue
         metrics_list = prom.get("metrics") or []
         if not metrics_list:
             lines.append("- No Prometheus series returned for this window.")
             lines.append("")
             continue
-        lines.append("| Metric | Unit | Peak | Avg | Saturated |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| Metric | Series | Unit | Peak | Avg | Saturated |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for item in metrics_list:
             name = _sanitize_markdown_text(str(item.get("name") or "metric"))
+            series = _sanitize_markdown_text(str(item.get("series") or "-"))
             unit = _sanitize_markdown_text(str(item.get("unit") or ""))
-            peak = _fmt_num(item.get("peak"))
+            if item.get("error"):
+                lines.append(
+                    f"| {name} | {series} | {unit} | error | error | {_sanitize_markdown_text(str(item['error']))} |"
+                )
+                continue
+            if item.get("no_data"):
+                lines.append(f"| {name} | {series} | {unit} | N/A | N/A | no data |")
+                continue
+            peak = _fmt_num(item.get("max"))
             avg = _fmt_num(item.get("avg"))
-            sat = "Yes" if item.get("saturated") else "No"
-            err = item.get("error")
-            if err:
-                lines.append(f"| {name} | {unit} | error | error | {_sanitize_markdown_text(str(err))} |")
+            above_pct = item.get("above_saturation_pct")
+            threshold = item.get("saturation")
+            if threshold is None or above_pct is None:
+                sat = "N/A"
+            elif above_pct > 0:
+                sat = f"Yes ({_fmt_num(above_pct, '%')} >= {_fmt_num(threshold, unit)})"
             else:
-                lines.append(f"| {name} | {unit} | {peak} | {avg} | {sat} |")
+                sat = f"No (< {_fmt_num(threshold, unit)})"
+            lines.append(f"| {name} | {series} | {unit} | {peak} | {avg} | {sat} |")
         lines.append("")
     return lines
 
@@ -282,7 +341,7 @@ def _format_prometheus_section(step_records: list[dict[str, Any]]) -> list[str]:
 def build_benchmark_report(
     *,
     args: argparse.Namespace,
-    sanitized_target: str,
+    endpoint_label: str,
     output_label: str,
     step_records: list[dict[str, Any]],
     step_facts: list[FactSheet],
@@ -314,13 +373,13 @@ def build_benchmark_report(
         all_mismatches.extend(vr.mismatches)
         step_sections.append(sec_md)
 
-    repro_cmd = _build_repro_command(args, sanitized_target, output_label)
+    repro_cmd = _build_repro_command(args, output_label)
 
     lines: list[str] = [
         "# AI & MCP Stepped Concurrency Benchmark Report",
         "",
         f"- **Mode**: `{args.mode}`",
-        f"- **Target**: `{sanitized_target}`",
+        f"- **Target**: `{endpoint_label}`",
     ]
     if is_llm:
         lines.append(f"- **Model / Protocol**: `{args.model}` (`{args.protocol}`)")
@@ -444,9 +503,11 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the full stepped benchmark workflow and write JSON + Markdown artifacts."""
     concurrency_steps = parse_concurrency_steps(args.concurrency_steps)
     duration = float(args.duration)
-    if duration <= 0:
-        raise ValueError("--duration must be a positive number")
-    ramp_up = max(0.0, float(args.ramp_up))
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("--duration must be a positive finite number")
+    ramp_up = float(args.ramp_up)
+    if not math.isfinite(ramp_up) or ramp_up < 0:
+        raise ValueError("--ramp-up must be a non-negative finite number")
 
     tool_args: dict[str, Any] = {}
     if args.mode == "mcp":
@@ -491,23 +552,26 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         )
         demo_server = LocalUvicornServer(create_mock_llm_app(demo_cfg))
         base_url = await demo_server.start()
-        target_url = f"{base_url}/v1/chat/completions"
+        demo_path = "/v1/messages" if args.protocol == "anthropic_sse" else "/v1/chat/completions"
+        target_url = f"{base_url}{demo_path}"
     elif not target_url:
         raise ValueError(f"--target-url is required when --mode is {args.mode!r}")
 
-    sanitized_target = sanitize_target_url(target_url)
-    if not sanitized_target:
+    if not sanitize_target_url(target_url):
         raise ValueError("Target URL must be a valid http(s) URL")
+    # Persist/display only scheme://host[:port] (no path, query, or userinfo) to prevent CWE-200 path-token leaks
+    endpoint_label = safe_endpoint_label(target_url)
 
     engine = AsyncStreamEngine()
     parser = ReportParser()
+    run_id = uuid.uuid4().hex[:8]
 
     step_records: list[dict[str, Any]] = []
     step_facts: list[FactSheet] = []
 
     try:
         for idx, conc in enumerate(concurrency_steps, start=1):
-            step_exec_id = f"bench-{args.mode}-c{conc}-s{idx}"
+            step_exec_id = f"bench-{run_id}-{args.mode}-c{conc}-s{idx}"
             step_dir = runs_dir / step_exec_id
             step_dir.mkdir(parents=True, exist_ok=True)
             workload_path = step_dir / "snapshot.workload.json"
@@ -515,7 +579,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             if args.mode in ("demo", "llm-sse"):
                 workload_spec: dict[str, Any] = {
                     "workload_kind": "llm_sse",
-                    "target_url": sanitized_target,
+                    "target_endpoint": endpoint_label,
                     "protocol": args.protocol,
                     "model": args.model,
                     "prompts": [args.prompt],
@@ -529,7 +593,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 workload_spec = {
                     "workload_kind": "mcp",
-                    "target_url": sanitized_target,
+                    "target_endpoint": endpoint_label,
                     "tool_calls": [{"name": args.tool_name, "arguments": tool_args, "weight": 1}],
                     "concurrency": conc,
                     "duration_seconds": duration,
@@ -550,7 +614,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             step_end = datetime.now(timezone.utc)
 
             engine_report_dir = Path(info.report_dir).resolve()
-            if engine_report_dir != step_dir.resolve():
+            if engine_report_dir != step_dir.resolve() and engine_report_dir.name == step_exec_id:
                 for fname in ("result.jtl", STREAM_METRICS_FILE, "async_stream.log"):
                     src = engine_report_dir / fname
                     if src.is_file():
@@ -572,7 +636,10 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             prom_data: Optional[dict[str, Any]] = None
             if prom_config is not None:
                 try:
-                    prom_data = await server_metrics.collect(prom_config, step_start, step_end)
+                    raw_prom = await server_metrics.collect(prom_config, step_start, step_end)
+                    analyzed = server_metrics.analyze(raw_prom, summary)
+                    analyzed["prometheus_url"] = safe_endpoint_label(args.prometheus_url)
+                    prom_data = analyzed
                 except Exception as exc:
                     prom_data = {"error": _sanitize_markdown_text(f"{type(exc).__name__}: {exc}")}
 
@@ -597,23 +664,26 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     knee = detect_ttft_knee(step_records, mode=args.mode)
     report_md, fact_check = build_benchmark_report(
         args=args,
-        sanitized_target=sanitized_target,
+        endpoint_label=endpoint_label,
         output_label=output_label,
         step_records=step_records,
         step_facts=step_facts,
         knee=knee,
     )
 
+    all_steps_completed = bool(step_records) and all(rec["status"] == "completed" for rec in step_records)
     summary_payload: dict[str, Any] = {
+        "run_id": run_id,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": args.mode,
-        "target_url": sanitized_target,
+        "target_endpoint": endpoint_label,
         "model": args.model if args.mode in ("demo", "llm-sse") else None,
         "protocol": args.protocol if args.mode in ("demo", "llm-sse") else "mcp_streamable_http",
         "tool_name": args.tool_name if args.mode == "mcp" else None,
         "session_mode": args.session_mode if args.mode == "mcp" else None,
         "concurrency_steps": concurrency_steps,
         "duration_seconds": duration,
+        "all_steps_completed": all_steps_completed,
         "knee_detection": knee,
         "fact_check": fact_check,
         "steps": step_records,
@@ -654,12 +724,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     summary = asyncio.run(run_benchmark(args))
     knee = summary["knee_detection"]
     fc = summary["fact_check"]
+    ok = bool(summary.get("all_steps_completed")) and bool(fc["valid"])
     print(
         f"[benchmark] mode={summary['mode']} steps={summary['concurrency_steps']} "
+        f"all_steps_completed={summary['all_steps_completed']} "
         f"knee_detected={knee['detected']} knee_concurrency={knee['knee_concurrency']} "
         f"fact_check_valid={fc['valid']} mismatches={fc['mismatch_count']}"
     )
-    return 0 if fc["valid"] else 2
+    return 0 if ok else 2
 
 
 if __name__ == "__main__":
