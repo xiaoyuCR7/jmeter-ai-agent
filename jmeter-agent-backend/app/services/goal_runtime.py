@@ -171,17 +171,18 @@ class GoalRuntime:
 
     @staticmethod
     async def _prune_old_run_logs(session, goal_id: str, keep: int = 200) -> None:
-        keep_ids_stmt = (
+        keep_subquery = (
             select(GoalRunLogModel.id)
             .where(GoalRunLogModel.goal_id == goal_id)
-            .order_by(GoalRunLogModel.started_at.desc())
-            .offset(keep)
+            .order_by(GoalRunLogModel.started_at.desc(), GoalRunLogModel.id.desc())
+            .limit(keep)
         )
-        old_ids = [r[0] for r in (await session.execute(keep_ids_stmt)).all()]
-        if old_ids:
-            await session.execute(
-                delete(GoalRunLogModel).where(GoalRunLogModel.id.in_(old_ids))
+        await session.execute(
+            delete(GoalRunLogModel).where(
+                GoalRunLogModel.goal_id == goal_id,
+                GoalRunLogModel.id.notin_(keep_subquery),
             )
+        )
 
     async def create_goal(
         self,
@@ -478,15 +479,25 @@ class GoalRuntime:
                 if attempted > 0:
                     delivered_count += 1
                     now_done = utc_now_naive()
-                    # Never let an older retried alert overwrite a newer alert watermark.
+                    # Order retried alerts against delivered alerts (alert_seq), not last_seen_execution_id.
                     existing_alerted = checkpoint.get("last_alerted_execution_id")
-                    if item_exec_id and (
-                        not existing_alerted
-                        or existing_alerted == item_exec_id
-                        or item_exec_id == checkpoint.get("last_seen_execution_id")
-                    ):
+                    item_seq = item.get("alert_seq")
+                    last_seq = checkpoint.get("last_alert_seq")
+                    if isinstance(item_seq, int) and isinstance(last_seq, int):
+                        should_advance = item_seq >= last_seq
+                    elif isinstance(item_seq, int) and last_seq is None:
+                        should_advance = True
+                    else:
+                        should_advance = (
+                            not existing_alerted
+                            or existing_alerted == item_exec_id
+                            or item_exec_id == checkpoint.get("last_seen_execution_id")
+                        )
+                    if item_exec_id and should_advance:
                         checkpoint["last_alerted_execution_id"] = item_exec_id
                         checkpoint["last_alert_at"] = now_done.isoformat()
+                        if isinstance(item_seq, int):
+                            checkpoint["last_alert_seq"] = item_seq
                         if item.get("fingerprint"):
                             checkpoint["last_alert_fingerprint"] = item["fingerprint"]
             else:
@@ -497,6 +508,7 @@ class GoalRuntime:
                         "delivery_id": send_res.get("delivery_id") or delivery_id,
                         "failed_destinations": failed_dests,
                         "fingerprint": item.get("fingerprint"),
+                        "alert_seq": item.get("alert_seq"),
                         "payload": payload,
                     }
                 )
@@ -713,6 +725,13 @@ class GoalRuntime:
                                 str(f.get("kind") or ""),
                                 str(f.get("metric") or ""),
                                 str(f.get("label") or f.get("transaction") or ""),
+                                tuple(
+                                    sorted(
+                                        str(ml).strip()
+                                        for ml in (f.get("matched_labels") or [])
+                                        if str(ml).strip()
+                                    )
+                                ),
                             )
                             for f in (report.regression_findings or [])
                             if isinstance(f, dict)
@@ -766,9 +785,12 @@ class GoalRuntime:
                     failed_dests = _failed_destinations_from_result(send_res)
                     alert_delivered = attempted > 0 and len(failed_dests) == 0
 
+                    alert_seq = int(checkpoint.get("alert_seq") or 0) + 1
+                    checkpoint["alert_seq"] = alert_seq
                     if alert_delivered or attempted == 0:
                         checkpoint["last_alerted_execution_id"] = latest_exec_id
                         checkpoint["last_alert_at"] = finished.isoformat()
+                        checkpoint["last_alert_seq"] = alert_seq
                         if regression_fp:
                             checkpoint["last_alert_fingerprint"] = regression_fp
                     else:
@@ -781,6 +803,7 @@ class GoalRuntime:
                                 "delivery_id": send_res.get("delivery_id") or delivery_id,
                                 "failed_destinations": failed_dests,
                                 "fingerprint": regression_fp,
+                                "alert_seq": alert_seq,
                                 "payload": alert_payload,
                             }
                         )

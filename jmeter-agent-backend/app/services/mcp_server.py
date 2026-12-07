@@ -456,11 +456,22 @@ class MCPServer:
             from app.models.schemas import SECRET_MASK
             from app.services.db_store import db_store
             from app.services.storage import SharedStore
-            _LEGACY_SECRET_TOKENS = (
-                "authorization", "api_key", "apikey", "api-key", "token",
-                "secret", "password", "passwd", "cookie", "private_key",
-                "access_key", "credential", "bearer",
+            import re as _re
+            _LEGACY_SECRET_SEGMENTS = frozenset({
+                "authorization", "apikey", "token", "secret", "password",
+                "passwd", "cookie", "credential", "credentials", "bearer",
+            })
+            _LEGACY_SECRET_COMPOUNDS = (
+                "api_key", "api-key", "access_key", "access-key",
+                "private_key", "private-key", "auth_key", "auth-key",
+                "client_secret", "client-secret",
             )
+            def _is_legacy_secret_name(name: str) -> bool:
+                if any(comp in name for comp in _LEGACY_SECRET_COMPOUNDS):
+                    return True
+                parts = [p for p in _re.split(r"[^a-z0-9]+", name) if p]
+                return any(p in _LEGACY_SECRET_SEGMENTS for p in parts)
+
             raw = await db_store.list_projects(limit=200)
             sanitized = []
             for item in raw.get("projects", []):
@@ -479,7 +490,7 @@ class MCPServer:
                         if isinstance(mapping, dict):
                             for k, v in list(mapping.items()):
                                 kl = str(k).strip().lower()
-                                if v and (kl in known_secrets or any(tok in kl for tok in _LEGACY_SECRET_TOKENS)):
+                                if v and (kl in known_secrets or _is_legacy_secret_name(kl)):
                                     mapping[k] = SECRET_MASK
                 sanitized.append(dumped)
             result = {"projects": sanitized, "total": raw.get("total", len(sanitized))}

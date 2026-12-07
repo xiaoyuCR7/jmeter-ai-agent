@@ -87,6 +87,48 @@ def _validate_mcp_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+async def _submit_native_with_production_confirmation(
+    tool_name: str,
+    workload_spec: dict[str, Any],
+    *,
+    target_url: str,
+    **submit_kwargs,
+):
+    """Submit a native workload, prompting for explicit production confirmation in local mode."""
+    from app.services.confirmations import approved_details, confirmations
+    from app.services.execution_lifecycle import execution_lifecycle
+    from app.services.jmeter.environment import ProductionRunNeedsConfirmation
+
+    headless_or_policy = settings.DEPLOY_MODE == "headless" or bool((settings.POLICY_FILE or "").strip())
+    shown = approved_details.get() or {}
+    submit_kwargs["confirm_production"] = bool(shown.get("production_approved"))
+    try:
+        return await execution_lifecycle.submit_native_workload(workload_spec, **submit_kwargs)
+    except ProductionRunNeedsConfirmation as error:
+        if headless_or_policy:
+            raise ValueError(
+                f"{error} Explicit approval ticket is required in headless/policy mode."
+            ) from error
+        decision = await confirmations.ask(
+            tool_name,
+            {"target_url": target_url},
+            {
+                "production_environment": error.environment,
+                "base_url": error.base_url,
+                "threads": error.threads,
+            },
+        )
+        if decision != "approved":
+            reason = (
+                "The user denied it; do not retry automatically."
+                if decision == "denied"
+                else "Nobody answered in the JMeter Agent window in time; ask the user to open it, then try again."
+            )
+            raise ValueError(f"{error} {reason}") from error
+        submit_kwargs["confirm_production"] = True
+        return await execution_lifecycle.submit_native_workload(workload_spec, **submit_kwargs)
+
+
 async def run_llm_benchmark(
     target_url: str,
     model: str,
@@ -157,14 +199,15 @@ async def run_llm_benchmark(
     }
 
     shown = approved_details.get() or {}
-    execution = await execution_lifecycle.submit_native_workload(
+    execution = await _submit_native_with_production_confirmation(
+        "run_llm_benchmark",
         workload_spec,
+        target_url=validated_url,
         engine="async_stream",
         project_id=project_id or "default",
         runtime_headers=runtime_headers,
         runtime_target_url=validated_url,
         expected_env_fingerprint=shown.get("env_fingerprint"),
-        confirm_production=bool(shown.get("production_approved")),
         callback_url=callback_url,
         callback_tag=callback_tag,
         git_context=git_context,
@@ -408,14 +451,15 @@ async def run_mcp_benchmark(
         "ramp_up_seconds": max(0.0, float(ramp_up_seconds or 0)),
         "request_timeout_seconds": max(1.0, float(request_timeout_seconds or 30.0)),
     }
-    execution = await execution_lifecycle.submit_native_workload(
+    execution = await _submit_native_with_production_confirmation(
+        "run_mcp_benchmark",
         workload_spec,
+        target_url=validated_url,
         engine="async_stream",
         project_id=pid,
         runtime_headers=runtime_headers,
         runtime_target_url=validated_url,
         expected_env_fingerprint=shown.get("env_fingerprint"),
-        confirm_production=bool(shown.get("production_approved")),
         callback_url=callback_url,
         callback_tag=callback_tag,
         git_context=git_context,

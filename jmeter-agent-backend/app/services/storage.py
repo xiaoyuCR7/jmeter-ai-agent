@@ -64,6 +64,15 @@ class ExecutionCache(MutableMapping):
                 return self._hot[execution_id]
             return None
 
+    def put_if_absent(self, execution_id: str, execution, persisted: bool = False):
+        """Atomically return an existing hot entry or insert ``execution`` under the cache lock."""
+        with self._cache_lock:
+            if execution_id in self._hot:
+                self._hot.move_to_end(execution_id)
+                return self._hot[execution_id]
+            self.put(execution_id, execution, persisted=persisted)
+            return execution
+
     def __getitem__(self, execution_id):
         with self._cache_lock:
             if execution_id in self._hot:
@@ -254,9 +263,7 @@ class SharedStore:
             return None
         whole = self._execution_value(row)
         if isinstance(cache, ExecutionCache):
-            newer = cache.peek_hot(execution_id)
-            if newer is not None:
-                return newer
+            return cache.put_if_absent(execution_id, whole, persisted=True)
         self.set_execution(execution_id, whole, persisted=True)
         return whole
 
