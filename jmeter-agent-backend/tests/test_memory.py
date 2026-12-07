@@ -96,7 +96,9 @@ async def test_a_report_recalls_each_kind_of_memory_in_order_of_comparability(me
     assert '只管支付' not in text  # A lesson about a request this run does not have stays out.
     assert {301.0, 802.0, 466.0, 3.25} <= set(remembered.numbers)
     assert remembered.counts == {'same_config': 1, 'other_loads': 1, 'other_plans': 1, 'hypotheses': 1, 'experiences': 1}
-    assert memory.knowledge.get(saved.id).metadata['cited_count'] == 1
+    assert remembered.experience_ids == [saved.id]
+    # Recall alone must not inflate cited_count; citations count only on real report reference or useful feedback.
+    assert memory.knowledge.get(saved.id).metadata['cited_count'] == 0
 
 
 @pytest.mark.asyncio
