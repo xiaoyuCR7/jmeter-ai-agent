@@ -4,6 +4,8 @@
 **/.env
 **/.env.*
 **/.local_access_token
+**/policy.yaml
+deploy
 **/ai_models_config.json
 **/paths_config.json
 jmeter-agent-frontend
