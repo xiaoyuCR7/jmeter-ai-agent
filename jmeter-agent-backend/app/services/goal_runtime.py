@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
+import hashlib
+import json
 import logging
 from typing import Any, Optional
 from urllib.parse import urlsplit
 import uuid
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from app.core.config import settings
 from app.core.ids import validate_id
@@ -523,10 +525,53 @@ class GoalRuntime:
                 elif not force and goal.status != "active":
                     return {"goal": serialize_goal(goal), "run": None, "skipped": True}
 
-                # Persist running log before doing any work so crashes are recoverable.
+                goal_status_snapshot = goal.status
+                goal_project_id = goal.project_id
+                goal_plan_id = goal.test_plan_id
+                goal_name = goal.name
+                goal_interval = int(goal.interval_seconds)
+                goal_cooldown = int(goal.cooldown_seconds)
+                goal_deterministic = bool(goal.deterministic_only)
+                goal_callback = goal.callback_url_internal
+
+                has_pending_alerts = bool(checkpoint.get("pending_alerts"))
+                last_seen_snapshot = checkpoint.get("last_seen_execution_id")
+
+            # Fast-path noop watermark check outside the first session so nested BEGIN IMMEDIATE never self-locks.
+            if not force and goal_status_snapshot != "completed" and not has_pending_alerts:
+                latest_preview = await self._find_latest_completed_execution_id(goal_project_id, goal_plan_id)
+                if not latest_preview or latest_preview == last_seen_snapshot:
+                    finished = utc_now_naive()
+                    reason = "no_completed_execution" if not latest_preview else "no_new_completed_execution"
+                    async with factory() as session:
+                        goal = await session.get(WatchGoalModel, goal_id)
+                        if goal is not None:
+                            goal.last_run_at = finished
+                            if goal.status == "active":
+                                goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                            goal.updated_at = finished
+                            await session.commit()
+                            await session.refresh(goal)
+                        return {
+                            "goal": serialize_goal(goal) if goal is not None else None,
+                            "run": {
+                                "id": None,
+                                "goal_id": goal_id,
+                                "execution_id": latest_preview,
+                                "status": "noop",
+                                "gate_status": checkpoint.get("last_gate_status"),
+                                "summary": {"reason": reason},
+                                "error": None,
+                                "started_at": now.isoformat(),
+                                "finished_at": finished.isoformat(),
+                            },
+                        }
+
+            # Persist running log before doing any work so crashes are recoverable.
+            async with factory() as session:
                 run_log = GoalRunLogModel(
                     id=run_id,
-                    goal_id=goal.id,
+                    goal_id=goal_id,
                     execution_id=None,
                     status="running",
                     gate_status=None,
@@ -537,15 +582,6 @@ class GoalRuntime:
                 )
                 session.add(run_log)
                 await session.commit()
-
-                goal_status_snapshot = goal.status
-                goal_project_id = goal.project_id
-                goal_plan_id = goal.test_plan_id
-                goal_name = goal.name
-                goal_interval = int(goal.interval_seconds)
-                goal_cooldown = int(goal.cooldown_seconds)
-                goal_deterministic = bool(goal.deterministic_only)
-                goal_callback = goal.callback_url_internal
 
             try:
                 # 1. Drain any previously queued undelivered alerts first (preserves E1 even if E2 arrives
@@ -650,14 +686,36 @@ class GoalRuntime:
                 checkpoint["last_gate_status"] = report.gate_status
 
                 is_regression = report.gate_status in ("fail", "error")
+                regression_fp: Optional[str] = None
+                if is_regression:
+                    fp_items = sorted(
+                        {
+                            (
+                                str(f.get("kind") or ""),
+                                str(f.get("metric") or ""),
+                                str(f.get("label") or f.get("transaction") or ""),
+                            )
+                            for f in (report.regression_findings or [])
+                            if isinstance(f, dict)
+                        }
+                    )
+                    fp_source = fp_items or sorted(str(r) for r in (report.gate_reasons or []))
+                    regression_fp = hashlib.sha256(
+                        json.dumps([report.gate_status, fp_source], ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()[:16]
                 last_alerted_exec = checkpoint.get("last_alerted_execution_id")
+                last_alert_fp = checkpoint.get("last_alert_fingerprint")
                 last_alert_dt = _parse_iso(checkpoint.get("last_alert_at"))
                 outside_cooldown = (
                     last_alert_dt is None
                     or (finished - last_alert_dt).total_seconds() >= goal_cooldown
                 )
+                fingerprint_changed = bool(
+                    regression_fp and last_alert_fp and regression_fp != last_alert_fp
+                )
                 should_alert = is_regression and (
-                    latest_exec_id != last_alerted_exec or outside_cooldown
+                    (latest_exec_id != last_alerted_exec and (outside_cooldown or fingerprint_changed))
+                    or (latest_exec_id == last_alerted_exec and outside_cooldown)
                 )
 
                 alert_delivered = False
@@ -692,6 +750,8 @@ class GoalRuntime:
                     if alert_delivered or attempted == 0:
                         checkpoint["last_alerted_execution_id"] = latest_exec_id
                         checkpoint["last_alert_at"] = finished.isoformat()
+                        if regression_fp:
+                            checkpoint["last_alert_fingerprint"] = regression_fp
                     else:
                         alert_pending = True
                         pending_list = _extract_pending_alerts(checkpoint)
@@ -753,6 +813,17 @@ class GoalRuntime:
                             )
                         elif goal.status == "active":
                             goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                    keep_ids_stmt = (
+                        select(GoalRunLogModel.id)
+                        .where(GoalRunLogModel.goal_id == goal_id)
+                        .order_by(GoalRunLogModel.started_at.desc())
+                        .offset(200)
+                    )
+                    old_ids = [r[0] for r in (await session.execute(keep_ids_stmt)).all()]
+                    if old_ids:
+                        await session.execute(
+                            delete(GoalRunLogModel).where(GoalRunLogModel.id.in_(old_ids))
+                        )
                     await session.commit()
                     if goal is not None:
                         await session.refresh(goal)

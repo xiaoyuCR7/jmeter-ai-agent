@@ -156,7 +156,7 @@ async def test_goal_watch_hmac_alert_dedup_cooldown_and_readonly_invariant(webho
         name="Checkout Regression Watch",
         goal_type="watch_project",
         interval_seconds=60,
-        max_runs=3,
+        max_runs=4,
         cooldown_seconds=1800,
         deterministic_only=True,
         callback_url=secret_cb,
@@ -218,12 +218,35 @@ async def test_goal_watch_hmac_alert_dedup_cooldown_and_readonly_invariant(webho
     assert res_cd["goal"]["runs_completed"] == 2
     assert len(received) == 1
 
-    # 4. New regression execution #2 alerts even within cooldown and hits max_runs=3 -> completed
+    # 4. New regression execution #2 with SAME fingerprint within cooldown is SUPPRESSED
     _seed_execution("exec-reg-2", project_id="goal-proj-watch", end_time=t0 + timedelta(minutes=1), p95=1200.0)
+    res_same_fp = await rt.run_goal_once(goal["id"], force=False)
+    assert res_same_fp["run"]["status"] == "ok"
+    assert res_same_fp["run"]["summary"]["cooldown_suppressed"] is True
+    assert res_same_fp["run"]["execution_id"] == "exec-reg-2"
+    assert res_same_fp["goal"]["runs_completed"] == 3
+    assert len(received) == 1
+
+    # 5. New regression execution #3 with DIFFERENT fingerprint breaks through cooldown and hits max_runs=4 -> completed
+    async def fake_investigate_new_fp(self, execution_id: str, *, deterministic_only: bool = False, persist_hypotheses: bool = True, **kwargs):
+        return WatchdogReport(
+            execution_id=execution_id,
+            project_id="goal-proj-watch",
+            test_plan_id="plan-1",
+            mode="deterministic",
+            gate_status="fail",
+            gate_reasons=["Error rate spike exceeded threshold"],
+            summary_metrics={"total_requests": 100, "p95_response_time": 1200.0, "error_rate": 15.0},
+            regression_findings=[{"kind": "requirement_failure", "metric": "error_rate", "delta_pct": 100.0}],
+            narrative=f"Execution `{execution_id}` error_rate regression.",
+        )
+
+    monkeypatch.setattr(WatchdogAgent, "investigate", fake_investigate_new_fp)
+    _seed_execution("exec-reg-3", project_id="goal-proj-watch", end_time=t0 + timedelta(minutes=2), p95=1200.0)
     res_new = await rt.run_goal_once(goal["id"], force=False)
     assert res_new["run"]["status"] == "alerted"
-    assert res_new["run"]["execution_id"] == "exec-reg-2"
-    assert res_new["goal"]["runs_completed"] == 3
+    assert res_new["run"]["execution_id"] == "exec-reg-3"
+    assert res_new["goal"]["runs_completed"] == 4
     assert res_new["goal"]["status"] == "completed"
     assert [e["headers"]["x-jmeter-agent-event"] for e in received] == [
         "goal.alert",
