@@ -198,6 +198,34 @@ def _verify_in_container_loopback_health(container_id: str, port: int) -> None:
         )
 
 
+def _verify_headless_writable_paths(container_id: str) -> None:
+    """The jmeter user must be able to write logs and the default model-config file."""
+    probe = (
+        "import os, tempfile\n"
+        "log_dir = '/app/logs'\n"
+        "if not os.access(log_dir, os.W_OK):\n"
+        "    raise SystemExit(f'not writable: {log_dir}')\n"
+        "log_path = os.path.join(log_dir, 'writability.check')\n"
+        "with open(log_path, 'w', encoding='utf-8') as handle:\n"
+        "    handle.write('ok')\n"
+        "os.remove(log_path)\n"
+        "config_path = os.environ.get('AI_MODELS_CONFIG_FILE', '')\n"
+        "if not config_path.startswith('/app/data/'):\n"
+        "    raise SystemExit(f'AI_MODELS_CONFIG_FILE is not under /app/data: {config_path!r}')\n"
+        "parent = os.path.dirname(config_path) or '.'\n"
+        "os.makedirs(parent, exist_ok=True)\n"
+        "fd, temporary = tempfile.mkstemp(dir=parent, prefix='.ai_models_')\n"
+        "os.close(fd)\n"
+        "os.remove(temporary)\n"
+    )
+    proc = _run_cmd(["docker", "exec", container_id, "python", "-c", probe], check=False)
+    if proc.returncode != 0:
+        raise AssertionError(
+            "Headless log/model paths are not writable by the container user: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+
+
 def _assert_status(actual: int, expected: int, label: str, body: str) -> None:
     if actual != expected:
         raise AssertionError(f"{label}: expected HTTP {expected}, got {actual}. Body: {body}")
@@ -222,6 +250,7 @@ def run_smoke(args: argparse.Namespace) -> None:
 
         # Verify in-container loopback /health exemption (127.0.0.1 is NOT in ALLOWED_HOSTS)
         _verify_in_container_loopback_health(container_id, args.port)
+        _verify_headless_writable_paths(container_id)
         # Verify host-side /health reachability using the configured allowed host
         status, body = _http_request(args.port, "GET", "/health", host=args.allowed_host)
         _assert_status(status, 200, "host-side /health probe", body)

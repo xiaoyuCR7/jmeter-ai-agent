@@ -26,6 +26,10 @@ denied_hosts:
 max_threads: 500
 max_duration_seconds: 3600
 
+# Opt-in. Omit this key, leave it null, or set [] and no tool is auto-approved:
+# every call needs an approval ticket after the other checks pass.
+# There is no hidden default list. Name a tool here only when it may run
+# without a ticket once host, budget, and script checks pass.
 auto_approve_tools:
   - execute_test
   - start_capacity_search

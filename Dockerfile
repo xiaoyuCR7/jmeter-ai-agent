@@ -38,7 +38,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DEPLOY_MODE="headless" \
     AUTO_ANALYSIS_ENABLED="false" \
     HOST="0.0.0.0" \
-    PORT="8000"
+    PORT="8000" \
+    AI_MODELS_CONFIG_FILE="/app/data/ai_models_config.json"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         openjdk-17-jre-headless \
@@ -53,8 +54,10 @@ COPY --from=builder /opt/jmeter /opt/jmeter
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=jmeter:jmeter jmeter-agent-backend /app
 
-RUN mkdir -p /app/data /app/reports /app/test_plans /app/test_data /app/capacity_searches \
-    && chown -R jmeter:jmeter /app/data /app/reports /app/test_plans /app/test_data /app/capacity_searches
+# /app itself stays root-owned. The non-root jmeter user must still be able to
+# create the rotating log and the model-config temp file (.ai_models_*).
+RUN mkdir -p /app/data /app/reports /app/test_plans /app/test_data /app/capacity_searches /app/logs \
+    && chown -R jmeter:jmeter /app/data /app/reports /app/test_plans /app/test_data /app/capacity_searches /app/logs
 
 # Mount persistent volumes for SQLite DB, reports, test plans, CSV test data, and capacity searches
 VOLUME ["/app/data", "/app/reports", "/app/test_plans", "/app/test_data", "/app/capacity_searches"]

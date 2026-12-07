@@ -1,6 +1,7 @@
 """Settings that claim to change how JMeter runs must reach the run: heap, timeout, RMI and logging."""
 import logging
 import os
+from pathlib import Path
 
 import pytest
 
@@ -138,6 +139,14 @@ def test_a_relative_database_path_is_taken_from_the_backend_folder(tmp_path, mon
     assert Settings(DATABASE_URL=absolute).DATABASE_URL == absolute
     assert Settings(DATABASE_URL='sqlite+aiosqlite:///:memory:').DATABASE_URL == 'sqlite+aiosqlite:///:memory:'
     assert Settings(DATABASE_URL='postgresql+asyncpg://h/db').DATABASE_URL == 'postgresql+asyncpg://h/db'
+
+
+def test_headless_image_makes_logs_and_model_config_writable():
+    """The official image must not depend on AI_MODELS_CONFIG_FILE being overridden at run time."""
+    dockerfile = (Path(__file__).resolve().parents[2] / 'Dockerfile').read_text(encoding='utf-8')
+    assert 'AI_MODELS_CONFIG_FILE="/app/data/ai_models_config.json"' in dockerfile
+    assert '/app/logs' in dockerfile
+    assert 'chown -R jmeter:jmeter' in dockerfile
 
 
 def test_a_jmeter_left_running_is_stopped_only_if_it_is_the_recorded_process(tmp_path):

@@ -36,6 +36,17 @@ logger = logging.getLogger(__name__)
 ENVIRONMENT_FILE = 'environment.json'  # Which environment a run used, next to its results.
 
 
+def _policy_source_hosts(content: bytes) -> tuple[list[str], bool]:
+    """Hosts named in the plan bytes that will be snapshotted, before an environment rewrite."""
+    import xml.etree.ElementTree as ET
+    from app.services.policy import _extract_jmx_hosts
+    try:
+        hosts, _unresolved = _extract_jmx_hosts(ET.fromstring(content))
+    except ET.ParseError:
+        return [], True
+    return list(dict.fromkeys(hosts)), False
+
+
 def active_environment(project):
     """(id, config) of the project's active environment; ('legacy', None) for a project from before environments."""
     envs = getattr(project, 'environments', None)
@@ -430,18 +441,35 @@ class ExecutionLifecycle:
         # Re-running a known snapshot preserves the original resource directory.
         # Only a file inside the reports folder can be a snapshot; the comparison touches no disk, so
         # thousands of earlier runs cost nothing here.
+        prior_policy_hosts: list[str] | None = None
+        prior_hosts_unparsed = False
         if path.is_relative_to(root):
             wanted = os.path.normcase(str(path))
             for existing in store.executions.values():
                 if (existing.source_jmx_path and existing.jmx_path
                         and os.path.normcase(os.path.abspath(existing.jmx_path)) == wanted):
                     source_path = existing.source_jmx_path
+                    prior = existing.context_snapshot or {}
+                    if 'policy_source_hosts' in prior:
+                        prior_policy_hosts = list(prior.get('policy_source_hosts') or [])
+                        prior_hosts_unparsed = bool(prior.get('policy_source_hosts_unparsed'))
                     break
         context_snapshot = {
             'project_id': plan.project_id, 'test_plan_id': plan.id, 'environment_id': environment_id,
             'environment_fingerprint': fingerprint,
             'test_config': plan.test_config.model_dump(mode='json'),
         }
+        # Hosts from the bytes prepared for this run, not from the plan file as it may look later.
+        # A rerun of a snapshot keeps the hosts recorded for that earlier prepare.
+        if prior_policy_hosts is not None:
+            context_snapshot['policy_source_hosts'] = prior_policy_hosts
+            if prior_hosts_unparsed:
+                context_snapshot['policy_source_hosts_unparsed'] = True
+        else:
+            source_hosts, hosts_unparsed = _policy_source_hosts(content)
+            context_snapshot['policy_source_hosts'] = source_hosts
+            if hosts_unparsed:
+                context_snapshot['policy_source_hosts_unparsed'] = True
         if threads is not None:
             context_snapshot['test_config']['concurrent_users'] = threads
         if purpose:
@@ -787,10 +815,22 @@ class ExecutionLifecycle:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
                     except ET.ParseError:
                         snap_hosts = []
-                    for host in snap_hosts:
-                        if _matches_patterns(host, evaluator.config.denied_hosts):
-                            policy_denial = f"Target host '{host}' matches denied_hosts policy"
-                            break
+                    # The snapshot is the rewritten copy. Also check the hosts recorded from the
+                    # plan bytes at prepare time. Do not re-read the live plan file: an edit while
+                    # this run waits must not change the hosts that were approved.
+                    recorded = (execution.context_snapshot or {}).get('policy_source_hosts')
+                    source_hosts = [host for host in recorded if isinstance(host, str)] if isinstance(recorded, list) else []
+                    if (execution.context_snapshot or {}).get('policy_source_hosts_unparsed'):
+                        policy_denial = 'Source test plan could not be parsed for denied_hosts verification'
+                    if policy_denial is None:
+                        seen_hosts: set[str] = set()
+                        for host in (*source_hosts, *snap_hosts):
+                            if host in seen_hosts:
+                                continue
+                            seen_hosts.add(host)
+                            if _matches_patterns(host, evaluator.config.denied_hosts):
+                                policy_denial = f"Target host '{host}' matches denied_hosts policy"
+                                break
                 if policy_denial is not None:
                     if not is_native_engine and execution.jmx_path:
                         try:
