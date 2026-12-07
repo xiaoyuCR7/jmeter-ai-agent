@@ -373,7 +373,7 @@ class MCPServer:
                 "per-requirement verdicts, baseline/previous-run comparison and Prometheus server metrics. "
                 "Before publishing a final performance summary, call verify_report_claims to verify every numeric "
                 "claim against the execution's FactSheet.\n"
-                "execute_test, execute_distributed, and run_llm_benchmark return once the run has started; avoid tight-loop polling "
+                "execute_test, execute_distributed, run_llm_benchmark, and run_mcp_benchmark return once the run has started; avoid tight-loop polling "
                 "— check status at intervals proportional to the planned duration to avoid burning quotas. "
                 "When a call returns status=approval_required with a ticket_id, ask the user to approve it via "
                 "POST /api/v1/approvals/{ticket_id}/decide, then retry the exact call with "

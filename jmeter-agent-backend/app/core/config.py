@@ -174,6 +174,19 @@ class Settings(BaseSettings):
     WEBHOOK_ALLOW_PRIVATE_IPS: bool = False      # Allow loopback/private callback targets (off by default for SSRF protection)
     GIT_REPO_ROOT: str = ""                      # Optional local Git repo root for read-only diff attribution
 
+    # Team IM notification channels (one-way read-only evidence & alert cards only)
+    SLACK_WEBHOOK_URL: Optional[str] = None
+    FEISHU_WEBHOOK_URL: Optional[str] = None
+    FEISHU_WEBHOOK_SECRET: Optional[str] = None
+    IM_NOTIFY_EVENTS: List[str] = [
+        "test.completed",
+        "test.failed",
+        "test.cancelled",
+        "capacity.completed",
+        "capacity.failed",
+        "goal.alert",
+    ]
+
     # Goal Runtime (read-only periodic regression watch & crash-resume)
     GOAL_RUNTIME_ENABLED: bool = True
     GOAL_TICK_SECONDS: int = Field(default=15, ge=1)

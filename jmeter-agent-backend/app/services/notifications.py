@@ -222,7 +222,7 @@ def _enabled(event: str) -> bool:
 
 def _key_metrics(summary: dict) -> dict:
     percentiles = summary.get('percentiles') if isinstance(summary.get('percentiles'), dict) else {}
-    return {
+    metrics = {
         'total_requests': summary.get('total_requests'),
         'avg_response_time': summary.get('avg_response_time'),
         'p95_response_time': summary.get('p95_response_time') or percentiles.get('p95'),
@@ -230,6 +230,18 @@ def _key_metrics(summary: dict) -> dict:
         'error_rate': summary.get('error_rate'),
         'throughput': summary.get('throughput'),
     }
+    sm = summary.get('streaming_metrics')
+    if isinstance(sm, dict) and sm:
+        ttft_pct = sm.get('ttft_percentiles') if isinstance(sm.get('ttft_percentiles'), dict) else {}
+        ttft_p95 = ttft_pct.get('p95') if ttft_pct.get('p95') is not None else sm.get('ttft_p95_ms')
+        metrics['streaming_metrics'] = {
+            'kind': sm.get('kind'),
+            'ttft_p95_ms': ttft_p95,
+            'tpot_avg_ms': sm.get('tpot_avg_ms'),
+            'tokens_per_sec': sm.get('tokens_per_sec'),
+            'stream_interruption_rate': sm.get('stream_interruption_rate'),
+        }
+    return metrics
 
 
 async def _requirements_verdict(execution) -> Optional[dict]:
@@ -344,15 +356,32 @@ def _log_safe(text: str) -> str:
     return _clip(' '.join(text.split()), 200)
 
 
-async def _post(client, url: str, body: bytes, headers: dict) -> tuple[int, str]:
-    """POST and read at most 200 bytes of the reply; only the status matters."""
+IM_RESPONSE_MAX_BYTES = 16384
+
+
+async def _post(client, url: str, body: bytes, headers: dict, *, max_bytes: int = 200) -> tuple[int, str]:
+    """POST and read at most ``max_bytes`` of the reply."""
     async with client.stream('POST', url, content=body, headers=headers) as response:
         snippet = b''
         async for chunk in response.aiter_bytes():
             snippet += chunk
-            if len(snippet) >= 200:
+            if len(snippet) >= max_bytes:
                 break
-        return response.status_code, snippet[:200].decode('utf-8', errors='replace')
+        return response.status_code, snippet[:max_bytes].decode('utf-8', errors='replace')
+
+
+async def _post_bounded(client, url: str, body: bytes, headers: dict, *, max_bytes: int = IM_RESPONSE_MAX_BYTES) -> tuple[int, str, bool]:
+    """POST and read up to ``max_bytes``, returning ``(status, text, truncated)``."""
+    async with client.stream('POST', url, content=body, headers=headers) as response:
+        chunks = bytearray()
+        truncated = False
+        async for chunk in response.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > max_bytes:
+                truncated = True
+                del chunks[max_bytes:]
+                break
+        return response.status_code, bytes(chunks).decode('utf-8', errors='replace'), truncated
 
 
 class _PinnedNetworkBackend:
@@ -442,7 +471,68 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
     return False
 
 
-async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]]):
+async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id: str) -> bool:
+    """Deliver a one-way read-only IM card with SSRF/DNS pinning, no redirects, and retry logic."""
+    url = adapter.target_url()
+    if not url:
+        return False
+    host = _host(url)
+    problem = ''
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        if attempt:
+            logger.warning(
+                'IM %s notification %s for %s to %s failed (%s); retry %d in %ss',
+                adapter.name, event, subject_id, host, problem, attempt, RETRY_DELAYS[attempt - 1],
+            )
+            await asyncio.sleep(RETRY_DELAYS[attempt - 1])
+        try:
+            target_url, pinned_ips = await asyncio.to_thread(
+                resolve_and_validate_callback_url, url, require_whitelist=False
+            )
+        except ValueError as err:
+            problem = f'SSRF guard blocked delivery: {err}'
+            break
+        client_kwargs: dict = {
+            'timeout': httpx.Timeout(10.0),
+            'follow_redirects': False,
+            'transport': _build_pinned_transport(_host(target_url), pinned_ips),
+        }
+        # Build body fresh on each attempt so time-based signatures (e.g., Feishu timestamp+sign) stay fresh.
+        body_dict = adapter.build_body(event, payload)
+        body = json.dumps(body_dict, ensure_ascii=False, default=str).encode('utf-8')
+        headers = {'Content-Type': 'application/json'}
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                status, reply, truncated = await _post_bounded(client, target_url, body, headers)
+        except httpx.HTTPError as error:
+            problem = type(error).__name__  # never log full URL or embedded webhook token
+            continue
+        if 300 <= status < 400:
+            problem = f'HTTP {status}: IM webhook URL redirects; configure the final endpoint'
+            break
+        if truncated:
+            problem = f'HTTP {status}: IM webhook response exceeded {IM_RESPONSE_MAX_BYTES} bytes'
+            if status in (408, 429) or status >= 500:
+                continue
+            break
+        ok, detail = adapter.check_response(status, reply)
+        if ok:
+            logger.info('IM %s notification fired: %s for %s', adapter.name, event, subject_id)
+            return True
+        problem = detail or f'HTTP {status}: {_log_safe(reply)}'
+        retryable_fn = getattr(adapter, 'is_retryable_response', None)
+        should_retry = (
+            bool(retryable_fn(status, reply))
+            if callable(retryable_fn)
+            else (status in (408, 429) or status >= 500)
+        )
+        if not should_retry:
+            break
+    logger.error('IM %s notification %s for %s to %s not delivered: %s', adapter.name, event, subject_id, host, problem)
+    return False
+
+
+async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]], im_adapters: list | None = None):
     try:
         payload = await build_payload(event, execution)
     except Exception:
@@ -450,6 +540,8 @@ async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]]):
         return
     for url, validate_ssrf in targets:
         await _deliver_payload(url, event, payload, subject_id=execution.id, validate_ssrf=validate_ssrf)
+    for adapter in (im_adapters or []):
+        await _deliver_im_adapter(adapter, event, payload, subject_id=execution.id)
 
 
 def _schedule(coro):
@@ -459,6 +551,8 @@ def _schedule(coro):
 
 
 def _send(event: str, execution):
+    from app.services.im_channels import get_configured_adapters, is_im_event_enabled
+
     targets: list[tuple[str, bool]] = []
     if _enabled(event) and settings.WEBHOOK_URL:
         targets.append((settings.WEBHOOK_URL, False))
@@ -466,9 +560,10 @@ def _send(event: str, execution):
     if cb_url and event in CALLBACK_EXECUTION_EVENTS:
         if all(existing_url != cb_url for existing_url, _ in targets):
             targets.append((cb_url, True))
-    if not targets:
+    im_adapters = get_configured_adapters() if is_im_event_enabled(event) else []
+    if not targets and not im_adapters:
         return
-    _schedule(_deliver(event, execution, targets=targets))
+    _schedule(_deliver(event, execution, targets=targets, im_adapters=im_adapters))
 
 
 async def send_goal_event(
@@ -480,7 +575,9 @@ async def send_goal_event(
     delivery_id: Optional[str] = None,
     only_destinations: Optional[list[str]] = None,
 ) -> dict:
-    """Deliver a signed goal lifecycle/alert webhook with per-destination status & SSRF/DNS pinning."""
+    """Deliver a signed goal lifecycle/alert webhook + IM cards with per-destination status & SSRF/DNS pinning."""
+    from app.services.im_channels import get_configured_adapters, is_im_event_enabled
+
     if event not in GOAL_EVENTS:
         raise ValueError(f'Unsupported goal event: {event}')
     allowed_keys = set(only_destinations) if only_destinations is not None else None
@@ -496,8 +593,16 @@ async def send_goal_event(
                 break
         if not matched:
             targets.append((['callback'], callback_url, True))
+
+    im_adapters = []
+    if is_im_event_enabled(event):
+        for adapter in get_configured_adapters():
+            if allowed_keys is None or adapter.destination_key in allowed_keys:
+                im_adapters.append(adapter)
+
     resolved_delivery_id = (delivery_id or '').strip() or uuid.uuid4().hex
-    if not targets:
+    total_attempted = len(targets) + len(im_adapters)
+    if total_attempted == 0:
         return {
             'delivered': False,
             'attempted': 0,
@@ -511,6 +616,7 @@ async def send_goal_event(
     body_payload['event'] = event
     body_payload['delivery_id'] = resolved_delivery_id
     body_payload['timestamp'] = utc_now_naive().isoformat()
+    resolved_subject = subject_id or str(body_payload.get('goal_id') or 'goal')
 
     succeeded_destinations: list[str] = []
     failed_destinations: list[str] = []
@@ -520,7 +626,7 @@ async def send_goal_event(
             url,
             event,
             body_payload,
-            subject_id=subject_id or str(body_payload.get('goal_id') or 'goal'),
+            subject_id=resolved_subject,
             validate_ssrf=validate_ssrf,
         )
         if ok:
@@ -528,9 +634,21 @@ async def send_goal_event(
             succeeded_destinations.extend(dest_keys)
         else:
             failed_destinations.extend(dest_keys)
+    for adapter in im_adapters:
+        ok = await _deliver_im_adapter(
+            adapter,
+            event,
+            body_payload,
+            subject_id=resolved_subject,
+        )
+        if ok:
+            succeeded_requests += 1
+            succeeded_destinations.append(adapter.destination_key)
+        else:
+            failed_destinations.append(adapter.destination_key)
     return {
-        'delivered': len(failed_destinations) == 0 and len(targets) > 0,
-        'attempted': len(targets),
+        'delivered': len(failed_destinations) == 0 and total_attempted > 0,
+        'attempted': total_attempted,
         'succeeded': succeeded_requests,
         'delivery_id': resolved_delivery_id,
         'succeeded_destinations': succeeded_destinations,
@@ -539,7 +657,9 @@ async def send_goal_event(
 
 
 def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> None:
-    """Send capacity.completed / capacity.failed / capacity.cancelled webhooks."""
+    """Send capacity.completed / capacity.failed / capacity.cancelled webhooks and IM cards."""
+    from app.services.im_channels import get_configured_adapters, is_im_event_enabled
+
     event = CAPACITY_EVENTS.get(search.status, 'capacity.failed')
     targets: list[tuple[str, bool]] = []
     if _enabled(event) and settings.WEBHOOK_URL:
@@ -547,13 +667,16 @@ def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> N
     if callback_url:
         if all(existing_url != callback_url for existing_url, _ in targets):
             targets.append((callback_url, True))
-    if not targets:
+    im_adapters = get_configured_adapters() if is_im_event_enabled(event) else []
+    if not targets and not im_adapters:
         return
     payload = build_capacity_payload(event, search)
 
     async def _run_all():
         for url, validate_ssrf in targets:
             await _deliver_payload(url, event, payload, subject_id=search.id, validate_ssrf=validate_ssrf)
+        for adapter in im_adapters:
+            await _deliver_im_adapter(adapter, event, payload, subject_id=search.id)
 
     _schedule(_run_all())
 
@@ -574,19 +697,36 @@ LISTENERS = (('started', _on_started), ('finished', _on_finished), ('analysis_co
 
 
 def config_warnings() -> list[str]:
+    warnings: list[str] = []
     url = settings.WEBHOOK_URL
-    if not url:
-        return []
-    warnings = []
-    parts = urlsplit(url)
-    host = parts.hostname or ''
-    local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
-    if not settings.WEBHOOK_SECRET:
-        warnings.append('WEBHOOK_SECRET is not set: receivers cannot verify that webhooks come from this app')
-    if parts.scheme not in ('http', 'https'):
-        warnings.append('WEBHOOK_URL is not an http(s) URL; deliveries will fail')
-    elif parts.scheme == 'http' and not local:
-        warnings.append(f'WEBHOOK_URL sends events to {host} over plain http; use https')
+    if url:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
+        if not settings.WEBHOOK_SECRET:
+            warnings.append('WEBHOOK_SECRET is not set: receivers cannot verify that webhooks come from this app')
+        if parts.scheme not in ('http', 'https'):
+            warnings.append('WEBHOOK_URL is not an http(s) URL; deliveries will fail')
+        elif parts.scheme == 'http' and not local:
+            warnings.append(f'WEBHOOK_URL sends events to {host} over plain http; use https')
+
+    for env_name, im_url in (
+        ('SLACK_WEBHOOK_URL', settings.SLACK_WEBHOOK_URL),
+        ('FEISHU_WEBHOOK_URL', settings.FEISHU_WEBHOOK_URL),
+    ):
+        cleaned = (im_url or '').strip()
+        if not cleaned:
+            continue
+        parts = urlsplit(cleaned)
+        host = parts.hostname or ''
+        local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
+        if parts.scheme not in ('http', 'https'):
+            warnings.append(f'{env_name} is not an http(s) URL; deliveries will fail')
+        elif parts.scheme == 'http' and not local:
+            warnings.append(f'{env_name} sends notifications to {host} over plain http; use https')
+
+    if (settings.FEISHU_WEBHOOK_URL or '').strip() and not (settings.FEISHU_WEBHOOK_SECRET or '').strip():
+        warnings.append('FEISHU_WEBHOOK_SECRET is not set: Feishu custom bot signatures are disabled')
     return warnings
 
 

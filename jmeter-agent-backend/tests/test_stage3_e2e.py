@@ -618,7 +618,11 @@ async def test_benchmark_runner_anthropic_demo_redaction_validation_and_promethe
     assert "<TARGET_URL>" in repro_cmd
     assert "<PROMETHEUS_URL>" in repro_cmd
     assert "--tool-args-json" in repro_cmd
-    assert "window_minutes" in repro_cmd
+    assert "<TOOL_ARGS_JSON>" in repro_cmd
+    assert "window_minutes" not in repro_cmd
+    mcp_args.include_literal_inputs = True
+    literal_repro = run_ai_benchmark._build_repro_command(mcp_args, "mcp_repro")
+    assert "window_minutes" in literal_repro
     assert "--ramp-up" in repro_cmd
 
     # 3. Anthropic demo mode routes to /v1/messages and passes FactValidator with 0 mismatches

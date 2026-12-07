@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import json
 import math
 import os
@@ -58,6 +59,8 @@ from benchmarks.mock_targets import (
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_PROM_HOST_RE = re.compile(r"^https?://", re.IGNORECASE)
+_INLINE_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_DEFAULT_PROMPT = "Summarize HTTP keep-alive in two sentences."
 
 
 def safe_endpoint_label(url: str) -> str:
@@ -76,6 +79,54 @@ def safe_endpoint_label(url: str) -> str:
         port = None
     netloc = f"{host}:{port}" if port is not None else host
     return f"{parts.scheme.lower()}://{netloc}"
+
+
+def _sanitize_urls_in_text(text: str) -> str:
+    """Strip URL path/query/userinfo from any inline URLs inside diagnostics."""
+    def _repl(match: re.Match[str]) -> str:
+        try:
+            return safe_endpoint_label(match.group(0)) or "[redacted-url]"
+        except ValueError:
+            return "[redacted-url]"
+    return _sanitize_markdown_text(_INLINE_URL_RE.sub(_repl, str(text or "")))
+
+
+def _sanitize_jtl_urls(jtl_path: Path) -> None:
+    """Stream-redact URL path/query/userinfo in the copied JTL ``URL`` column in place."""
+    if not jtl_path.is_file():
+        return
+    tmp_path = jtl_path.with_suffix(".jtl.tmp")
+    changed = False
+    try:
+        with jtl_path.open("r", encoding="utf-8", newline="") as src:
+            reader = csv.reader(src)
+            header = next(reader, None)
+            if not header:
+                return
+            url_cols = [i for i, col in enumerate(header) if col.strip().lower() == "url"]
+            if not url_cols:
+                return
+            with tmp_path.open("w", encoding="utf-8", newline="") as dst:
+                writer = csv.writer(dst)
+                writer.writerow(header)
+                for row in reader:
+                    for idx in url_cols:
+                        if idx < len(row) and row[idx].strip():
+                            try:
+                                redacted = safe_endpoint_label(row[idx])
+                            except ValueError:
+                                redacted = ""
+                            if redacted and redacted != row[idx]:
+                                row[idx] = redacted
+                                changed = True
+                    writer.writerow(row)
+        if changed:
+            os.replace(tmp_path, jtl_path)
+        else:
+            tmp_path.unlink(missing_ok=True)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def parse_concurrency_steps(raw: str) -> list[int]:
@@ -122,10 +173,12 @@ def _build_runtime_headers(protocol: str, api_key_env: Optional[str]) -> dict[st
 
 def _build_repro_command(args: argparse.Namespace, output_label: str) -> str:
     """Build a shell-safe reproduction command preserving effective workload without secrets or host paths."""
+    include_literals = bool(getattr(args, "include_literal_inputs", False))
     parts = ["python3", "benchmarks/run_ai_benchmark.py", "--mode", args.mode]
     if args.mode != "demo":
         parts.extend(["--target-url", "<TARGET_URL>"])
     if args.mode in ("demo", "llm-sse"):
+        prompt_val = args.prompt if (include_literals or args.prompt == _DEFAULT_PROMPT) else "<PROMPT>"
         parts.extend(
             [
                 "--model",
@@ -133,18 +186,20 @@ def _build_repro_command(args: argparse.Namespace, output_label: str) -> str:
                 "--protocol",
                 args.protocol,
                 "--prompt",
-                args.prompt,
+                prompt_val,
                 "--max-tokens",
                 str(args.max_tokens),
             ]
         )
     elif args.mode == "mcp":
+        raw_tool_args = (args.tool_args_json or "{}").strip() or "{}"
+        tool_args_val = raw_tool_args if (include_literals or raw_tool_args == "{}") else "<TOOL_ARGS_JSON>"
         parts.extend(
             [
                 "--tool-name",
                 args.tool_name,
                 "--tool-args-json",
-                args.tool_args_json or "{}",
+                tool_args_val,
                 "--session-mode",
                 args.session_mode,
             ]
@@ -301,7 +356,7 @@ def _format_prometheus_section(step_records: list[dict[str, Any]]) -> list[str]:
         lines.append(f"### Concurrency {rec['concurrency']}")
         lines.append("")
         if prom.get("error"):
-            lines.append(f"- Collection error: {_sanitize_markdown_text(str(prom['error']))}")
+            lines.append(f"- Collection error: {_sanitize_urls_in_text(str(prom['error']))}")
             lines.append("")
             continue
         metrics_list = prom.get("metrics") or []
@@ -317,7 +372,7 @@ def _format_prometheus_section(step_records: list[dict[str, Any]]) -> list[str]:
             unit = _sanitize_markdown_text(str(item.get("unit") or ""))
             if item.get("error"):
                 lines.append(
-                    f"| {name} | {series} | {unit} | error | error | {_sanitize_markdown_text(str(item['error']))} |"
+                    f"| {name} | {series} | {unit} | error | error | {_sanitize_urls_in_text(str(item['error']))} |"
                 )
                 continue
             if item.get("no_data"):
@@ -622,6 +677,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 shutil.rmtree(engine_report_dir, ignore_errors=True)
 
             jtl_path = step_dir / "result.jtl"
+            _sanitize_jtl_urls(jtl_path)
             stream_path = step_dir / STREAM_METRICS_FILE
             summary = parser.parse_jtl(str(jtl_path))
             fact = FactLedger.compute_from_summary(
@@ -641,7 +697,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     analyzed["prometheus_url"] = safe_endpoint_label(args.prometheus_url)
                     prom_data = analyzed
                 except Exception as exc:
-                    prom_data = {"error": _sanitize_markdown_text(f"{type(exc).__name__}: {exc}")}
+                    prom_data = {"error": _sanitize_urls_in_text(f"{type(exc).__name__}: {exc}")}
 
             step_records.append(
                 {
@@ -715,6 +771,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ramp-up", type=float, default=0.0, help="Ramp-up seconds per step")
     p.add_argument("--prometheus-url", default="", help="Optional Prometheus base URL for server-side CPU/memory evidence")
     p.add_argument("--output-dir", default="benchmarks/output/latest", help="Directory for JTL, JSON summary, and Markdown report")
+    p.add_argument(
+        "--include-literal-inputs",
+        action="store_true",
+        default=False,
+        help="Include literal custom --prompt / --tool-args-json in the report reproduction command (redacted by default)",
+    )
     return p
 
 

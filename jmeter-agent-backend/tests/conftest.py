@@ -58,6 +58,9 @@ async def _close_ledgers():
     """Close on the test's own loop: an open connection's thread keeps pytest from exiting."""
     yield
     from app.services.ai.memory import fact_ledger, hypothesis_ledger
+    from app.services.execution_lifecycle import execution_lifecycle
+    if not execution_lifecycle._tasks and not execution_lifecycle._executors:
+        execution_lifecycle._prepared.clear()
     await fact_ledger.close()
     await hypothesis_ledger.close()
 
