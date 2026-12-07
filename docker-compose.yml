@@ -16,6 +16,8 @@ services:
       APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:-}
       # Include container service name "jmeter-agent" so evidence-console reverse proxy passes TrustedHostMiddleware.
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-["localhost","127.0.0.1","jmeter-agent"]}
+      # Allow the optional local evidence-console origin for POST /api/v1/approvals/{id}/decide while keeping OriginGuardMiddleware active.
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:8080","http://127.0.0.1:8080"]}
       POLICY_FILE: /app/policy.yaml
       GOAL_RUNTIME_ENABLED: ${GOAL_RUNTIME_ENABLED:-true}
       WEBHOOK_URL: ${WEBHOOK_URL:-}

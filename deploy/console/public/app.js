@@ -4,6 +4,8 @@
   // Keep read-only token strictly in closure memory (never persisted to browser storage).
   let mcpToken = "";
   let pendingDecision = null;
+  // Incremented on lock so in-flight responses from a locked session are discarded.
+  let sessionGen = 0;
 
   const els = {
     tokenInput: document.getElementById("mcpTokenInput"),
@@ -110,10 +112,13 @@
     }
     for (const exe of executions) {
       const tr = document.createElement("tr");
-      tr.addEventListener("click", () => loadExecutionDetail(exe.id));
 
       const tdName = document.createElement("td");
-      tdName.appendChild(makeEl("div", "", exe.test_plan_name || exe.id));
+      const selectBtn = makeEl("button", "btn ghost", exe.test_plan_name || exe.id);
+      selectBtn.type = "button";
+      selectBtn.setAttribute("aria-label", "Inspect evidence for execution " + exe.id);
+      selectBtn.addEventListener("click", () => loadExecutionDetail(exe.id));
+      tdName.appendChild(selectBtn);
       tdName.appendChild(makeEl("div", "muted", exe.id + " · " + (exe.project_id || "default")));
       tr.appendChild(tdName);
 
@@ -166,7 +171,8 @@
     if (data.requirements_verdict) {
       const rv = data.requirements_verdict;
       const box = makeEl("div", "item-card");
-      box.appendChild(makeEl("strong", "", "Requirements Verdict: " + String(rv.verdict || "none").toUpperCase()));
+      const srcSuffix = rv.evaluation_source === "current_requirements_reevaluation" ? " (reevaluated)" : "";
+      box.appendChild(makeEl("strong", "", "Requirements Verdict: " + String(rv.verdict || "none").toUpperCase() + srcSuffix));
       box.appendChild(
         makeEl("div", "muted", "Passed: " + (rv.passed || 0) + " · Failed: " + (rv.failed || 0) + " · Missing: " + (rv.missing || 0))
       );
@@ -182,12 +188,15 @@
   }
 
   async function loadExecutionDetail(executionId) {
+    const gen = sessionGen;
     try {
       setBanner("Loading evidence for " + executionId + "...", "info");
       const data = await apiGet("/api/v1/console/executions/" + encodeURIComponent(executionId));
+      if (gen !== sessionGen) return;
       renderDetail(data);
       setBanner("Loaded read-only evidence for " + executionId, "ok");
     } catch (err) {
+      if (gen !== sessionGen) return;
       setBanner("Failed to load execution detail: " + err.message, "error");
     }
   }
@@ -278,9 +287,11 @@
   }
 
   async function refreshOverview() {
+    const gen = sessionGen;
     try {
       setBanner("Fetching read-only console overview...", "info");
       const data = await apiGet("/api/v1/console/overview");
+      if (gen !== sessionGen) return;
       renderServiceMeta(data.service);
       renderExecutions(data.executions || []);
       renderApprovals(data.pending_approvals || []);
@@ -288,11 +299,13 @@
       renderGoals(data.watch_goals || []);
       setBanner("Connected (read-only). Token stays in JS memory only.", "ok");
     } catch (err) {
+      if (gen !== sessionGen) return;
       setBanner("Could not load overview: " + err.message, "error");
     }
   }
 
   function clearAndLock() {
+    sessionGen += 1;
     mcpToken = "";
     pendingDecision = null;
     els.tokenInput.value = "";
@@ -329,6 +342,7 @@
   els.form.addEventListener("submit", async (evt) => {
     evt.preventDefault();
     if (!pendingDecision) return;
+    const gen = sessionGen;
     const { ticketId, approved } = pendingDecision;
     let approvalToken = els.approvalTokenInput.value.trim();
     els.approvalTokenInput.value = "";
@@ -358,9 +372,11 @@
         }
         throw new Error(detail);
       }
+      if (gen !== sessionGen) return;
       setBanner("Ticket " + ticketId + (approved ? " approved." : " rejected."), "ok");
       await refreshOverview();
     } catch (err) {
+      if (gen !== sessionGen) return;
       setBanner("Approval decision failed: " + err.message, "error");
     } finally {
       approvalToken = "";

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import re
 from datetime import datetime, timedelta
@@ -12,7 +11,6 @@ import httpx
 import pytest
 import yaml
 
-from app.core import local_access
 from app.core.config import settings
 from app.main import app as fastapi_app
 from app.models.db import init_db
@@ -35,10 +33,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 async def test_console_api_headless_auth_and_zero_secret_path_leak(tmp_path, monkeypatch):
     await init_db()
 
-    # Restore real token authorization (conftest patches it for convenience in non-guard tests)
-    real_mod = importlib.reload(local_access)
-    monkeypatch.setattr(local_access, "is_authorized", real_mod.is_authorized)
-
     monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
     monkeypatch.setattr(settings, "MCP_API_TOKENS", ["console-readonly-token-123"])
     monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "console-approval-token-999")
@@ -53,7 +47,10 @@ async def test_console_api_headless_auth_and_zero_secret_path_leak(tmp_path, mon
 
     secret_dir_path = tmp_path / "private_host_dir"
     secret_dir_path.mkdir(parents=True, exist_ok=True)
-    (secret_dir_path / "result.jtl").write_text("timeStamp,elapsed,label,responseCode,success\n1700000000000,120,req,200,true\n", encoding="utf-8")
+    (secret_dir_path / "result.jtl").write_text(
+        "timeStamp,elapsed,label,responseCode,success\n1700000000000,120,req,200,true\n",
+        encoding="utf-8",
+    )
     secret_host_dir = str(secret_dir_path)
     exec_id = "console-exec-001"
     start = datetime(2026, 12, 6, 10, 0, 0)
@@ -88,7 +85,10 @@ async def test_console_api_headless_auth_and_zero_secret_path_leak(tmp_path, mon
         start_time=start,
         end_time=start + timedelta(seconds=10),
         summary=summary,
-        context_snapshot={"engine": "async_stream"},
+        context_snapshot={
+            "engine": "async_stream",
+            "git": {"branch": "main", "git_sha": "abcdef1234567890"},
+        },
     )
     monkeypatch.setitem(store.executions, exec_id, exe)
 
@@ -130,55 +130,61 @@ async def test_console_api_headless_auth_and_zero_secret_path_leak(tmp_path, mon
         callback_url="http://127.0.0.1:9999/hook/INTERNAL_GOAL_CALLBACK_SECRET",
     )
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-        # 1. Unauthenticated -> 401
-        r_unauth = await client.get("/api/v1/console/overview")
-        assert r_unauth.status_code == 401
+    try:
+        transport = httpx.ASGITransport(app=fastapi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            # 1. Unauthenticated -> 401
+            r_unauth = await client.get("/api/v1/console/overview")
+            assert r_unauth.status_code == 401
 
-        # 2. Regular MCP_API_TOKENS -> 200 on GET overview
-        mcp_headers = {"Authorization": "Bearer console-readonly-token-123"}
-        r_over = await client.get("/api/v1/console/overview?project_id=console-proj", headers=mcp_headers)
-        assert r_over.status_code == 200, r_over.text
-        over_data = r_over.json()
-        assert over_data["service"]["deploy_mode"] == "headless"
-        assert over_data["service"]["configured_im_channels"] == ["slack"]
-        assert any(e["id"] == exec_id for e in over_data["executions"])
-        assert any(t["ticket_id"] == ticket_id for t in over_data["pending_approvals"])
-        assert any(g["id"] == goal["id"] for g in over_data["watch_goals"])
+            # 2. Regular MCP_API_TOKENS -> 200 on GET overview
+            mcp_headers = {"Authorization": "Bearer console-readonly-token-123"}
+            r_over = await client.get("/api/v1/console/overview?project_id=console-proj", headers=mcp_headers)
+            assert r_over.status_code == 200, r_over.text
+            over_data = r_over.json()
+            assert over_data["service"]["deploy_mode"] == "headless"
+            assert over_data["service"]["configured_im_channels"] == ["slack"]
+            matched_exec = next(e for e in over_data["executions"] if e["id"] == exec_id)
+            assert matched_exec["gate_status"] == "unevaluated"
+            assert any(t["ticket_id"] == ticket_id for t in over_data["pending_approvals"])
+            assert any(g["id"] == goal["id"] for g in over_data["watch_goals"])
 
-        # 3. Regular MCP_API_TOKENS -> 200 on GET execution detail
-        r_det = await client.get(f"/api/v1/console/executions/{exec_id}", headers=mcp_headers)
-        assert r_det.status_code == 200, r_det.text
-        det_data = r_det.json()
-        assert det_data["execution"]["id"] == exec_id
-        assert det_data["summary"]["streaming_metrics"]["ttft_p95_ms"] == 160.0
-        assert det_data["fact_sheet"] is not None
-        assert "jtl_path" not in det_data["fact_sheet"]
+            # 3. Regular MCP_API_TOKENS -> 200 on GET execution detail
+            r_det = await client.get(f"/api/v1/console/executions/{exec_id}", headers=mcp_headers)
+            assert r_det.status_code == 200, r_det.text
+            det_data = r_det.json()
+            assert det_data["execution"]["id"] == exec_id
+            assert det_data["summary"]["streaming_metrics"]["ttft_p95_ms"] == 160.0
+            assert det_data["git_context"]["head_sha"] == "abcdef123456"
+            assert det_data["fact_sheet"] is not None
+            assert "jtl_path" not in det_data["fact_sheet"]
 
-        # 4. Unknown execution -> 404
-        r_404 = await client.get("/api/v1/console/executions/nonexistent-id-999", headers=mcp_headers)
-        assert r_404.status_code == 404
+            # 4. Unknown execution -> 404
+            r_404 = await client.get("/api/v1/console/executions/nonexistent-id-999", headers=mcp_headers)
+            assert r_404.status_code == 404
 
-        # 5. POST to console paths must be rejected (403 by headless guard or 405)
-        r_post = await client.post("/api/v1/console/overview", headers=mcp_headers)
-        assert r_post.status_code in (403, 405)
+            # 5. POST to console paths must be rejected (403 by headless guard or 405)
+            r_post = await client.post("/api/v1/console/overview", headers=mcp_headers)
+            assert r_post.status_code in (403, 405)
 
-        # 6. Full redaction audit across overview + detail payloads
-        combined = json.dumps({"overview": over_data, "detail": det_data}, ensure_ascii=False)
-        for forbidden in (
-            secret_host_dir,
-            "secret_plan.jmx",
-            "callback_url_internal",
-            "INTERNAL_GOAL_CALLBACK_SECRET",
-            "SECRET_SLACK_PATH",
-            "SECRET_FEISHU_SIGN_KEY",
-            "SECRET_GLOBAL_WEBHOOK_KEY",
-            "sk-SUPER_SECRET_KEY_12345",
-            "console-readonly-token-123",
-            "console-approval-token-999",
-        ):
-            assert forbidden not in combined, f"Leaked sensitive value in console API response: {forbidden}"
+            # 6. Full redaction audit across overview + detail payloads
+            combined = json.dumps({"overview": over_data, "detail": det_data}, ensure_ascii=False)
+            for forbidden in (
+                secret_host_dir,
+                "secret_plan.jmx",
+                "callback_url_internal",
+                "INTERNAL_GOAL_CALLBACK_SECRET",
+                "SECRET_SLACK_PATH",
+                "SECRET_FEISHU_SIGN_KEY",
+                "SECRET_GLOBAL_WEBHOOK_KEY",
+                "sk-SUPER_SECRET_KEY_12345",
+                "console-readonly-token-123",
+                "console-approval-token-999",
+            ):
+                assert forbidden not in combined, f"Leaked sensitive value in console API response: {forbidden}"
+    finally:
+        await runtime.update_status(goal["id"], "cancel")
+        await confirmations.decide_ticket(ticket_id, approved=False)
 
 
 def test_docker_compose_and_env_example_security_invariants():
@@ -191,12 +197,13 @@ def test_docker_compose_and_env_example_security_invariants():
     agent = services["jmeter-agent"]
     console = services["evidence-console"]
 
-    # 1. jmeter-agent: 5 persistent volumes + loopback port + fail-closed MCP_API_TOKENS + no-new-privileges
+    # 1. jmeter-agent: 5 persistent volumes + loopback port + fail-closed MCP_API_TOKENS + no-new-privileges + console CORS origin
     assert "no-new-privileges:true" in (agent.get("security_opt") or [])
     assert all(str(p).startswith("127.0.0.1:") for p in agent["ports"])
     mcp_env = str(agent["environment"]["MCP_API_TOKENS"])
     assert ":?" in mcp_env, "MCP_API_TOKENS must fail closed with ${MCP_API_TOKENS:?...}"
     assert "jmeter-agent" in str(agent["environment"]["ALLOWED_HOSTS"])
+    assert "http://localhost:8080" in str(agent["environment"]["CORS_ORIGINS"])
 
     mounts = [str(v) for v in agent["volumes"]]
     for target_vol in ("/app/data", "/app/reports", "/app/test_plans", "/app/test_data", "/app/capacity_searches"):
@@ -222,8 +229,15 @@ def test_static_console_zero_dom_xss_zero_storage_and_nginx_allowlist():
     app_js = (REPO_ROOT / "deploy" / "console" / "public" / "app.js").read_text(encoding="utf-8")
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "localStorage", "sessionStorage", "document.cookie"):
         assert forbidden not in app_js, f"Forbidden unsafe pattern found in console app.js: {forbidden}"
+    assert "sessionGen" in app_js
+    assert 'makeEl("button"' in app_js
+
+    index_html = (REPO_ROOT / "deploy" / "console" / "public" / "index.html").read_text(encoding="utf-8")
+    assert 'aria-labelledby="approvalModalTitle"' in index_html
 
     nginx_conf = (REPO_ROOT / "deploy" / "console" / "nginx.conf").read_text(encoding="utf-8")
+    assert "resolver 127.0.0.11" in nginx_conf
+    assert "$agent_upstream$request_uri" in nginx_conf
     assert "Content-Security-Policy" in nginx_conf
     assert "script-src 'self'" in nginx_conf
     assert "frame-ancestors 'none'" in nginx_conf

@@ -56,13 +56,54 @@ def _compact_summary(summary_obj: Any) -> Optional[dict[str, Any]]:
 
 
 def _derive_gate_status(status_val: str, req_verdict: Optional[dict[str, Any]]) -> str:
+    """Return gate status without falsely marking unchecked runs as passing."""
     if isinstance(req_verdict, dict) and req_verdict.get("verdict") in ("pass", "fail", "incomplete"):
         return str(req_verdict["verdict"])
     if status_val == "failed":
         return "fail"
     if status_val == "completed":
-        return "ok"
+        return "unevaluated"
     return status_val or "unknown"
+
+
+def _project_requirements_verdict(
+    raw_verdict: Any,
+    *,
+    evaluation_source: str,
+) -> Optional[dict[str, Any]]:
+    """Dedicated sanitized projection of requirements evaluation (strips verbatim source clauses)."""
+    if raw_verdict is None:
+        return None
+    data = raw_verdict.model_dump() if hasattr(raw_verdict, "model_dump") else (
+        dict(raw_verdict) if isinstance(raw_verdict, dict) else None
+    )
+    if not data:
+        return None
+    items_out: list[dict[str, Any]] = []
+    for it in (data.get("items") or [])[:50]:
+        it_dict = it.model_dump() if hasattr(it, "model_dump") else (dict(it) if isinstance(it, dict) else {})
+        if not it_dict:
+            continue
+        items_out.append(
+            {
+                "id": it_dict.get("id") or it_dict.get("requirement_id"),
+                "metric": it_dict.get("metric"),
+                "operator": it_dict.get("operator"),
+                "threshold": it_dict.get("threshold"),
+                "actual": it_dict.get("actual"),
+                "passed": it_dict.get("passed"),
+                "status": it_dict.get("status"),
+                "gap_percent": it_dict.get("gap_percent"),
+            }
+        )
+    return {
+        "verdict": data.get("verdict"),
+        "passed": int(data.get("passed") or 0),
+        "failed": int(data.get("failed") or 0),
+        "missing": int(data.get("missing") or 0),
+        "evaluation_source": evaluation_source,
+        "items": items_out,
+    }
 
 
 def _sanitize_git_context(raw_ctx: Any) -> Optional[dict[str, Any]]:
@@ -85,7 +126,7 @@ def _sanitize_git_context(raw_ctx: Any) -> Optional[dict[str, Any]]:
         )
     return {
         "branch": _sanitize_text(raw_ctx.get("branch"), limit=80) or None,
-        "head_sha": str(raw_ctx.get("head_sha") or raw_ctx.get("sha") or "")[:12] or None,
+        "head_sha": str(raw_ctx.get("head_sha") or raw_ctx.get("git_sha") or raw_ctx.get("sha") or "")[:12] or None,
         "base_sha": str(raw_ctx.get("base_sha") or "")[:12] or None,
         "commits": commits_out,
     }
@@ -186,6 +227,19 @@ async def _load_execution_hypotheses(execution_id: str) -> list[dict[str, Any]]:
         return []
 
 
+def _extract_stored_req_verdict(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
+    ai_analysis = raw.get("ai_analysis")
+    if isinstance(ai_analysis, dict):
+        rv = ai_analysis.get("requirements_verdict")
+        return rv if isinstance(rv, dict) else None
+    if hasattr(ai_analysis, "requirements_verdict"):
+        rv = ai_analysis.requirements_verdict
+        if hasattr(rv, "model_dump"):
+            return rv.model_dump()
+        return rv if isinstance(rv, dict) else None
+    return None
+
+
 def _format_execution_row(raw: dict[str, Any], plan_names: dict[str, str]) -> dict[str, Any]:
     plan_id = raw.get("test_plan_id") or ""
     plan_name = raw.get("test_plan_name") or plan_names.get(plan_id, "")
@@ -195,12 +249,7 @@ def _format_execution_row(raw: dict[str, Any], plan_names: dict[str, str]) -> di
     snapshot = raw.get("context_snapshot") if isinstance(raw.get("context_snapshot"), dict) else {}
     engine = snapshot.get("engine") or raw.get("engine") or "jmeter"
     summary_compact = _compact_summary(raw.get("summary") or raw.get("summary_data"))
-    ai_analysis = raw.get("ai_analysis")
-    req_verdict = None
-    if isinstance(ai_analysis, dict):
-        req_verdict = ai_analysis.get("requirements_verdict")
-    elif hasattr(ai_analysis, "requirements_verdict"):
-        req_verdict = ai_analysis.requirements_verdict
+    req_verdict = _extract_stored_req_verdict(raw)
     return {
         "id": raw.get("id"),
         "project_id": raw.get("project_id") or "",
@@ -217,6 +266,18 @@ def _format_execution_row(raw: dict[str, Any], plan_names: dict[str, str]) -> di
     }
 
 
+def _ticket_matches_project(ticket: dict[str, Any], project_id: str, project_name: Optional[str]) -> bool:
+    args = ticket.get("arguments") if isinstance(ticket.get("arguments"), dict) else {}
+    if args.get("project_id") == project_id:
+        return True
+    ticket_proj = ticket.get("project")
+    if ticket_proj == project_id:
+        return True
+    if project_name and ticket_proj == project_name:
+        return True
+    return False
+
+
 @router.get("/overview")
 async def get_console_overview(
     project_id: Optional[str] = Query(default=None),
@@ -231,17 +292,26 @@ async def get_console_overview(
 
     exec_by_id: dict[str, dict[str, Any]] = {}
     try:
-        db_rows = await db_store.list_executions(project_id=clean_project, limit=limit)
+        db_resp = await db_store.list_executions(project_id=clean_project, limit=limit)
+        db_rows = db_resp.get("executions", []) if isinstance(db_resp, dict) else db_resp
         for row in db_rows:
             if isinstance(row, dict) and row.get("id"):
                 exec_by_id[row["id"]] = row
     except Exception as exc:
         logger.warning("Console overview DB execution query failed: %s", exc)
 
-    for exe in store.executions.values():
+    for eid, exe in list(store.executions.items()):
         if clean_project and exe.project_id != clean_project:
             continue
-        exec_by_id[exe.id] = exe.model_dump()
+        # Avoid overwriting a full DB row with a cold/unloaded outline copy
+        if not getattr(exe, "detail_loaded", True):
+            full_exe = store.get_execution(eid)
+            if full_exe is not None and getattr(full_exe, "detail_loaded", True):
+                exec_by_id[eid] = full_exe.model_dump()
+            elif eid not in exec_by_id:
+                exec_by_id[eid] = exe.model_dump()
+        else:
+            exec_by_id[eid] = exe.model_dump()
 
     sorted_execs = sorted(
         exec_by_id.values(),
@@ -252,7 +322,9 @@ async def get_console_overview(
 
     pending_tickets = await confirmations.list_tickets(status="pending")
     if clean_project:
-        pending_tickets = [t for t in pending_tickets if t.get("project") == clean_project]
+        proj_obj = store.projects.get(clean_project)
+        proj_name = getattr(proj_obj, "name", None) if proj_obj is not None else None
+        pending_tickets = [t for t in pending_tickets if _ticket_matches_project(t, clean_project, proj_name)]
 
     goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
     hypotheses = await _load_recent_hypotheses(clean_project, limit=limit)
@@ -292,22 +364,19 @@ async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
     plan_names = {plan_id: plan.name} if plan else {}
     execution_meta = _format_execution_row(raw_dict, plan_names)
 
+    stored_verdict = _extract_stored_req_verdict(raw_dict)
     req_verdict_out: Optional[dict[str, Any]] = None
     summary_obj = exe.summary if exe is not None else None
-    if summary_obj is not None:
+    if stored_verdict is not None:
+        req_verdict_out = _project_requirements_verdict(stored_verdict, evaluation_source="stored")
+    elif summary_obj is not None:
         try:
             stored_req = await requirements_service.get_requirements(execution_meta["project_id"] or "default")
             eval_res = requirements_service.evaluate_run(stored_req, summary_obj, exe.jmx_path if exe else None)
-            req_verdict_out = eval_res.model_dump() if hasattr(eval_res, "model_dump") else {
-                "verdict": eval_res.verdict,
-                "passed": eval_res.passed,
-                "failed": eval_res.failed,
-                "missing": eval_res.missing,
-                "items": [
-                    it.model_dump() if hasattr(it, "model_dump") else dict(it)
-                    for it in getattr(eval_res, "items", [])
-                ],
-            }
+            req_verdict_out = _project_requirements_verdict(
+                eval_res,
+                evaluation_source="current_requirements_reevaluation",
+            )
         except Exception as exc:
             logger.warning("Console execution detail requirements check unavailable for %s: %s", execution_id, exc)
 
@@ -316,7 +385,7 @@ async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
     hypotheses = await _load_execution_hypotheses(execution_id)
 
     snapshot = raw_dict.get("context_snapshot") if isinstance(raw_dict.get("context_snapshot"), dict) else {}
-    git_context = _sanitize_git_context(snapshot.get("git_context"))
+    git_context = _sanitize_git_context(snapshot.get("git") or snapshot.get("git_context"))
 
     pr_comment_md: Optional[str] = None
     fact_check: Optional[dict[str, Any]] = None
