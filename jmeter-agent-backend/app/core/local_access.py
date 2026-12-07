@@ -83,13 +83,31 @@ def _matches_any(candidate: str | None, tokens: list[str]) -> bool:
     )
 
 
+def _effective_approval_tokens() -> list[str]:
+    tokens = [t.strip() for t in getattr(settings, 'APPROVAL_API_TOKENS', []) if isinstance(t, str) and t.strip()]
+    legacy = (getattr(settings, 'APPROVAL_API_TOKEN', '') or '').strip()
+    if legacy and legacy not in tokens:
+        tokens.append(legacy)
+    return tokens
+
+
+def _effective_admin_tokens() -> list[str]:
+    explicit_admin = [t.strip() for t in getattr(settings, 'ADMIN_API_TOKENS', []) if isinstance(t, str) and t.strip()]
+    if explicit_admin:
+        return explicit_admin
+    explicit_approval = [t.strip() for t in getattr(settings, 'APPROVAL_API_TOKENS', []) if isinstance(t, str) and t.strip()]
+    if explicit_approval:
+        # Explicit APPROVAL_API_TOKENS isolates approval from admin routes.
+        return []
+    legacy = (getattr(settings, 'APPROVAL_API_TOKEN', '') or '').strip()
+    return [legacy] if legacy else []
+
+
 def is_authorized(scope) -> bool:
     connection = HTTPConnection(scope)
     bearer = _extract_bearer(connection)
     if settings.DEPLOY_MODE == 'headless':
-        allowed = list(settings.MCP_API_TOKENS)
-        if settings.APPROVAL_API_TOKEN.strip():
-            allowed.append(settings.APPROVAL_API_TOKEN)
+        allowed = list(settings.MCP_API_TOKENS) + _effective_approval_tokens() + _effective_admin_tokens()
         return _matches_any(bearer, allowed)
     return token_matches(connection.cookies.get(COOKIE_NAME)) or token_matches(bearer)
 
@@ -98,12 +116,27 @@ def is_approval_authorized(scope) -> bool:
     """Privileged check for deciding approval tickets: regular MCP_API_TOKENS cannot self-approve."""
     connection = HTTPConnection(scope)
     bearer = _extract_bearer(connection)
+    privileged = _effective_approval_tokens() + _effective_admin_tokens()
     if settings.DEPLOY_MODE == 'headless':
-        return _matches_any(bearer, [settings.APPROVAL_API_TOKEN])
+        return _matches_any(bearer, privileged)
     return (
         token_matches(connection.cookies.get(COOKIE_NAME))
         or token_matches(bearer)
-        or _matches_any(bearer, [settings.APPROVAL_API_TOKEN])
+        or _matches_any(bearer, privileged)
+    )
+
+
+def is_admin_authorized(scope) -> bool:
+    """Admin check for non-MCP, non-approval privileged management routes in headless mode."""
+    connection = HTTPConnection(scope)
+    bearer = _extract_bearer(connection)
+    admins = _effective_admin_tokens()
+    if settings.DEPLOY_MODE == 'headless':
+        return _matches_any(bearer, admins)
+    return (
+        token_matches(connection.cookies.get(COOKIE_NAME))
+        or token_matches(bearer)
+        or _matches_any(bearer, admins)
     )
 
 
