@@ -2,26 +2,9 @@
 
 Connect Claude Code, Cursor, or any MCP-compatible coding assistant to a self-hosted `jmeter-ai-agent` backend in under 60 seconds. Your AI assistant acts as the **Brain** (planning, reading code, writing reports), while `jmeter-ai-agent` acts as the **Execution & Evidence Muscle** (policy-gated load execution, deterministic JTL/SSE metrics, and `FactValidator` claim checking).
 
-## 1. Start the Headless Backend
+## 1. Configure `policy.yaml` (Explicit Opt-In) Before Startup
 
-Generate two independent random Bearer tokens (never reuse the same token for MCP and approvals) and start the backend with Docker Compose:
-
-```bash
-cp .env.example .env
-openssl rand -hex 24   # paste into MCP_API_TOKENS=["<token>"]
-openssl rand -hex 24   # paste into APPROVAL_API_TOKEN=<token>
-docker compose up -d
-```
-
-Verify health:
-
-```bash
-curl -s http://127.0.0.1:8000/health
-```
-
-## 2. Configure `policy.yaml` (Explicit Opt-In)
-
-In code, `auto_approve_tools` defaults to an empty list (`[]`) so every write/execute tool requires an approval ticket unless explicitly opted in. Copy `jmeter-agent-backend/policy.example.yaml` to `./policy.yaml`, set `POLICY_HOST_PATH=./policy.yaml` in `.env`, and explicitly declare allowed hosts, load budgets, and opt-in tools:
+In code, `auto_approve_tools` defaults to an empty list (`[]`) so every write/execute tool requires an approval ticket unless explicitly opted in. Before starting Docker Compose, copy `jmeter-agent-backend/policy.example.yaml` to `./policy.yaml`, set `POLICY_HOST_PATH=./policy.yaml` in `.env`, and explicitly declare allowed hosts, load budgets, opt-in tools, and credential environment variables (benchmark credential env var names must begin with `BENCH_`):
 
 ```yaml
 allowed_hosts:
@@ -37,10 +20,30 @@ auto_approve_tools:
   - run_llm_benchmark
   - run_mcp_benchmark
 allowed_api_key_envs:
-  - STAGING_LLM_API_KEY
+  - BENCH_LLM_API_KEY
 ```
 
 Set `auto_approve_tools: []` if you want every load execution to require an explicit operator approval ticket.
+
+## 2. Start the Headless Backend
+
+Generate two independent random Bearer tokens (never reuse the same token for MCP and approvals), set `POLICY_HOST_PATH=./policy.yaml` (and any `BENCH_*` secrets you need inside the backend container) in `.env`, and start the backend with Docker Compose:
+
+```bash
+cp .env.example .env
+openssl rand -hex 24   # paste into MCP_API_TOKENS=["<token>"]
+openssl rand -hex 24   # paste into APPROVAL_API_TOKEN=<token>
+# Ensure POLICY_HOST_PATH=./policy.yaml is set in .env before starting
+docker compose up -d
+```
+
+If you edit `POLICY_HOST_PATH` in `.env` after startup, recreate the service (`docker compose up -d --force-recreate jmeter-agent`) so the container mounts `./policy.yaml` instead of the bundled example policy.
+
+Verify health:
+
+```bash
+curl -s http://127.0.0.1:8000/health
+```
 
 ## 3. Connect Claude Code or Cursor
 
@@ -114,7 +117,7 @@ Example tool payloads:
 
 ### B. Benchmark an LLM SSE Endpoint (TTFT / TPOT / Tokens/s)
 
-Pass `api_key_env` (the environment variable name configured on the backend) rather than a raw API key so credentials never touch disk or approval tickets:
+Pass `api_key_env` (a `BENCH_*` environment variable name configured on the backend container and allowlisted in `allowed_api_key_envs`) rather than a raw API key so credentials never touch disk or approval tickets:
 
 ```json
 {
@@ -122,10 +125,12 @@ Pass `api_key_env` (the environment variable name configured on the backend) rat
   "arguments": {
     "project_id": "llm-gateway",
     "target_url": "https://staging.api.internal/v1/chat/completions",
-    "provider": "openai_compatible",
+    "protocol": "openai_sse",
     "model": "gpt-4o-mini",
-    "prompt": "Summarize key performance engineering metrics in 3 bullets.",
-    "api_key_env": "STAGING_LLM_API_KEY",
+    "prompts": [
+      "Summarize key performance engineering metrics in 3 bullets."
+    ],
+    "api_key_env": "BENCH_LLM_API_KEY",
     "concurrency": 8,
     "duration_seconds": 30,
     "max_tokens": 128
@@ -146,7 +151,18 @@ Pass `api_key_env` (the environment variable name configured on the backend) rat
 }
 ```
 
-2. After sustained load completes (`get_execution_status`), fetch deterministic evidence with `get_execution_evidence` and verify every number in your draft summary before replying:
+2. Once the trial passes, start the sustained load run with `execute_test` (pointing at the saved `.jmx` file):
+
+```json
+{
+  "name": "execute_test",
+  "arguments": {
+    "jmx_path": "/app/test_plans/checkout-smoke.jmx"
+  }
+}
+```
+
+3. Poll `get_execution_status` until the run completes, fetch deterministic evidence with `get_execution_evidence`, and verify metric claims in your draft summary before replying:
 
 ```json
 {
@@ -160,4 +176,4 @@ Pass `api_key_env` (the environment variable name configured on the backend) rat
 
 ## 5. Handling `approval_required` Tickets
 
-When a tool call exceeds `policy.yaml` budgets or is not listed in `auto_approve_tools`, the backend returns `isError: true` with `data.status == "approval_required"` and a `data.ticket_id`. Approve the ticket via the optional read-only console (`docker compose --profile ui up -d` at `http://127.0.0.1:8080`) or via `curl` using `APPROVAL_API_TOKEN`, then retry the exact same MCP tool call with `_meta.approval_ticket_id` set to `data.ticket_id`.
+When a tool call exceeds `policy.yaml` budgets or is not listed in `auto_approve_tools`, the backend returns `isError: true` with `data.status == "approval_required"` and a `data.ticket_id`. Approve the ticket with `POST /api/v1/approvals/{ticket_id}/decide` and body `{"approved": true}` using `APPROVAL_API_TOKEN` as the Bearer token, then retry the same MCP tool call with `_meta.approval_ticket_id` set to `data.ticket_id`.

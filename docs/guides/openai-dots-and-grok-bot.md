@@ -7,26 +7,24 @@ Run `jmeter-ai-agent` inside your private staging/VPC network while letting remo
 - **Remote AI Brain**: Plans experiments, reads code diffs, interprets bottlenecks, and communicates with engineers.
 - **Self-Hosted Muscle (`jmeter-ai-agent`)**: Runs inside your private network with `DEPLOY_MODE=headless`, enforces `policy.yaml` host/budget guardrails, executes JMeter / LLM SSE / MCP benchmarks, computes deterministic `FactSheet` metrics, and enforces human-in-the-loop approval tickets for out-of-policy operations.
 
-## 2. Expose Privately via Tailscale or Cloudflare Tunnel
+## 2. Explicit Opt-In `policy.yaml` (Mount Before Exposing)
 
-Keep `docker-compose.yml` bound to `127.0.0.1:8000` on the host and terminate TLS at your tunnel edge.
-
-### Option A: Tailscale Funnel / Serve (Private Tailnet Recommended)
-
-```bash
-tailscale serve --bg --https=443 http://127.0.0.1:8000
-```
-
-### Option B: Cloudflare Tunnel (`cloudflared`)
+Remember that in code `auto_approve_tools` defaults to `[]` (empty list), whereas the bundled `policy.example.yaml` enables 6 tools and a 500-thread ceiling. Before exposing the backend or sharing an MCP token, save your own `./policy.yaml` with only the low-risk tools your remote assistant may run automatically within staging budgets:
 
 ```yaml
-tunnel: jmeter-ai-agent-staging
-credentials-file: /etc/cloudflared/credentials.json
-ingress:
-  - hostname: jmeter-mcp.staging.example.com
-    service: http://127.0.0.1:8000
-  - service: http_status:404
+allowed_hosts:
+  - "staging.api.internal"
+denied_hosts:
+  - "prod.api.example.com"
+max_threads: 100
+max_duration_seconds: 300
+auto_approve_tools:
+  - trial_run_plan
+  - run_llm_benchmark
+  - run_mcp_benchmark
 ```
+
+Set `POLICY_HOST_PATH=./policy.yaml` in `.env` and start (or recreate) the backend with `docker compose up -d --force-recreate jmeter-agent` so Compose mounts `./policy.yaml` instead of the bundled `policy.example.yaml`.
 
 ## 3. Hardened Environment Configuration
 
@@ -54,21 +52,25 @@ Key security invariants:
 - **Host Allowlist**: `ALLOWED_HOSTS` rejects wildcard `*` in headless mode; every tunnel hostname must be explicitly listed.
 - **Callback SSRF Guard**: Per-call `callback_url` targets must use `https://`, match `WEBHOOK_ALLOWED_HOSTS`, pass DNS pinning checks (no private/link-local/metadata IPs), and never follow 3xx redirects.
 
-## 4. Explicit Opt-In `policy.yaml`
+## 4. Expose Privately via Tailscale or Cloudflare Tunnel
 
-Remember that `auto_approve_tools` defaults to `[]` (empty list). Explicitly list only the low-risk tools your remote assistant may run automatically within staging budgets:
+Keep `docker-compose.yml` bound to `127.0.0.1:8000` on the host and terminate TLS at your tunnel edge.
+
+### Option A: Tailscale Funnel / Serve (Private Tailnet Recommended)
+
+```bash
+tailscale serve --bg --https=443 http://127.0.0.1:8000
+```
+
+### Option B: Cloudflare Tunnel (`cloudflared`)
 
 ```yaml
-allowed_hosts:
-  - "staging.api.internal"
-denied_hosts:
-  - "prod.api.example.com"
-max_threads: 100
-max_duration_seconds: 300
-auto_approve_tools:
-  - trial_run_plan
-  - run_llm_benchmark
-  - run_mcp_benchmark
+tunnel: jmeter-ai-agent-staging
+credentials-file: /etc/cloudflared/credentials.json
+ingress:
+  - hostname: jmeter-mcp.staging.example.com
+    service: http://127.0.0.1:8000
+  - service: http_status:404
 ```
 
 ## 5. Async Callbacks & HMAC-SHA256 Verification
@@ -81,7 +83,7 @@ When a remote assistant triggers a long-running benchmark (`execute_test`, `run_
   "arguments": {
     "project_id": "llm-staging",
     "target_url": "https://staging.api.internal/v1/chat/completions",
-    "provider": "openai_compatible",
+    "protocol": "openai_sse",
     "model": "gpt-4o-mini",
     "concurrency": 16,
     "duration_seconds": 60,
@@ -96,13 +98,11 @@ When `WEBHOOK_SECRET` is configured, every callback includes:
 - `X-JMeter-Agent-Signature`: `sha256=<hex>` HMAC-SHA256 over `<timestamp>.<raw_body>`.
 - `X-JMeter-Agent-Delivery`: Idempotency UUID preserved across retries.
 
-## 6. Human Approval Ticket Flow (Console or `curl`)
+If callback delivery fails after retries, the backend does not resend it; call `get_execution_status` with the `execution_id` returned by the benchmark call to retrieve the final state.
+
+## 6. Human Approval Ticket Flow (`curl` or Optional Console)
 
 When a remote assistant requests an out-of-budget run or a write tool outside `auto_approve_tools`, the backend pauses and returns a `ticket_id`.
-
-### Approve via the Optional Read-Only Console
-
-Start the optional console (`docker compose --profile ui up -d`), open `http://127.0.0.1:8080`, enter your read-only `MCP_API_TOKEN` to inspect pending tickets, click **Approve** or **Reject**, and paste `APPROVAL_API_TOKEN` in the single-use modal (discarded immediately after submission).
 
 ### Approve via `curl`
 
@@ -113,7 +113,11 @@ curl -sS -X POST "http://127.0.0.1:8000/api/v1/approvals/<TICKET_ID>/decide" \
   -d '{"approved": true}'
 ```
 
-After approval, the remote assistant retries the exact same MCP tool call with `_meta.approval_ticket_id`:
+### Or Inspect & Submit via the Optional Console
+
+Start the optional console (`docker compose --profile ui up -d`), open `http://127.0.0.1:8080`, enter your read-only `MCP_API_TOKEN` to inspect pending tickets, click **Approve** or **Reject**, and paste `APPROVAL_API_TOKEN` in the single-use modal (which submits `POST /api/v1/approvals/{ticket_id}/decide` and discards the token immediately).
+
+After approval, the remote assistant retries the same MCP tool call with `_meta.approval_ticket_id`:
 
 ```json
 {
@@ -125,7 +129,7 @@ After approval, the remote assistant retries the exact same MCP tool call with `
     "arguments": {
       "project_id": "llm-staging",
       "target_url": "https://staging.api.internal/v1/chat/completions",
-      "provider": "openai_compatible",
+      "protocol": "openai_sse",
       "model": "gpt-4o-mini",
       "concurrency": 250,
       "duration_seconds": 60

@@ -20,8 +20,8 @@ Configure these in **GitHub Settings → Secrets and variables → Actions**:
 
 ### Triggering & Resuming Approved Runs
 
-- Add the `perf-test` label to any Pull Request to trigger the gate automatically and post a `FactValidator`-verified Markdown performance evidence comment.
-- If the plan requires human approval under `policy.yaml`, the workflow posts the `ticket_id`. Once an operator approves the ticket via `POST /api/v1/approvals/{ticket_id}/decide` (or the `--profile ui` console), re-run the workflow via `workflow_dispatch` with `approval_ticket_id` and the original PR metadata (`pr_number`, `head_ref`, `head_sha`, `base_sha`).
+- Add the `perf-test` label to an in-repository Pull Request to trigger the gate automatically and post a `FactValidator`-verified Markdown performance evidence comment. Pull requests from forks do not receive `JMETER_AGENT_URL` or `JMETER_AGENT_MCP_TOKEN`, so the remote run is skipped with a notice and no evidence comment is posted (keep the `pull_request` trigger; do not switch to `pull_request_target`).
+- If the plan requires human approval under `policy.yaml`, the workflow fails with an error annotation containing the `ticket_id` and resume inputs. Once an operator approves the ticket via `POST /api/v1/approvals/{ticket_id}/decide`, re-run the workflow via `workflow_dispatch` with `test_plan_id`, `approval_ticket_id`, and the original PR metadata (`pr_number`, `head_ref`, `head_sha`, `base_sha`) from that annotation.
 
 ## 2. One-Way Read-Only Team IM Cards (Slack & Feishu)
 
@@ -45,18 +45,18 @@ IM_NOTIFY_EVENTS:
 
 ### What Each Card Contains
 
-- **Slack Block Kit**: Verdict header, execution/project/plan metadata, key metrics (P95, error rate, TPS, plus LLM/MCP streaming TTFT P95, Tokens/s, and stream interruption rate when present), requirements summary, and sanitized first-line error summary (zero local host paths).
+- **Slack Block Kit**: Verdict header, execution/project/plan metadata, key metrics (P95, error rate, TPS, plus LLM/MCP streaming TTFT P95, Tokens/s, and stream interruption rate when present), requirements summary, and sanitized first-line error summary (zero local host paths). Slack webhook cards are not signed by this adapter.
 - **Feishu Interactive Card**: Color-coded header (`green` pass / `red` fail / `orange` alert), structured markdown metrics, and official Feishu Bot `timestamp` + `sign` (Base64 HMAC-SHA256 over `f"{timestamp}\n{secret}"`) whenever `FEISHU_WEBHOOK_SECRET` is configured.
 
 ## 3. 7×24 Read-Only Watch Goals (`GoalRuntime`)
 
-`GoalRuntime` runs inside the backend lifespan (`GOAL_RUNTIME_ENABLED=true`) to watch newly completed executions for regressions, persist checkpoints and run logs in SQLite (`watch_goals` & `goal_run_logs`), deduplicate by `last_seen_execution_id` watermark, suppress alert storms with cooldown windows, and recover cleanly after process restarts.
+`GoalRuntime` runs inside the backend lifespan (`GOAL_RUNTIME_ENABLED=true`) to sample the latest completed execution on each tick, persist watch state and pending alerts in SQLite (`watch_goals` & `goal_run_logs`), deduplicate repeated alerts for the same execution via `last_seen_execution_id` and cooldown windows, and recover persisted watch state and pending alerts after process restarts. Because each check inspects only the newest completed execution, teams should run a dedicated CI/PR gate for any specific execution that must be verified individually; note also that a brand-new failing execution ID can still emit a `goal.alert` during an earlier execution's cooldown window.
 
-> **Read-Only Guarantee**: `GoalRuntime` invokes only the read-only `WatchdogAgent` against completed execution evidence and emits signed `goal.alert` webhooks / IM cards. It **never** calls `ExecutionLifecycle.run` and never starts load tests automatically.
+> **Read-Only & Signing Contract**: `GoalRuntime` invokes only the read-only `WatchdogAgent` against completed execution evidence and **never** calls `ExecutionLifecycle.run` or starts load tests automatically. Generic webhook `goal.alert` deliveries include HMAC-SHA256 signatures only when `WEBHOOK_SECRET` is configured (receivers requiring signatures must configure `WEBHOOK_SECRET`); Feishu cards include HMAC signing only when `FEISHU_WEBHOOK_SECRET` is configured; Slack cards are unsigned.
 
 ### Create a Watch Goal via MCP
 
-Note that `create_watch_goal` and `update_watch_goal_status` are `write` tools; unless explicitly added to `auto_approve_tools` in `policy.yaml`, they require an approval ticket:
+Note that `create_watch_goal` and `update_watch_goal_status` are `write` tools; unless explicitly added to `auto_approve_tools` in `policy.yaml`, they require an approval ticket. If you provide `callback_url`, its host must be listed in `WEBHOOK_ALLOWED_HOSTS` and resolve to a public IP (operators who only need Slack/Feishu IM alerts can omit `callback_url`):
 
 ```json
 {
@@ -75,4 +75,5 @@ Note that `create_watch_goal` and `update_watch_goal_status` are `write` tools; 
 ### Inspect or Control Watch Goals
 
 - Read status via MCP (`list_watch_goals`, `get_watch_goal`) or headless read-only REST (`GET /api/v1/goals`, `GET /api/v1/goals/{id}`, `GET /api/v1/goals/{id}/runs`) — responses never echo `callback_url_internal`, returning only `callback_host` and `has_callback`.
-- Pause, resume, cancel, or trigger an immediate read-only check with `update_watch_goal_status` (`action`: `pause` | `resume` | `cancel` | `run_now`).
+- Pause, resume, or cancel a watch goal with `update_watch_goal_status` (`action`: `pause` | `resume` | `cancel`).
+- To trigger an immediate read-only check outside the schedule, call `POST /api/v1/goals/{id}/run-now` (in headless mode, this requires `APPROVAL_API_TOKEN`; calling it with `MCP_API_TOKENS` returns `403`).

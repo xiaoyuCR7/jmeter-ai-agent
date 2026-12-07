@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from app.services.ai.agent.tool_registry import ToolRegistry
 from app.services.ai.agent.tools import get_all_builtin_tools
 from app.services.policy import PolicyConfig
 
@@ -56,9 +57,14 @@ def test_all_relative_markdown_links_and_images_resolve():
             assert resolved.exists(), f"Broken relative link '{raw_target}' in {doc.relative_to(REPO_ROOT)}"
 
 
-def test_all_fenced_json_and_yaml_examples_parse_cleanly():
+def test_all_fenced_json_and_yaml_examples_parse_and_validate_schemas():
+    registry = ToolRegistry()
+    for tool in get_all_builtin_tools():
+        registry.register(tool)
+
     parsed_count = 0
     policy_blocks_checked = 0
+    tool_calls_checked = 0
     valid_policy_fields = set(PolicyConfig.model_fields.keys())
     for doc in DOC_FILES:
         text = doc.read_text(encoding="utf-8")
@@ -67,6 +73,14 @@ def test_all_fenced_json_and_yaml_examples_parse_cleanly():
             if lang_lower == "json":
                 obj = json.loads(body)
                 assert obj is not None, f"Empty JSON example in {doc.relative_to(REPO_ROOT)}"
+                if isinstance(obj, dict):
+                    call = obj.get("params") if isinstance(obj.get("params"), dict) and "name" in obj["params"] else obj
+                    name = call.get("name") if isinstance(call, dict) else None
+                    args = call.get("arguments") if isinstance(call, dict) else None
+                    if isinstance(name, str) and isinstance(args, dict) and registry.get(name) is not None:
+                        err = registry.validate_arguments(name, args)
+                        assert err is None, f"Invalid MCP tool arguments for '{name}' in {doc.relative_to(REPO_ROOT)}: {err}"
+                        tool_calls_checked += 1
             else:
                 obj = yaml.safe_load(body)
                 assert obj is not None, f"Empty YAML example in {doc.relative_to(REPO_ROOT)}"
@@ -78,6 +92,7 @@ def test_all_fenced_json_and_yaml_examples_parse_cleanly():
             parsed_count += 1
     assert parsed_count >= 10, f"Expected at least 10 JSON/YAML examples across docs, found {parsed_count}"
     assert policy_blocks_checked >= 2, "Expected at least 2 PolicyConfig YAML examples validated against PolicyConfig"
+    assert tool_calls_checked >= 7, f"Expected at least 7 MCP tool-call JSON examples validated, found {tool_calls_checked}"
 
 
 def test_documented_mcp_tool_tables_match_builtin_registry_and_risk_levels():

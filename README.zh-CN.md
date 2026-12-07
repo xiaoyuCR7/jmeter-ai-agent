@@ -4,7 +4,7 @@
 
 **面向「脑肌分离」架构的无头性能工程与 AI 原生压测底座。**
 
-为 Claude Code、Cursor、OpenAI Dots、Grok Bot 或 GitHub Actions 提供受策略护栏保护的压测执行与确定性证据后端——原生支持 Apache JMeter 5.6.3、LLM SSE 流式压测（TTFT / TPOT / Tokens/s）与 Streamable-HTTP MCP Server 压测，并由 `FactValidator` 逐项校验报告中的每一个数字。
+为 Claude Code、Cursor、OpenAI Dots、Grok Bot 或 GitHub Actions 提供受策略护栏保护的压测执行与确定性证据后端——原生支持 Apache JMeter 5.6.3、LLM SSE 流式压测（TTFT / TPOT / Tokens/s）与 Streamable-HTTP MCP Server 压测，并由 `FactValidator` 逐项校验报告中的指标声明。
 
 [English](README.md) · **简体中文**
 
@@ -26,7 +26,7 @@ JMeter AI Agent 将 **外部 AI 大脑**（你的编程助手或 CI 工作流）
 
 | 对比维度 | 纯聊天式 AI 压测工具 | JMeter AI Agent（脑肌分离） |
 |---|---|---|
-| **数字可信度** | 模型读日志自由发挥，分位数易编造 | 确定性 `FactLedger` + `FactValidator` 数学核验报告中每一个指标 |
+| **数字可信度** | 模型读日志自由发挥，分位数易编造 | 确定性 `FactLedger` + `FactValidator` 数学核验报告中可识别的指标声明（分位数、吞吐量、错误率、TTFT/TPOT、Tokens/s） |
 | **AI 原生靶标** | 仅限传统 HTTP/REST | 原生零 Java **LLM SSE**（TTFT / TPOT / Tokens/s / 断流率）+ **MCP Server**（`tools/list`、JSON-RPC `isError`、会话模式）+ **Apache JMeter 5.6.3** |
 | **安全与审批** | 提示词软约束或纯人工点按钮 | `policy.yaml` 主机黑白名单、并发/时长预算、显式 opt-in `auto_approve_tools` 与 SQLite **审批单** |
 | **团队集成** | 封闭在独立 Web 界面中 | **Streamable-HTTP MCP**（`/api/v1/mcp`）、GitHub PR 门禁、Slack/飞书单向卡片与可选 `--profile ui` 只读控制台 |
@@ -71,18 +71,18 @@ claude mcp add --transport http jmeter-agent \
   --header "Authorization: Bearer <YOUR_MCP_API_TOKEN>"
 ```
 
-### 零外部依赖本地压测演示
+### 本地压测演示
 
-无需 Java、无需 Docker、无需外部 API Key，直接对内置本地 Mock 靶场体验 LLM SSE 与 MCP Server 压测：
+无需 Java、无需 Docker、无需外部 API Key，即可对内置本地 Mock 靶场体验 LLM SSE 与 MCP Server 压测。请先在宿主机安装后端 Python 依赖：
 
 ```bash
-cd jmeter-agent-backend
-python ../benchmarks/run_ai_benchmark.py --mode demo
+pip install -r jmeter-agent-backend/requirements.txt
+(cd jmeter-agent-backend && python ../benchmarks/run_ai_benchmark.py --mode demo)
 ```
 
 ## 核心能力
 
-- **确定性证据与防幻觉校验（`FactLedger` + `FactValidator`）**：流式 JTL 精确分位数解析、不可变基线快照、Prometheus 服务端指标（主机、JVM/HikariCP、MySQL），以及在输出性能报告或 PR 评论前通过 `verify_report_claims` 自动拦截编造数据。
+- **确定性证据与防幻觉校验（`FactLedger` + `FactValidator`）**：流式 JTL 精确分位数解析、不可变基线快照、Prometheus 服务端指标（主机、JVM/HikariCP、MySQL），以及在输出性能报告或 PR 评论前通过 `verify_report_claims` 自动拦截 `MetricClaimExtractor` 识别出的编造指标声明。
 - **原生零 Java LLM SSE 与 MCP Server 压测**：面向 OpenAI 兼容（`/v1/chat/completions`）与 Anthropic 兼容（`/v1/messages`）流式接口实测 TTFT（P50/P95/P99）、TPOT、Tokens/s 与断流率；通过 `inspect_mcp_server` 发现 `tools/list` 并以 `async_stream`（支持 `reuse_session` / `new_session_per_request`）或零 Groovy 标准 JMeter 5.6.3 `.jmx` 压测 MCP Server。
 - **策略即代码与 SQLite 审批单**：`policy.yaml` 强制校验目标主机白名单/黑名单、并发与时长预算以及 `allowed_api_key_envs`（运行凭据仅驻留内存、零落盘）。代码中 `auto_approve_tools` 默认为空列表 `[]`（显式 opt-in）；超预算或未授权调用自动暂停并返回 `approval_required` 审批单，由人工凭 `APPROVAL_API_TOKEN` 决定放行或拒绝。
 - **7×24 只读持续巡检（`GoalRuntime`）**：基于 SQLite（`watch_goals` & `goal_run_logs`）的轻量周期只读回归监测，支持执行水位线去重、冷却防告警风暴与进程重启断点续跑。严格只读，绝不自动发起压测。
@@ -97,7 +97,7 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 | `validate_jmx` | `read` | 对 `.jmx` 测试计划执行静态校验与安全检查 |
 | `get_execution_status` | `read` | 查询压测执行状态与 `report_status` |
 | `get_execution_evidence` | `read` | 获取确定性指标、需求判定、基线对比与 Prometheus 证据 |
-| `verify_report_claims` | `read` | 对照 `FactSheet` 数学校验报告草稿中的每个数字声明 |
+| `verify_report_claims` | `read` | 对照 `FactSheet` 数学校验报告草稿中的可识别指标声明 |
 | `get_capacity_search` | `read` | 查询容量探索分步结果与拐点 |
 | `inspect_mcp_server` | `read` | 在策略护栏下探测目标 MCP Server 的 `tools/list` 清单 |
 | `list_watch_goals` | `read` | 列出已配置的只读 `GoalRuntime` 巡检目标 |
@@ -114,7 +114,7 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 | `promote_execution_to_baseline` | `write` | 将已完成执行固化为当前性能基线 |
 | `generate_mcp_test_plan` | `write` | 导出零 Groovy 的标准 JMeter 5.6.3 MCP 压测 `.jmx` |
 | `create_watch_goal` | `write` | 创建持久化只读回归巡检目标 |
-| `update_watch_goal_status` | `write` | 暂停、恢复、取消或立即触发一次只读巡检 |
+| `update_watch_goal_status` | `write` | 暂停、恢复或取消只读巡检目标 |
 | `trial_run_plan` | `execute` | 1 用户 1 轮次预检试跑（不污染正式执行历史） |
 | `execute_test` | `execute` | 异步启动持续 JMeter 压测 |
 | `execute_distributed` | `execute` | 启动分布式 JMeter 压测 |
@@ -159,8 +159,8 @@ start.bat         # Windows（stop.bat 可同时关闭前后端）
 ## 开发与测试
 
 ```bash
-cd jmeter-agent-backend && pip install -r requirements-dev.txt && pytest tests -q
-cd jmeter-agent-frontend && npm install && npm run test:run && npx vue-tsc --noEmit
+(cd jmeter-agent-backend && pip install -r requirements-dev.txt && pytest tests -q)
+(cd jmeter-agent-frontend && npm install && npm run test:run && npx vue-tsc --noEmit)
 ```
 
 ## 许可证

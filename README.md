@@ -26,7 +26,7 @@ JMeter AI Agent separates the **AI Brain** (your coding assistant or CI workflow
 
 | Dimension | Chat-Only AI Load Tools | JMeter AI Agent (Brain-Muscle) |
 |---|---|---|
-| **Numeric Trust** | LLM summarizes logs and hallucinates percentiles | Deterministic `FactLedger` + `FactValidator` mathematically checks every number in AI reports |
+| **Numeric Trust** | LLM summarizes logs and hallucinates percentiles | Deterministic `FactLedger` + `FactValidator` mathematically checks recognized metric claims (percentiles, throughput, error rate, TTFT/TPOT, Tokens/s) in AI reports |
 | **AI-Native Targets** | HTTP/REST only | Native zero-Java **LLM SSE** (TTFT, TPOT, Tokens/s, interruption rate) + **MCP Server** (`tools/list`, JSON-RPC `isError`, session modes) + **Apache JMeter 5.6.3** |
 | **Safety & Governance** | Unbounded prompts or manual clicks | `policy.yaml` host allowlist/denylist, thread/duration budgets, explicit opt-in `auto_approve_tools`, and SQLite **Approval Tickets** |
 | **Zero-Friction Integration** | Locked inside a bespoke Web UI | **Streamable-HTTP MCP** (`/api/v1/mcp`), GitHub PR Gate, one-way Slack/Feishu IM cards, and optional `--profile ui` read-only console |
@@ -71,18 +71,18 @@ claude mcp add --transport http jmeter-agent \
   --header "Authorization: Bearer <YOUR_MCP_API_TOKEN>"
 ```
 
-### Zero-Dependency Local Benchmark Demo
+### Local Benchmark Demo
 
-Try the LLM SSE and MCP Server load engines immediately against built-in local mock targets (no Java, no Docker, no external API keys):
+Try the LLM SSE and MCP Server load engines against built-in local mock targets (no Java, no Docker, no external API keys). Install the backend Python packages on the host first:
 
 ```bash
-cd jmeter-agent-backend
-python ../benchmarks/run_ai_benchmark.py --mode demo
+pip install -r jmeter-agent-backend/requirements.txt
+(cd jmeter-agent-backend && python ../benchmarks/run_ai_benchmark.py --mode demo)
 ```
 
 ## Core Capabilities
 
-- **Deterministic Evidence & Anti-Hallucination (`FactLedger` + `FactValidator`)**: Streaming JTL parser with exact percentiles, active baseline snapshots, Prometheus server-side metrics (host, JVM/HikariCP, MySQL), and `verify_report_claims` to catch fabricated numbers before a report or PR comment is posted.
+- **Deterministic Evidence & Anti-Hallucination (`FactLedger` + `FactValidator`)**: Streaming JTL parser with exact percentiles, active baseline snapshots, Prometheus server-side metrics (host, JVM/HikariCP, MySQL), and `verify_report_claims` to catch fabricated metric claims recognized by `MetricClaimExtractor` before a report or PR comment is posted.
 - **Native Zero-Java LLM SSE & MCP Server Load Testing**: Measure TTFT (P50/P95/P99), TPOT, Tokens/s, and stream interruption rate on OpenAI-compatible (`/v1/chat/completions`) and Anthropic-compatible (`/v1/messages`) SSE streams; discover `tools/list` schemas via `inspect_mcp_server` and benchmark Streamable-HTTP MCP servers (`reuse_session` or `new_session_per_request`) or export zero-Groovy JMeter 5.6.3 `.jmx` plans.
 - **Policy-as-Code & SQLite Approval Tickets**: `policy.yaml` enforces target host allowlists/denylists, max concurrency/duration budgets, and `allowed_api_key_envs` (credentials stay in memory only, never persisted). In code, `auto_approve_tools` defaults to `[]` (opt-in); out-of-policy calls pause cleanly and return an `approval_required` ticket decided via `APPROVAL_API_TOKEN`.
 - **7×24 Read-Only Continuous Watch (`GoalRuntime`)**: SQLite-persisted periodic regression watches (`watch_goals` & `goal_run_logs`) with watermark deduplication, cooldown windows, and crash/restart recovery. Strictly read-only — never auto-triggers load tests.
@@ -97,7 +97,7 @@ All built-in MCP tools carry an explicit risk tier (`read`, `draft`, `write`, `e
 | `validate_jmx` | `read` | Static lint & security check on a `.jmx` plan |
 | `get_execution_status` | `read` | Poll execution lifecycle and `report_status` |
 | `get_execution_evidence` | `read` | Fetch deterministic metrics, requirement verdicts, baseline diff, and Prometheus evidence |
-| `verify_report_claims` | `read` | Mathematically check every numeric claim in a draft report against `FactSheet` |
+| `verify_report_claims` | `read` | Mathematically check recognized metric claims in a draft report against `FactSheet` |
 | `get_capacity_search` | `read` | Inspect step-by-step capacity search progress and knee point |
 | `inspect_mcp_server` | `read` | Policy-checked `tools/list` schema discovery on a target MCP server |
 | `list_watch_goals` | `read` | List configured read-only `GoalRuntime` watches |
@@ -114,7 +114,7 @@ All built-in MCP tools carry an explicit risk tier (`read`, `draft`, `write`, `e
 | `promote_execution_to_baseline` | `write` | Pin a completed run's snapshot as the active baseline |
 | `generate_mcp_test_plan` | `write` | Export a zero-Groovy standard JMeter 5.6.3 `.jmx` plan for an MCP server |
 | `create_watch_goal` | `write` | Create a persistent read-only regression watch goal |
-| `update_watch_goal_status` | `write` | Pause, resume, cancel, or trigger a read-only watch goal check |
+| `update_watch_goal_status` | `write` | Pause, resume, or cancel a read-only watch goal |
 | `trial_run_plan` | `execute` | 1-user, 1-iteration preflight check (does not pollute run history) |
 | `execute_test` | `execute` | Launch a sustained JMeter load test asynchronously |
 | `execute_distributed` | `execute` | Launch a distributed JMeter load test |
@@ -159,8 +159,8 @@ start.bat         # Windows (stop.bat stops both processes)
 ## Development & Tests
 
 ```bash
-cd jmeter-agent-backend && pip install -r requirements-dev.txt && pytest tests -q
-cd jmeter-agent-frontend && npm install && npm run test:run && npx vue-tsc --noEmit
+(cd jmeter-agent-backend && pip install -r requirements-dev.txt && pytest tests -q)
+(cd jmeter-agent-frontend && npm install && npm run test:run && npx vue-tsc --noEmit)
 ```
 
 ## License
