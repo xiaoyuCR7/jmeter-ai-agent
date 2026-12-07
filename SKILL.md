@@ -49,4 +49,9 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
 ## Read-Only Continuous Watch Goals (GoalRuntime)
 
 - Use `list_watch_goals`, `get_watch_goal`, `create_watch_goal`, and `update_watch_goal_status` (`pause` / `resume` / `cancel` / `run_now`) to configure periodic, SQLite-persisted read-only regression watches on a project or test plan.
+- **White-Box Memory Loop (Headless Zero-LLM-Key)**:
+  - Before analyzing any execution, call `recall_project_memory(execution_id=...)` (or `project_id=...`, with optional error/symptom `query`) to retrieve deterministic historical facts, open/decided hypotheses, and FTS5-matched team experiences.
+  - When forming a new bottleneck or root-cause insight, call `propose_hypothesis(execution_id=..., category=..., statement=..., prediction=...)` — hypotheses are strictly stored as `untested` and automatically evaluated against comparable future runs.
+  - Before running a verification test, call `list_hypotheses(project_id=..., status="untested")` to obtain the exact `hypothesis_id`, then pass it to `start_verification_run(hypothesis_id=...)`.
+  - Use `list_experiences`, `get_memory_overview`, `decide_hypothesis`, and `save_experience` (under policy/approval guardrails) to keep team knowledge auditable and current.
 - `GoalRuntime` is strictly **read-only**: it runs `WatchdogAgent` against newly completed executions, deduplicates by execution watermark, resumes cleanly after process restarts, and emits signed `goal.alert` webhooks—it **never** auto-triggers load tests.

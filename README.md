@@ -115,6 +115,13 @@ All built-in MCP tools carry an explicit risk tier (`read`, `draft`, `write`, `e
 | `generate_mcp_test_plan` | `write` | Export a zero-Groovy standard JMeter 5.6.3 `.jmx` plan for an MCP server |
 | `create_watch_goal` | `write` | Create a persistent read-only regression watch goal |
 | `update_watch_goal_status` | `write` | Pause, resume, or cancel a read-only watch goal |
+| `recall_project_memory` | `read` | Recall deterministic facts, hypotheses, and FTS5-matched experiences for an execution or project |
+| `list_hypotheses` | `read` | List project hypotheses by status and retrieve `hypothesis_id` for verification runs |
+| `list_experiences` | `read` | List or SQLite FTS5-search team-confirmed project experiences (known issues, retrospectives, standards) |
+| `get_memory_overview` | `read` | Inspect project memory counts (facts, hypotheses by status, active/stale experiences) |
+| `propose_hypothesis` | `write` | Record a falsifiable `untested` hypothesis with optional structured prediction for later runs |
+| `decide_hypothesis` | `write` | Settle a hypothesis as `confirmed`, `refuted`, or `deprecated` with an audit note |
+| `save_experience` | `write` | Save a human-confirmed team experience into project memory (policy-controlled) |
 | `trial_run_plan` | `execute` | 1-user, 1-iteration preflight check (does not pollute run history) |
 | `execute_test` | `execute` | Launch a sustained JMeter load test asynchronously |
 | `execute_distributed` | `execute` | Launch a distributed JMeter load test |
