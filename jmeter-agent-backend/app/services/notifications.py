@@ -512,6 +512,8 @@ async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id:
             break
         if truncated:
             problem = f'HTTP {status}: IM webhook response exceeded {IM_RESPONSE_MAX_BYTES} bytes'
+            if status in (408, 429) or status >= 500:
+                continue
             break
         ok, detail = adapter.check_response(status, reply)
         if ok:
