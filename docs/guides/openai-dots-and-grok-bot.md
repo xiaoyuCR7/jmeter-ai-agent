@@ -59,9 +59,9 @@ Key security invariants:
 Remember that `auto_approve_tools` defaults to `[]` (empty list). Explicitly list only the low-risk tools your remote assistant may run automatically within staging budgets:
 
 ```yaml
-allowed_target_hosts:
+allowed_hosts:
   - "staging.api.internal"
-denied_target_hosts:
+denied_hosts:
   - "prod.api.example.com"
 max_threads: 100
 max_duration_seconds: 300

@@ -84,7 +84,7 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 
 - **确定性证据与防幻觉校验（`FactLedger` + `FactValidator`）**：流式 JTL 精确分位数解析、不可变基线快照、Prometheus 服务端指标（主机、JVM/HikariCP、MySQL），以及在输出性能报告或 PR 评论前通过 `verify_report_claims` 自动拦截编造数据。
 - **原生零 Java LLM SSE 与 MCP Server 压测**：面向 OpenAI 兼容（`/v1/chat/completions`）与 Anthropic 兼容（`/v1/messages`）流式接口实测 TTFT（P50/P95/P99）、TPOT、Tokens/s 与断流率；通过 `inspect_mcp_server` 发现 `tools/list` 并以 `async_stream`（支持 `reuse_session` / `new_session_per_request`）或零 Groovy 标准 JMeter 5.6.3 `.jmx` 压测 MCP Server。
-- **策略即代码与 SQLite 审批单**：`policy.yaml` 强制校验目标主机白名单/黑名单、并发与时长预算以及 `allowed_secret_env_vars`（运行凭据仅驻留内存、零落盘）。代码中 `auto_approve_tools` 默认为空列表 `[]`（显式 opt-in）；超预算或未授权调用自动暂停并返回 `approval_required` 审批单，由人工凭 `APPROVAL_API_TOKEN` 决定放行或拒绝。
+- **策略即代码与 SQLite 审批单**：`policy.yaml` 强制校验目标主机白名单/黑名单、并发与时长预算以及 `allowed_api_key_envs`（运行凭据仅驻留内存、零落盘）。代码中 `auto_approve_tools` 默认为空列表 `[]`（显式 opt-in）；超预算或未授权调用自动暂停并返回 `approval_required` 审批单，由人工凭 `APPROVAL_API_TOKEN` 决定放行或拒绝。
 - **7×24 只读持续巡检（`GoalRuntime`）**：基于 SQLite（`watch_goals` & `goal_run_logs`）的轻量周期只读回归监测，支持执行水位线去重、冷却防告警风暴与进程重启断点续跑。严格只读，绝不自动发起压测。
 - **单向团队 IM 卡片与 GitHub PR 门禁**：向 Slack（Block Kit）与飞书（交互式卡片 + 官方 HMAC-SHA256 签名）单向推送脱敏证据与告警卡片，或通过 `.github/workflows/perf-pr-gate.yml` 为带 `perf-test` 标签的 PR 自动生成经过 `FactValidator` 核验的评论。
 

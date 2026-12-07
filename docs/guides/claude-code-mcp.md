@@ -24,10 +24,10 @@ curl -s http://127.0.0.1:8000/health
 In code, `auto_approve_tools` defaults to an empty list (`[]`) so every write/execute tool requires an approval ticket unless explicitly opted in. Copy `jmeter-agent-backend/policy.example.yaml` to `./policy.yaml`, set `POLICY_HOST_PATH=./policy.yaml` in `.env`, and explicitly declare allowed hosts, load budgets, and opt-in tools:
 
 ```yaml
-allowed_target_hosts:
+allowed_hosts:
   - "staging.api.internal"
   - "*.staging.example.com"
-denied_target_hosts:
+denied_hosts:
   - "prod.api.example.com"
   - "*.prod.example.com"
 max_threads: 200
@@ -36,7 +36,7 @@ auto_approve_tools:
   - trial_run_plan
   - run_llm_benchmark
   - run_mcp_benchmark
-allowed_secret_env_vars:
+allowed_api_key_envs:
   - STAGING_LLM_API_KEY
 ```
 

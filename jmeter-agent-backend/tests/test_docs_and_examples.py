@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from app.services.ai.agent.tools import get_all_builtin_tools
+from app.services.policy import PolicyConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -57,6 +58,8 @@ def test_all_relative_markdown_links_and_images_resolve():
 
 def test_all_fenced_json_and_yaml_examples_parse_cleanly():
     parsed_count = 0
+    policy_blocks_checked = 0
+    valid_policy_fields = set(PolicyConfig.model_fields.keys())
     for doc in DOC_FILES:
         text = doc.read_text(encoding="utf-8")
         for lang, body in _FENCED_BLOCK_RE.findall(text):
@@ -67,8 +70,14 @@ def test_all_fenced_json_and_yaml_examples_parse_cleanly():
             else:
                 obj = yaml.safe_load(body)
                 assert obj is not None, f"Empty YAML example in {doc.relative_to(REPO_ROOT)}"
+                if isinstance(obj, dict) and "auto_approve_tools" in obj:
+                    unknown = set(obj.keys()) - valid_policy_fields
+                    assert not unknown, f"Unknown PolicyConfig keys {unknown} in {doc.relative_to(REPO_ROOT)}"
+                    PolicyConfig.model_validate(obj)
+                    policy_blocks_checked += 1
             parsed_count += 1
     assert parsed_count >= 10, f"Expected at least 10 JSON/YAML examples across docs, found {parsed_count}"
+    assert policy_blocks_checked >= 2, "Expected at least 2 PolicyConfig YAML examples validated against PolicyConfig"
 
 
 def test_documented_mcp_tool_tables_match_builtin_registry_and_risk_levels():
