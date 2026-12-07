@@ -218,6 +218,7 @@ def test_policy_trial_run_plan_allows_high_thread_staging_and_blocks_prod_or_scr
             denied_hosts=["prod.*"],
             max_threads=500,
             require_script_approval=True,
+            auto_approve_tools=["trial_run_plan"],
         )
     )
     try:

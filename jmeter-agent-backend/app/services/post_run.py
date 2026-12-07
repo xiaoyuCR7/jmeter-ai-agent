@@ -73,6 +73,20 @@ def _fact_check_status(analysis: dict, check: dict) -> str:
     return words['unverified']
 
 
+def _remove_analysis_markdown(execution: TestExecutionInfo) -> None:
+    """Drop the on-disk report so a stale failed analysis is not still served while a new one runs."""
+    report_dir = execution.report_dir
+    if not report_dir:
+        return
+    path = os.path.join(report_dir, 'ai_analysis.md')
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        logger.warning("Could not remove stale analysis for %s: %s", execution.id, error)
+
+
 def save_analysis_markdown(report_dir: str, execution_id: str, analysis) -> str:
     """Save AI analysis as a readable Markdown file in the report directory, in the analysis' language.
 
@@ -322,6 +336,10 @@ async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestE
         raise RuntimeError(tr('这次运行的分析还在进行', 'This run is still being analysed'))
     execution = current.model_copy(deep=True)
     execution.report_status, execution.report_error = 'running', None
+    # A previous failed or invalid analysis must not stay visible while the new one runs.
+    if execution.ai_analysis is not None and execution.ai_analysis.analysis_status in ('failed', 'invalid'):
+        execution.ai_analysis = None
+        _remove_analysis_markdown(execution)
     await persist_execution(execution)
     _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
     return execution

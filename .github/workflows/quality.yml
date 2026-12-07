@@ -166,6 +166,8 @@ jobs:
           max_threads: 5
           max_duration_seconds: 60
           require_script_approval: true
+          auto_approve_tools:
+            - execute_test
           POLICY
           chmod 0644 /tmp/jmeter-smoke/policy.yaml
           chmod 0755 /tmp/jmeter-smoke /tmp/jmeter-smoke/test_plans

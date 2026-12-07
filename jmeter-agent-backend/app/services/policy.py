@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -28,19 +28,19 @@ class PolicyConfig(BaseModel):
     denied_hosts: list[str] = Field(default_factory=lambda: ["prod.*", "*.prod.*"])
     max_threads: int = Field(default=500, ge=1)
     max_duration_seconds: int = Field(default=3600, ge=1)
-    auto_approve_tools: list[str] = Field(
-        default_factory=lambda: [
-            "execute_test",
-            "start_capacity_search",
-            "update_jmx",
-            "trial_run_plan",
-            "run_llm_benchmark",
-            "run_mcp_benchmark",
-        ]
-    )
+    # Opt-in. Omitting the key, leaving it null, or setting [] auto-approves no tool.
+    # A name is eligible for auto_approve only when it is written in the file.
+    auto_approve_tools: list[str] = Field(default_factory=list)
     allowed_api_key_envs: list[str] = Field(default_factory=list)
     require_script_approval: bool = True
     ticket_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
+
+    @field_validator("auto_approve_tools", mode="before")
+    @classmethod
+    def _blank_auto_approve_means_none(cls, value):
+        if value is None:
+            return []
+        return value
 
 
 @dataclass
@@ -55,6 +55,8 @@ class _PlanContext:
     is_production_env: bool = False
     env_name: str | None = None
     api_key_env: str | None = None
+    # Hosts named in the plan file before the active environment rewrites them.
+    source_hosts: list[str] = field(default_factory=list)
 
 
 def _normalize_host(raw: str) -> str | None:
@@ -372,6 +374,18 @@ def _inspect_plan_context(
             raw_content = None
 
         if raw_content is not None:
+            # Keep the hosts the file actually names. apply() below may replace them
+            # with the active environment, and that must not hide a denied host.
+            try:
+                source_hosts, source_unresolved = _extract_jmx_hosts(ET.fromstring(raw_content))
+            except ET.ParseError:
+                source_hosts, source_unresolved = [], True
+            for host in source_hosts:
+                if host not in ctx.source_hosts:
+                    ctx.source_hosts.append(host)
+            if source_unresolved:
+                ctx.has_unresolved_host = True
+
             effective_content = raw_content
             if active_env is not None:
                 other_urls = [
@@ -546,8 +560,14 @@ class PolicyEvaluator:
 
         ctx = _inspect_plan_context(tool_name, arguments, details)
 
-        # 2. Denied host blacklist (highest priority deny)
-        for host in ctx.hosts:
+        # 2. Denied host blacklist (highest priority deny).
+        # Check the plan's own hosts and the hosts traffic will actually use after an
+        # environment rewrite. A rewrite to an allowed host must not bypass denied_hosts.
+        seen_hosts: set[str] = set()
+        for host in (*ctx.source_hosts, *ctx.hosts):
+            if host in seen_hosts:
+                continue
+            seen_hosts.add(host)
             if _matches_patterns(host, self.config.denied_hosts):
                 return PolicyDecision(
                     action="deny",

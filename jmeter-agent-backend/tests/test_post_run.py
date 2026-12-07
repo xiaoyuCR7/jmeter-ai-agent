@@ -255,6 +255,29 @@ def stored_run(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reanalysis_drops_a_stale_failed_analysis(stored_run, monkeypatch, tmp_path):
+    stored_run.held['run'].ai_analysis = ReportAnalysis(
+        analysis_status='failed', overall_assessment='AI analysis failed: quota', conclusion='AI analysis did not finish')
+    stored_run.held['run'].report_dir = str(tmp_path)
+    (tmp_path / 'ai_analysis.md').write_text('**Analysis status**: failed\n', encoding='utf-8')
+
+    async def analyze(execution, ai_model, lang=None):
+        assert execution.ai_analysis is None
+        execution.ai_analysis = ReportAnalysis(overall_assessment='new', conclusion='done')
+    monkeypatch.setattr(post_run, '_write_analysis', analyze)
+    started = await post_run.start_reanalysis('run', 'model-b')
+    assert started.report_status == 'running'
+    assert started.ai_analysis is None
+    assert stored_run.saved[0].ai_analysis is None
+    assert not (tmp_path / 'ai_analysis.md').exists()
+    await post_run._reanalyses['run']
+    final = stored_run.held['run']
+    assert final.report_status == 'completed'
+    assert final.ai_analysis.analysis_status == 'completed'
+    assert final.ai_analysis.overall_assessment == 'new'
+
+
+@pytest.mark.asyncio
 async def test_an_analysis_can_be_written_again(stored_run, monkeypatch):
     async def analyze(execution, ai_model, lang=None):
         execution.ai_analysis = ReportAnalysis(overall_assessment=f'by {ai_model}', conclusion='done')

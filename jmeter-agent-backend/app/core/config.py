@@ -280,7 +280,9 @@ def save_user_model_configs(configs: List[Dict[str, Any]]):
     """
     import tempfile
     path = settings.AI_MODELS_CONFIG_FILE
-    descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path) or '.', prefix='.ai_models_')
+    directory = os.path.dirname(path) or '.'
+    os.makedirs(directory, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix='.ai_models_')
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8') as f:
             json.dump(configs, f, ensure_ascii=False, indent=2)

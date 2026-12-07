@@ -14,7 +14,7 @@ from app.models.schemas import (
     TestPlanInfo,
 )
 from app.services.jmeter.jmx_generator import JMXGenerator
-from app.services.policy import load_policy
+from app.services.policy import PolicyConfig, load_policy
 from app.services.storage import store
 
 
@@ -126,6 +126,131 @@ require_script_approval: true
     )
     assert decision.action == "require_approval"
     assert decision.matched_rule == "unapproved_script"
+
+
+def test_omitted_and_empty_auto_approve_tools_approve_no_tool(tmp_path):
+    """Omitting the key, a null value, and [] all mean no tool is auto-approved."""
+    omitted = tmp_path / "omitted.yaml"
+    omitted.write_text(
+        "allowed_hosts:\n  - '*'\nmax_threads: 100\nmax_duration_seconds: 600\n",
+        encoding="utf-8",
+    )
+    omitted_decision = load_policy(str(omitted)).evaluate(
+        "execute_test",
+        {"target_url": "https://staging.example.com", "threads": 1, "duration": 10},
+    )
+    assert omitted_decision.action == "require_approval"
+    assert omitted_decision.matched_rule == "tool_not_auto_approved"
+    assert PolicyConfig().auto_approve_tools == []
+
+    blank = tmp_path / "blank.yaml"
+    blank.write_text("allowed_hosts:\n  - '*'\nauto_approve_tools:\n", encoding="utf-8")
+    blank_evaluator = load_policy(str(blank))
+    assert blank_evaluator.config is not None
+    assert blank_evaluator.config.auto_approve_tools == []
+    blank_decision = blank_evaluator.evaluate(
+        "trial_run_plan",
+        {"target_url": "https://staging.example.com", "threads": 1, "duration": 10},
+    )
+    assert blank_decision.action == "require_approval"
+    assert blank_decision.matched_rule == "tool_not_auto_approved"
+
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("allowed_hosts:\n  - '*'\nauto_approve_tools: []\n", encoding="utf-8")
+    empty_decision = load_policy(str(empty)).evaluate(
+        "execute_test",
+        {"target_url": "https://staging.example.com", "threads": 1, "duration": 10},
+    )
+    assert empty_decision.action == "require_approval"
+    assert empty_decision.matched_rule == "tool_not_auto_approved"
+
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(
+        "allowed_hosts:\n  - '*'\nauto_approve_tools:\n  - execute_test\n",
+        encoding="utf-8",
+    )
+    explicit_decision = load_policy(str(explicit)).evaluate(
+        "execute_test",
+        {"target_url": "https://staging.example.com", "threads": 1, "duration": 10},
+    )
+    assert explicit_decision.action == "auto_approve"
+
+
+def test_environment_rewrite_cannot_hide_a_denied_host(tmp_path, monkeypatch):
+    """A plan that names a denied host stays denied when the active environment rewrites that host."""
+    plans_dir = tmp_path / "test_plans"
+    monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", str(plans_dir))
+    policy_path = _write_policy(tmp_path, """
+allowed_hosts:
+  - "jsonplaceholder.typicode.com"
+  - "staging.example.com"
+denied_hosts:
+  - "prod.*"
+max_threads: 500
+max_duration_seconds: 3600
+auto_approve_tools:
+  - execute_test
+require_script_approval: true
+""")
+    evaluator = load_policy(policy_path)
+    now = datetime.now(timezone.utc)
+    project_id = "proj_rewrite_deny"
+    plan_id = "plan_rewrite_deny"
+    jmx = _write_real_jmx(plans_dir / project_id, "prod.jmx", "https://prod.example.com", users=10, duration=30)
+    store.projects[project_id] = ProjectInfo(
+        id=project_id,
+        name="Rewrite",
+        environments=ProjectEnvironments(
+            active_id="env_staging",
+            environments=[
+                EnvironmentConfig(
+                    id="env_staging",
+                    name="Staging",
+                    base_url="https://jsonplaceholder.typicode.com",
+                    kind="testing",
+                )
+            ],
+        ),
+        created_at=now,
+        updated_at=now,
+    )
+    store.test_plans[plan_id] = TestPlanInfo(
+        id=plan_id,
+        project_id=project_id,
+        name="Prod plan",
+        jmx_path=str(jmx),
+        test_config=LoadConfig(test_type="baseline"),
+        endpoints_count=1,
+        created_at=now,
+        updated_at=now,
+    )
+    allowed_id = "plan_rewrite_allowed"
+    allowed_jmx = _write_real_jmx(
+        plans_dir / project_id, "other.jmx", "https://api.example.com", users=10, duration=30,
+    )
+    store.test_plans[allowed_id] = TestPlanInfo(
+        id=allowed_id,
+        project_id=project_id,
+        name="Other plan",
+        jmx_path=str(allowed_jmx),
+        test_config=LoadConfig(test_type="baseline"),
+        endpoints_count=1,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        denied = evaluator.evaluate("execute_test", {"jmx_path": str(jmx), "plan_id": plan_id})
+        assert denied.action == "deny", denied.reason
+        assert denied.matched_rule == "denied_host"
+        assert "prod.example.com" in denied.reason
+
+        # A host that is not denied may still be rewritten onto an allowed environment host.
+        allowed = evaluator.evaluate("execute_test", {"jmx_path": str(allowed_jmx), "plan_id": allowed_id})
+        assert allowed.action == "auto_approve", allowed.reason
+    finally:
+        store.projects.pop(project_id, None)
+        store.test_plans.pop(plan_id, None)
+        store.test_plans.pop(allowed_id, None)
 
 
 def test_fail_closed_on_missing_or_corrupt_policy_file(tmp_path):

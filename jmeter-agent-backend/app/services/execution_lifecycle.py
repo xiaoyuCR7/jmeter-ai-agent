@@ -787,10 +787,24 @@ class ExecutionLifecycle:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
                     except ET.ParseError:
                         snap_hosts = []
-                    for host in snap_hosts:
-                        if _matches_patterns(host, evaluator.config.denied_hosts):
-                            policy_denial = f"Target host '{host}' matches denied_hosts policy"
-                            break
+                    # The snapshot is the rewritten copy. Also check the saved plan so an
+                    # environment rewrite cannot launch a host that denied_hosts still names.
+                    source_hosts: list[str] = []
+                    source_path = execution.source_jmx_path
+                    if source_path and os.path.isfile(source_path):
+                        try:
+                            source_hosts, _ = _extract_jmx_hosts(ET.fromstring(Path(source_path).read_bytes()))
+                        except ET.ParseError:
+                            policy_denial = 'Source test plan could not be parsed for denied_hosts verification'
+                    if policy_denial is None:
+                        seen_hosts: set[str] = set()
+                        for host in (*source_hosts, *snap_hosts):
+                            if host in seen_hosts:
+                                continue
+                            seen_hosts.add(host)
+                            if _matches_patterns(host, evaluator.config.denied_hosts):
+                                policy_denial = f"Target host '{host}' matches denied_hosts policy"
+                                break
                 if policy_denial is not None:
                     if not is_native_engine and execution.jmx_path:
                         try:

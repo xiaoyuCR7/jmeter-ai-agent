@@ -794,6 +794,47 @@ async def test_execution_lifecycle_blocks_denied_host_at_launch_after_queue_wait
 
 
 @pytest.mark.asyncio
+async def test_launch_still_denies_a_host_the_environment_rewrote_away(tmp_path, monkeypatch):
+    """The snapshot may already point at an allowed host; the saved plan's denied host still blocks launch."""
+    import hashlib
+    from unittest.mock import AsyncMock
+    from app.services import execution_lifecycle as el_mod
+
+    _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    jmx_file.write_text(MINIMAL_JMX.replace("staging.example.com", "prod.example.com"), encoding="utf-8")
+    policy_path = _write_policy(
+        tmp_path, max_threads=100, denied_hosts=["prod.*"], allowed_hosts=["jsonplaceholder.typicode.com"],
+    )
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+
+    run_dir = Path(settings.REPORTS_DIR) / "exec_rewrite_deny"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    snap = run_dir / "snapshot.jmx"
+    snap.write_text(MINIMAL_JMX.replace("staging.example.com", "jsonplaceholder.typicode.com"), encoding="utf-8")
+    snap_sha = hashlib.sha256(snap.read_bytes()).hexdigest()
+    execution = TestExecutionInfo(
+        id="exec_rewrite_deny",
+        project_id=plan.project_id,
+        test_plan_id=plan.id,
+        status=TestExecutionStatus.PENDING,
+        jmx_path=str(snap),
+        source_jmx_path=str(jmx_file),
+        source_sha256=snap_sha,
+        report_dir=str(run_dir),
+        log_path=str(run_dir / "jmeter.log"),
+    )
+    fake_executor = SimpleNamespace(execute=AsyncMock())
+    monkeypatch.setattr(el_mod, "persist_execution", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "_persist_owned_state", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "emit", AsyncMock())
+    monkeypatch.setitem(store.executions, execution.id, execution)
+    with pytest.raises(ValueError, match="prod.example.com"):
+        await execution_lifecycle.run(execution.id, wait_for_resources=False, executor=fake_executor)
+    fake_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_launch_gate_fails_closed_when_policy_file_is_invalid(tmp_path, monkeypatch):
     import hashlib
     from types import SimpleNamespace
