@@ -558,9 +558,6 @@ class FactValidator:
         for span in spans:
             claim = span.claim
             actual = self._get_fact_value(fact, claim.metric_name)
-            if actual is None:
-                missing_fields.append(claim.metric_name)
-                continue
 
             before, clause = self._clause(analysis_text, span)
             clause_start = span.start - len(before)
@@ -612,19 +609,25 @@ class FactValidator:
                         comparison_subject = after_subj
                         strict_comparison = True
 
+            if comparison_subject is None and actual is None:
+                missing_fields.append(claim.metric_name)
+                continue
+
+            actual_list = [actual] if actual is not None else []
             if label is not None and listed:
                 scope = label
-                known = [*self._label_values(fact, label, claim.metric_name), actual,
+                known = [*self._label_values(fact, label, claim.metric_name), *actual_list,
                          *self._also_measured(fact, claim.metric_name)]
             elif label is not None:
                 scope, known = label, self._label_values(fact, label, claim.metric_name)
                 if not known and comparison_subject is None:
                     continue
             elif explicit_overall:
-                scope, known = "overall", [actual, *self._overall_values(fact, claim.metric_name)]
+                scope, known = "overall", [*actual_list, *self._overall_values(fact, claim.metric_name)]
             else:
-                unbound += 1
-                scope, known = "", [actual, *self._also_measured(fact, claim.metric_name)]
+                if comparison_subject is None:
+                    unbound += 1
+                scope, known = "", [*actual_list, *self._also_measured(fact, claim.metric_name)]
 
             if comparison_subject is not None:
                 comp_vals = _comparison_candidates(comparison_subject, claim.metric_name, label, explicit_overall)
