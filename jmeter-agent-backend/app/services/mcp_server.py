@@ -208,37 +208,35 @@ class MCPServer:
         if body is None:
             return error
         if "id" not in body:
+            # Notifications cannot invoke tools or create request responses.
             if body["method"] == "notifications/cancelled":
-                req_id = body.get("params", {}).get("requestId")
-                if type(req_id) in (str, int):
-                    task = self._http_requests.get((http_session, req_id))
-                    if task:
-                        task.cancel()
+                request_id = body.get("params", {}).get("requestId")
+                task = self._http_requests.get((http_session, request_id)) if type(request_id) in (str, int) else None
+                if task:
+                    task.cancel()
             return None
-
-        req_id = body["id"]
-        method = body["method"]
-        params = body.get("params", {})
-        key = (http_session, req_id)
+        key = (http_session, body["id"])
+        if key in self._http_requests:
+            return self._error_response(body["id"], -32600, "Request ID already in progress")
+        task = asyncio.create_task(self._execute_request(body))
+        self._http_requests[key] = task
+        task.add_done_callback(lambda finished: self._http_requests.pop(key, None))
         try:
-            task = asyncio.create_task(self._dispatch(method, params))
-            self._http_requests[key] = task
-            try:
-                result = await asyncio.wait_for(task, timeout=self.REQUEST_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                return self._error_response(req_id, -32001, "Request cancelled")
-            except asyncio.TimeoutError:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                return self._error_response(req_id, -32000, f"Request timed out after {self.REQUEST_TIMEOUT_SECONDS}s")
-            finally:
-                if self._http_requests.get(key) is task:
-                    self._http_requests.pop(key, None)
+            return await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise  # the caller left; awaiting the task has already cancelled it
+            return self._error_response(body["id"], -32800, "Request cancelled")
+
+    async def _execute_request(self, body: dict) -> dict:
+        req_id, method = body["id"], body["method"]
+        try:
+            result = await self._dispatch(method, body.get("params", {}), req_id)
             return self._success_response(req_id, result)
         except MCPError as e:
             return self._error_response(req_id, e.code, e.message)
-        except Exception as e:
-            logger.error("MCP error handling %s: %s", method, e, exc_info=True)
+        except Exception:
+            logger.exception("MCP dispatch error: %s", method)
             return self._error_response(req_id, -32603, "Internal error")
 
     def create_session(self) -> MCPSession:
@@ -311,38 +309,24 @@ class MCPServer:
 
         async def run():
             try:
-                result = await asyncio.wait_for(
-                    self._dispatch(method, body.get("params", {})),
-                    timeout=self.REQUEST_TIMEOUT_SECONDS,
-                )
-                if method == "initialize":
-                    session.phase = "initialized"
-                response = self._success_response(req_id, result)
-            except asyncio.CancelledError:
-                if method == "initialize":
-                    session.phase = "new"
-                response = self._error_response(req_id, -32001, "Request cancelled")
-            except asyncio.TimeoutError:
-                if method == "initialize":
-                    session.phase = "new"
-                response = self._error_response(req_id, -32000, f"Request timed out after {self.REQUEST_TIMEOUT_SECONDS}s")
-            except MCPError as e:
-                if method == "initialize":
-                    session.phase = "new"
-                response = self._error_response(req_id, e.code, e.message)
-            except Exception as e:
-                if method == "initialize":
-                    session.phase = "new"
-                logger.error("MCP error handling %s: %s", method, e, exc_info=True)
-                response = self._error_response(req_id, -32603, "Internal error")
+                try:
+                    result = await asyncio.wait_for(self._execute_request(body), self.REQUEST_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
+                    result = self._error_response(req_id, -32000, "Request timed out")
+                if not session.closed:
+                    session.queue.put_nowait(result)
+                    if method == "initialize":
+                        session.phase = "initialized" if "result" in result else "new"
             finally:
                 session.pending.pop(req_id, None)
-            if not session.closed:
-                session.queue.put_nowait(response)
 
-        session.pending[req_id] = asyncio.create_task(run())
+        task = asyncio.create_task(run())
+        session.pending[req_id] = task
+        # A task cancelled before its coroutine starts never enters run's finally.
+        task.add_done_callback(lambda finished: session.pending.pop(req_id, None))
 
-    async def _dispatch(self, method: str, params: dict) -> Any:
+    async def _dispatch(self, method: str, params: dict, req_id: str) -> Any:
+        """Route JSON-RPC method to handler."""
         handlers = {
             "initialize": self._handle_initialize,
             "ping": self._handle_ping,

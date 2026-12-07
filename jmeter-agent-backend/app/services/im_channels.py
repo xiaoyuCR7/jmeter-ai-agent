@@ -50,7 +50,10 @@ def _strip_url_secrets(text: str) -> str:
 
     def _repl(match: re.Match[str]) -> str:
         raw = match.group(0)
-        parts = urlsplit(raw)
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return "[redacted-url]"
         if not parts.scheme or not parts.hostname:
             return "[redacted-url]"
         host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
@@ -183,8 +186,14 @@ def _extract_suspect_commits(payload: dict[str, Any]) -> list[str]:
         if len(lines) >= 3:
             break
         if isinstance(item, dict):
-            sha = sanitize_im_text(item.get("sha") or item.get("commit") or "", limit=12)[:8]
-            title = sanitize_im_text(item.get("title") or item.get("subject") or item.get("message") or "", limit=100)
+            sha = sanitize_im_text(
+                item.get("git_sha") or item.get("sha") or item.get("commit") or "",
+                limit=12,
+            )[:8]
+            title = sanitize_im_text(
+                item.get("commit_message") or item.get("title") or item.get("subject") or item.get("message") or "",
+                limit=100,
+            )
             entry = f"`{sha}` {title}".strip() if sha else title
         else:
             entry = sanitize_im_text(item, limit=110)
@@ -228,6 +237,8 @@ class IMChannelAdapter(Protocol):
     def build_body(self, event: str, payload: dict[str, Any]) -> dict[str, Any]: ...
 
     def check_response(self, status_code: int, body_text: str) -> tuple[bool, str]: ...
+
+    def is_retryable_response(self, status_code: int, body_text: str) -> bool: ...
 
 
 class SlackWebhookAdapter:
@@ -324,6 +335,9 @@ class SlackWebhookAdapter:
                 return False, f"slack error: {err}"
         return True, ""
 
+    def is_retryable_response(self, status_code: int, body_text: str) -> bool:
+        return status_code in (408, 429) or status_code >= 500
+
 
 class FeishuWebhookAdapter:
     """Feishu/Lark custom bot adapter rendering Interactive Cards with official HMAC-SHA256 signing."""
@@ -404,17 +418,36 @@ class FeishuWebhookAdapter:
         try:
             parsed = json.loads(stripped)
         except ValueError:
-            return True, ""
-        if isinstance(parsed, dict):
-            code = parsed.get("code")
-            if code is not None and code != 0:
-                msg = sanitize_im_text(parsed.get("msg") or parsed.get("message") or "", limit=120)
-                return False, f"feishu code={code}: {msg}"
-            sc = parsed.get("StatusCode")
-            if sc is not None and sc != 0:
-                msg = sanitize_im_text(parsed.get("StatusMessage") or "", limit=120)
-                return False, f"feishu StatusCode={sc}: {msg}"
+            return False, "feishu malformed or truncated JSON response"
+        if not isinstance(parsed, dict):
+            return False, "feishu unexpected non-object JSON response"
+        code = parsed.get("code")
+        if code is not None and code != 0:
+            msg = sanitize_im_text(parsed.get("msg") or parsed.get("message") or "", limit=120)
+            return False, f"feishu code={code}: {msg}"
+        sc = parsed.get("StatusCode")
+        if sc is not None and sc != 0:
+            msg = sanitize_im_text(parsed.get("StatusMessage") or "", limit=120)
+            return False, f"feishu StatusCode={sc}: {msg}"
         return True, ""
+
+    def is_retryable_response(self, status_code: int, body_text: str) -> bool:
+        if status_code in (408, 429) or status_code >= 500:
+            return True
+        if 200 <= status_code < 300:
+            stripped = (body_text or "").strip()
+            if not stripped:
+                return False
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return False
+            if isinstance(parsed, dict):
+                for key in ("code", "StatusCode"):
+                    val = parsed.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val in FEISHU_RETRYABLE_CODES:
+                        return True
+        return False
 
 
 _ALL_ADAPTERS: tuple[IMChannelAdapter, ...] = (

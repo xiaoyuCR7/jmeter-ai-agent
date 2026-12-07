@@ -42,8 +42,9 @@ auto_approve_tools:
   # - create_watch_goal
   # - update_watch_goal_status
 
-# Opt-in env var allowlist for api_key_env credential injection in LLM/MCP benchmarks.
-# Default is empty (fail-closed): api_key_env is rejected unless explicitly listed here.
+# Opt-in env var allowlist for api_key_env credential injection in LLM/MCP operations.
+# Default is empty: inspect_mcp_server rejects unlisted names; run_llm_benchmark and
+# run_mcp_benchmark require an approval ticket for unlisted names unless listed here.
 # allowed_api_key_envs:
 #   - "BENCH_LLM_API_KEY"
 #   - "BENCH_MCP_TOKEN"
