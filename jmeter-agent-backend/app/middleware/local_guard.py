@@ -21,7 +21,8 @@ _HEADLESS_READONLY_APPROVAL_PATHS = {'/api/v1/approvals', '/api/v1/confirmations
 _HEADLESS_APPROVAL_PATH = re.compile(r'^/api/v1/(?:approvals|confirmations)(/|$)')
 _HEADLESS_READONLY_PR_COMMENT_PATH = re.compile(r'^/api/v1/executions/[^/]+/pr-comment/?$')
 _HEADLESS_READONLY_GOALS_PATH = re.compile(r'^/api/v1/goals(?:/[^/]+(?:/runs)?)?/?$')
-_HEADLESS_READONLY_CONSOLE_PATH = re.compile(r'^/api/v1/console/(?:overview|executions/[^/]+)/?$')
+_HEADLESS_READONLY_CONSOLE_PATH = re.compile(r'^/api/v1/console/(?:overview|executions/[^/]+|experiences)/?$')
+_HEADLESS_READONLY_MEMORY_PATH = re.compile(r'^/api/v1/(?:executions/[^/]+/memory|memory/overview)/?$')
 _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 # The rendered dashboard: metrics and labels only, reached by run ID. Its sandbox gives it an opaque
 # origin, so the browser leaves the same-site cookie off the page's own scripts and styles.
@@ -127,6 +128,9 @@ class LocalAccessMiddleware:
                     is_readonly_console = (
                         is_http_get and bool(_HEADLESS_READONLY_CONSOLE_PATH.match(path))
                     )
+                    is_readonly_memory = (
+                        is_http_get and bool(_HEADLESS_READONLY_MEMORY_PATH.match(path))
+                    )
                     if is_mcp_route:
                         if not local_access.is_mcp_authorized(scope):
                             return await _deny(
@@ -134,7 +138,7 @@ class LocalAccessMiddleware:
                                 'MCP token required for MCP endpoints',
                                 code='privileged_token_required',
                             )
-                    elif not (is_readonly_approval_list or is_readonly_pr_comment or is_readonly_goals or is_readonly_console):
+                    elif not (is_readonly_approval_list or is_readonly_pr_comment or is_readonly_goals or is_readonly_console or is_readonly_memory):
                         is_approval_route = bool(_HEADLESS_APPROVAL_PATH.match(path))
                         if is_approval_route:
                             if not local_access.is_approval_authorized(scope):

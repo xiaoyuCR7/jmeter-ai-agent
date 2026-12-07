@@ -8,6 +8,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from app.models.schemas import FactSheet
 from app.services.ai.memory import fact_ledger, hypothesis_ledger
@@ -32,7 +33,7 @@ class Recall:
 
 
 def run_context(execution) -> dict:
-    """Project, environment and the load the run really had: thread groups of the JMX it ran."""
+    """Project, environment, engine and the load the run really had: thread groups of the JMX it ran."""
     from app.services.jmeter import jmx_lint
     snapshot = getattr(execution, 'context_snapshot', None) or {}
     config = snapshot.get('test_config') or {}
@@ -42,13 +43,57 @@ def run_context(execution) -> dict:
         groups = []
     threads = sum(group['threads'] for group in groups) or config.get('concurrent_users') or 0
     duration = max((group['duration_seconds'] for group in groups), default=0) or config.get('duration_seconds') or 0
-    return {'project_id': snapshot.get('project_id') or getattr(execution, 'project_id', '') or '',
-            'environment_fingerprint': snapshot.get('environment_fingerprint') or '',
-            'load': {'threads': threads, 'duration_seconds': duration, 'think_time_ms': config.get('think_time_ms')}}
+    engine = str(snapshot.get('engine') or getattr(execution, 'engine', '') or '').strip()
+    return {
+        'project_id': snapshot.get('project_id') or getattr(execution, 'project_id', '') or '',
+        'environment_fingerprint': snapshot.get('environment_fingerprint') or '',
+        'engine': engine,
+        'load': {'threads': threads, 'duration_seconds': duration, 'think_time_ms': config.get('think_time_ms')},
+    }
+
+
+def _streaming_values(fact: FactSheet) -> list[float]:
+    sm = getattr(fact, 'streaming_metrics', None)
+    if sm is None:
+        return []
+    raw = [
+        sm.ttft_avg_ms,
+        *(sm.ttft_percentiles or {}).values(),
+        sm.tpot_avg_ms,
+        sm.tpot_p95_ms,
+        sm.tokens_per_sec,
+        sm.stream_interruption_rate,
+    ]
+    return [float(v) for v in raw if isinstance(v, (int, float))]
+
+
+def _streaming_suffix(fact: FactSheet) -> str:
+    sm = getattr(fact, 'streaming_metrics', None)
+    if sm is None:
+        return ''
+    parts = []
+    ttft_p95 = (sm.ttft_percentiles or {}).get('p95')
+    if ttft_p95 is not None:
+        parts.append(f"TTFT_P95={ttft_p95}ms")
+    elif sm.ttft_avg_ms is not None:
+        parts.append(f"TTFT_Avg={sm.ttft_avg_ms}ms")
+    if sm.tpot_avg_ms is not None:
+        parts.append(f"TPOT={sm.tpot_avg_ms}ms/tok")
+    if sm.tokens_per_sec is not None:
+        parts.append(f"Tokens/s={sm.tokens_per_sec}")
+    if sm.stream_interruption_rate is not None:
+        parts.append(f"断流率={sm.stream_interruption_rate}%")
+    return (', ' + ', '.join(parts)) if parts else ''
 
 
 def _totals(fact: FactSheet) -> list[float]:
-    return [fact.throughput, fact.avg_response_time, fact.error_rate, *fact.percentiles.values()]
+    return [
+        fact.throughput,
+        fact.avg_response_time,
+        fact.error_rate,
+        *fact.percentiles.values(),
+        *_streaming_values(fact),
+    ]
 
 
 def fact_values(facts: list[FactSheet]) -> list[float]:
@@ -56,7 +101,7 @@ def fact_values(facts: list[FactSheet]) -> list[float]:
     return [float(value) for value in values if isinstance(value, (int, float))]
 
 
-async def recent_facts(module: str, version: str, scope, execution_id: str, **read_options) -> list[FactSheet]:
+async def recent_facts(module: str, version: Optional[str], scope, execution_id: str, **read_options) -> list[FactSheet]:
     """Earlier runs of the same plan under the same configuration."""
     if not scope:
         return []
@@ -69,9 +114,11 @@ def format_recent_facts(facts: list[FactSheet]) -> str:
         return ''
     lines = [f'## 这个计划最近的运行（同样配置，程序记录的实测值，共 {len(facts)} 条）']
     for fact in facts[:MAX_RECENT_RUNS]:
-        lines.append(f"- [{fact.execution_id[:8]}] {fact.test_type}: TPS={fact.throughput}, "
-                     f"平均={fact.avg_response_time}ms, P95={fact.percentiles.get('p95', 'N/A')}ms, "
-                     f"P99={fact.percentiles.get('p99', 'N/A')}ms, 错误率={fact.error_rate}%")
+        lines.append(
+            f"- [{fact.execution_id[:8]}] {fact.test_type}: TPS={fact.throughput}, "
+            f"平均={fact.avg_response_time}ms, P95={fact.percentiles.get('p95', 'N/A')}ms, "
+            f"P99={fact.percentiles.get('p99', 'N/A')}ms, 错误率={fact.error_rate}%{_streaming_suffix(fact)}"
+        )
     return '\n'.join(lines)
 
 
@@ -105,8 +152,10 @@ def format_other_loads(facts: list[FactSheet], load: dict) -> str:
         return ''
     lines = [f'## 这个计划在其它负载下的运行（同一环境；本次 {_load_text(load)}，看负载变化时用）']
     for fact in facts:
-        lines.append(f"- [{fact.execution_id[:8]}] {_load_text(fact.load)}：TPS={fact.throughput}, "
-                     f"P95={fact.percentiles.get('p95', 'N/A')}ms, 错误率={fact.error_rate}%")
+        lines.append(
+            f"- [{fact.execution_id[:8]}] {_load_text(fact.load)}：TPS={fact.throughput}, "
+            f"P95={fact.percentiles.get('p95', 'N/A')}ms, 错误率={fact.error_rate}%{_streaming_suffix(fact)}"
+        )
     return '\n'.join(lines)
 
 
@@ -142,16 +191,30 @@ def relevant_hypotheses(hypotheses: list, plan_id: str, labels: set[str], execut
             + by_status.get('refuted', [])[:MAX_DECIDED_HYPOTHESES])
 
 
-async def recall(execution) -> Recall:
+def _symptom_query_from_execution(execution) -> str:
+    summary = getattr(execution, 'summary', None)
+    errors = getattr(summary, 'error_details', None) or []
+    snippets: list[str] = []
+    for err in errors[:5]:
+        etype = getattr(err, 'error_type', None) or (err.get('error_type') if isinstance(err, dict) else '')
+        if etype:
+            snippets.append(str(etype))
+        samples = getattr(err, 'sample_messages', None) or (err.get('sample_messages') if isinstance(err, dict) else [])
+        if samples:
+            snippets.append(str(samples[0])[:120])
+    return ' '.join(snippets)[:300]
+
+
+async def recall(execution, *, query: str = '') -> Recall:
     """Everything remembered that bears on this run, each part on its own so one failure costs only that part."""
     try:
-        return await _recall(execution)
+        return await _recall(execution, query=query)
     except Exception as error:  # Memory is a help to a report, never a reason it is missing.
         logger.warning('Nothing recalled for %s: %s', getattr(execution, 'id', '?'), error)
         return Recall()
 
 
-async def _recall(execution) -> Recall:
+async def _recall(execution, *, query: str = '') -> Recall:
     from app.services.ai.memory import experience
     from app.services.ai.memory.hypothesis_ledger import HypothesisLedger
     from app.services.ai.memory.provenance import snapshot_scope
@@ -160,10 +223,10 @@ async def _recall(execution) -> Recall:
     project_id, load = context['project_id'], context['load']
     labels = set(getattr(execution.summary, 'per_label', None) or {})
     plan_id = execution.test_plan_id
-    parts, numbers, counts, cited = [], [], {}, []
+    parts, numbers, counts, exp_ids = [], [], {}, []
 
     try:
-        same = await recent_facts(plan_id, 'unknown', snapshot_scope(execution.context_snapshot), execution.id)
+        same = await recent_facts(plan_id, None, snapshot_scope(execution.context_snapshot), execution.id)
         counts['same_config'] = len(same)
         parts.append(format_recent_facts(same))
         numbers += fact_values(same)
@@ -205,14 +268,18 @@ async def _recall(execution) -> Recall:
         logger.warning('Hypotheses unavailable for %s: %s', execution.id, error)
 
     try:
-        lessons = await asyncio.to_thread(experience.relevant, project_id, labels) if project_id else []
+        effective_query = (query or '').strip() or _symptom_query_from_execution(execution)
+        lessons = (
+            await asyncio.to_thread(experience.relevant, project_id, labels, effective_query)
+            if project_id else []
+        )
         counts['experiences'] = len(lessons)
-        cited = [doc.id for doc in lessons]
+        exp_ids = [doc.id for doc in lessons]
         parts.append(experience.format_for_prompt(lessons))
-        if lessons:
-            await asyncio.to_thread(experience.cite, lessons)
+        # Citations are recorded only after a report actually completes and references a lesson,
+        # or via explicit useful feedback — never merely for injecting into a prompt.
     except Exception as error:
         logger.warning('Lessons unavailable for %s: %s', execution.id, error)
 
     text = '\n\n'.join(part.strip('\n') for part in parts if part)
-    return Recall(text='\n\n' + text if text else '', numbers=numbers, counts=counts, experience_ids=cited)
+    return Recall(text='\n\n' + text if text else '', numbers=numbers, counts=counts, experience_ids=exp_ids)

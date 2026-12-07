@@ -45,7 +45,7 @@ REPORT_SCHEMA = {
                 'category': {'type': 'string', 'enum': ['bottleneck', 'root_cause', 'recommendation', 'risk']},
                 'testable_prediction': _TEXT, 'replaces': _TEXT,
                 'prediction': {'type': 'object', 'properties': {
-                    'metric': {'type': 'string', 'enum': ['p95', 'p99', 'avg', 'error_rate', 'throughput']},
+                    'metric': {'type': 'string', 'enum': ['p95', 'p99', 'avg', 'error_rate', 'throughput', 'ttft_p95', 'ttft_p99', 'ttft_avg', 'tpot_avg', 'tokens_per_sec', 'stream_interruption_rate']},
                     'label': _TEXT, 'change': {'type': 'string', 'enum': ['decrease', 'increase', 'below', 'above']},
                     'value': {'type': 'number'}, 'threads': {'type': 'integer'}, 'after': _TEXT}}}}},
         'conclusion': _TEXT,
@@ -100,6 +100,21 @@ def build_analysis_prompt(summary_data: dict, test_config: dict, test_type: str,
         'timeline_sampled': len(timeline) < len(segments),
         'errors': error_data, 'error_types_total': len(errors),
     }
+    raw_sm = summary_data.get('streaming_metrics')
+    if isinstance(raw_sm, dict) and raw_sm:
+        sm_pcts = raw_sm.get('ttft_percentiles') or {}
+        data['streaming_metrics'] = {
+            'kind': str(raw_sm.get('kind') or '')[:40],
+            'ttft_avg_ms': finite(raw_sm.get('ttft_avg_ms')),
+            'ttft_p50_ms': finite(sm_pcts.get('p50')),
+            'ttft_p95_ms': finite(sm_pcts.get('p95')),
+            'ttft_p99_ms': finite(sm_pcts.get('p99')),
+            'tpot_avg_ms': finite(raw_sm.get('tpot_avg_ms')),
+            'tpot_p95_ms': finite(raw_sm.get('tpot_p95_ms')),
+            'tokens_per_sec': finite(raw_sm.get('tokens_per_sec')),
+            'total_output_tokens': finite(raw_sm.get('total_output_tokens')),
+            'stream_interruption_rate': finite(raw_sm.get('stream_interruption_rate')),
+        }
     intro = ('Analyze the JSON data below and write the report in English. ' if lang == 'en' else '请基于以下 JSON 数据用中文分析。')
     return (intro + 'null 表示未知；抽样时间段不代表完整时间线。'
             '只引用已提供指标；根因、容量与资源瓶颈必须区分假设和实测，缺证据时说明需补采的数据。\n'
@@ -113,7 +128,7 @@ def build_analysis_prompt(summary_data: dict, test_config: dict, test_type: str,
             'limitations（字符串列表，最多 3 条，这次分析缺什么证据，其它字段不再提），'
             'hypotheses（对象列表，最多 3 条，每条 {"statement":"假设内容","category":"bottleneck|root_cause|recommendation|risk",'
             '"testable_prediction":"下次运行能验证的预测，一句话",'
-            '"prediction":{"metric":"p95|p99|avg|error_rate|throughput","label":"requests 里的接口名，整体指标时省略",'
+            '"prediction":{"metric":"p95|p99|avg|error_rate|throughput|ttft_p95|ttft_p99|ttft_avg|tpot_avg|tokens_per_sec|stream_interruption_rate","label":"requests 里的接口名，整体指标时省略",'
             '"change":"decrease|increase|below|above","value":数字（decrease/increase 是变化百分比，below/above 是阈值，'
             '单位同实测：毫秒、百分比、每秒请求数）,"threads":验证时的总线程数（负载不变时省略）,'
             '"after":"验证前必须先做的改动，例如加连接预热、调大连接池（只改线程数或原样重跑时省略）"}}；'

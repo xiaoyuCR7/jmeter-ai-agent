@@ -109,7 +109,15 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
             continue
         if ended.replace(tzinfo=None) > cutoff:
             continue
-        released = await asyncio.to_thread(_prune_run, execution, include_jtl)
+        effective_include_jtl = include_jtl
+        if include_jtl:
+            from app.services.ai.memory.fact_ledger import fact_ledger
+            try:
+                await fact_ledger.mark_pruned(execution.id)
+            except Exception as err:
+                logger.warning('Could not mark fact %s as pruned; keeping JTL: %s', execution.id, err)
+                effective_include_jtl = False
+        released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
         if released:
             pruned, freed = pruned + 1, freed + released
     if pruned:
