@@ -420,8 +420,12 @@ class _PinnedNetworkBackend:
 def _build_pinned_transport(expected_host: str, pinned_ips: tuple[str, ...]) -> httpx.AsyncHTTPTransport:
     transport = httpx.AsyncHTTPTransport()
     pool = getattr(transport, '_pool', None)
-    if pool is not None and getattr(pool, '_network_backend', None) is not None:
-        pool._network_backend = _PinnedNetworkBackend(pool._network_backend, expected_host, pinned_ips)
+    backend = getattr(pool, '_network_backend', None) if pool is not None else None
+    if backend is None:
+        raise RuntimeError(
+            'SSRF DNS pinning unavailable: httpx AsyncHTTPTransport does not expose _pool._network_backend'
+        )
+    pool._network_backend = _PinnedNetworkBackend(backend, expected_host, pinned_ips)
     return transport
 
 

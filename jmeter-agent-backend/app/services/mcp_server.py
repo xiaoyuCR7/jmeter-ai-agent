@@ -454,7 +454,13 @@ class MCPServer:
         # Resolve dynamic resources
         if uri == "resource://projects":
             from app.services.db_store import db_store
-            result = await db_store.list_projects(limit=200)
+            from app.services.storage import SharedStore
+            raw = await db_store.list_projects(limit=200)
+            sanitized = [
+                SharedStore._project_value(item).model_dump(mode="json")
+                for item in raw.get("projects", [])
+            ]
+            result = {"projects": sanitized, "total": raw.get("total", len(sanitized))}
             data = json.dumps(result, ensure_ascii=False, default=str)
         elif uri == "resource://test-plans":
             from app.services.db_store import db_store
