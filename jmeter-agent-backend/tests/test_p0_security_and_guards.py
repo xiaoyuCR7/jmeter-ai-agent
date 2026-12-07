@@ -432,7 +432,7 @@ async def test_mcp_resource_projects_masks_legacy_environment_secrets():
         environment=ProjectEnvironment(
             base_url="https://staging.example.com",
             headers={"Authorization": f"Bearer {legacy_secret}", "X-Tenant": "acme"},
-            variables={"api_token": legacy_secret, "region": "us-west", "MAX_TOKENS": "256"},
+            variables={"api_token": legacy_secret, "apiToken": legacy_secret, "clientSecret": legacy_secret, "region": "us-west", "MAX_TOKENS": "256", "maxTokens": "128"},
         ),
     )
     await persist_project(project, create=True)
@@ -448,6 +448,9 @@ async def test_mcp_resource_projects_masks_legacy_environment_secrets():
     assert proj_row["environment"]["variables"]["api_token"] == SECRET_MASK
     assert proj_row["environment"]["variables"]["region"] == "us-west"
     assert proj_row["environment"]["variables"]["MAX_TOKENS"] == "256"
+    assert proj_row["environment"]["variables"]["maxTokens"] == "128"
+    assert proj_row["environment"]["variables"]["apiToken"] == SECRET_MASK
+    assert proj_row["environment"]["variables"]["clientSecret"] == SECRET_MASK
 
 
 @pytest.mark.asyncio

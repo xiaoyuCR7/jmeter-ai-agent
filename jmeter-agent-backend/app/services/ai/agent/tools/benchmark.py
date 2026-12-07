@@ -109,6 +109,16 @@ async def _submit_native_with_production_confirmation(
             raise ValueError(
                 f"{error} Explicit approval ticket is required in headless/policy mode."
             ) from error
+        from app.services.execution_lifecycle import active_environment
+        from app.services.storage import store as _store
+
+        _proj = _store.get_project(submit_kwargs.get("project_id") or "default")
+        _env_id, _active = active_environment(_proj)
+        prompted_env_fp = (
+            {"id": _env_id, "kind": _active.kind, "base_url": _active.base_url or ""}
+            if _active is not None
+            else {"id": None, "kind": "none", "base_url": ""}
+        )
         decision = await confirmations.ask(
             tool_name,
             {"target_url": target_url},
@@ -116,6 +126,7 @@ async def _submit_native_with_production_confirmation(
                 "production_environment": error.environment,
                 "base_url": error.base_url,
                 "threads": error.threads,
+                "env_fingerprint": prompted_env_fp,
             },
         )
         if decision != "approved":
@@ -126,6 +137,7 @@ async def _submit_native_with_production_confirmation(
             )
             raise ValueError(f"{error} {reason}") from error
         submit_kwargs["confirm_production"] = True
+        submit_kwargs["expected_env_fingerprint"] = prompted_env_fp
         return await execution_lifecycle.submit_native_workload(workload_spec, **submit_kwargs)
 
 

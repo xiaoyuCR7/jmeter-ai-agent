@@ -466,10 +466,13 @@ class MCPServer:
                 "private_key", "private-key", "auth_key", "auth-key",
                 "client_secret", "client-secret",
             )
-            def _is_legacy_secret_name(name: str) -> bool:
-                if any(comp in name for comp in _LEGACY_SECRET_COMPOUNDS):
+            def _is_legacy_secret_name(raw_name: str) -> bool:
+                camel_split = _re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw_name)
+                camel_split = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", camel_split)
+                lowered = camel_split.lower()
+                if any(comp in lowered for comp in _LEGACY_SECRET_COMPOUNDS):
                     return True
-                parts = [p for p in _re.split(r"[^a-z0-9]+", name) if p]
+                parts = [p for p in _re.split(r"[^a-z0-9]+", lowered) if p]
                 return any(p in _LEGACY_SECRET_SEGMENTS for p in parts)
 
             raw = await db_store.list_projects(limit=200)
@@ -489,8 +492,9 @@ class MCPServer:
                         mapping = legacy_env.get(map_key)
                         if isinstance(mapping, dict):
                             for k, v in list(mapping.items()):
-                                kl = str(k).strip().lower()
-                                if v and (kl in known_secrets or _is_legacy_secret_name(kl)):
+                                raw_k = str(k).strip()
+                                kl = raw_k.lower()
+                                if v and (kl in known_secrets or _is_legacy_secret_name(raw_k)):
                                     mapping[k] = SECRET_MASK
                 sanitized.append(dumped)
             result = {"projects": sanitized, "total": raw.get("total", len(sanitized))}
