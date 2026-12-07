@@ -345,6 +345,36 @@ async def test_execution_lifecycle_prepare_rejects_env_fingerprint_drift(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_prepare_records_hosts_from_the_bytes_it_read(tmp_path, monkeypatch):
+    _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
+    jmx_file.write_text(MINIMAL_JMX.replace("staging.example.com", "prod.example.com"), encoding="utf-8")
+    monkeypatch.setattr(settings, "JMETER_EXECUTION_MODE", "local")
+
+    async def fake_get_exec(_eid):
+        return None
+
+    async def fake_get_plan(_pid):
+        return plan.model_dump()
+
+    async def fake_register_plan(p):
+        return p
+
+    async def fake_persist(execution, create=False):
+        return execution
+
+    from app.services import execution_lifecycle as el_mod
+    monkeypatch.setattr(el_mod.db_store, "get_execution", fake_get_exec)
+    monkeypatch.setattr(el_mod.db_store, "get_test_plan", fake_get_plan)
+    monkeypatch.setattr(el_mod.execution_lifecycle, "register_plan", fake_register_plan)
+    monkeypatch.setattr(el_mod, "persist_execution", fake_persist)
+
+    prepared = await el_mod.execution_lifecycle.prepare(str(jmx_file), test_plan_id=plan.id)
+    assert prepared.context_snapshot["policy_source_hosts"] == ["prod.example.com"]
+    jmx_file.write_text(MINIMAL_JMX.replace("staging.example.com", "other.example.com"), encoding="utf-8")
+    assert prepared.context_snapshot["policy_source_hosts"] == ["prod.example.com"]
+
+
+@pytest.mark.asyncio
 async def test_trial_run_rejects_env_fingerprint_drift(tmp_path, monkeypatch):
     project, plan, _jmx_file = _setup_project_and_plan(tmp_path, monkeypatch, active_kind="staging")
     monkeypatch.setattr(settings, "JMETER_EXECUTION_MODE", "local")
@@ -795,13 +825,16 @@ async def test_execution_lifecycle_blocks_denied_host_at_launch_after_queue_wait
 
 @pytest.mark.asyncio
 async def test_launch_still_denies_a_host_the_environment_rewrote_away(tmp_path, monkeypatch):
-    """The snapshot may already point at an allowed host; the saved plan's denied host still blocks launch."""
+    """The snapshot may point at an allowed host; hosts recorded at prepare time still block launch.
+
+    A later edit of the plan file must not change that decision.
+    """
     import hashlib
     from unittest.mock import AsyncMock
     from app.services import execution_lifecycle as el_mod
 
     _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
-    jmx_file.write_text(MINIMAL_JMX.replace("staging.example.com", "prod.example.com"), encoding="utf-8")
+    jmx_file.write_text(MINIMAL_JMX.replace("staging.example.com", "allowed.example.com"), encoding="utf-8")
     policy_path = _write_policy(
         tmp_path, max_threads=100, denied_hosts=["prod.*"], allowed_hosts=["jsonplaceholder.typicode.com"],
     )
@@ -821,6 +854,7 @@ async def test_launch_still_denies_a_host_the_environment_rewrote_away(tmp_path,
         jmx_path=str(snap),
         source_jmx_path=str(jmx_file),
         source_sha256=snap_sha,
+        context_snapshot={"policy_source_hosts": ["prod.example.com"]},
         report_dir=str(run_dir),
         log_path=str(run_dir / "jmeter.log"),
     )
@@ -832,6 +866,45 @@ async def test_launch_still_denies_a_host_the_environment_rewrote_away(tmp_path,
     with pytest.raises(ValueError, match="prod.example.com"):
         await execution_lifecycle.run(execution.id, wait_for_resources=False, executor=fake_executor)
     fake_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_launch_ignores_a_denied_host_written_into_the_plan_after_prepare(tmp_path, monkeypatch):
+    """The live plan file is not the launch input. A later edit must not deny a queued run."""
+    import hashlib
+    from unittest.mock import AsyncMock
+    from app.services import execution_lifecycle as el_mod
+
+    _project, plan, jmx_file = _setup_project_and_plan(tmp_path, monkeypatch)
+    jmx_file.write_text(MINIMAL_JMX.replace("staging.example.com", "prod.example.com"), encoding="utf-8")
+    policy_path = _write_policy(
+        tmp_path, max_threads=100, denied_hosts=["prod.*"], allowed_hosts=["jsonplaceholder.typicode.com"],
+    )
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_path))
+    run_dir = Path(settings.REPORTS_DIR) / "exec_rewrite_live_edit"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    snap = run_dir / "snapshot.jmx"
+    snap.write_text(MINIMAL_JMX.replace("staging.example.com", "jsonplaceholder.typicode.com"), encoding="utf-8")
+    execution = TestExecutionInfo(
+        id="exec_rewrite_live_edit",
+        project_id=plan.project_id,
+        test_plan_id=plan.id,
+        status=TestExecutionStatus.PENDING,
+        jmx_path=str(snap),
+        source_jmx_path=str(jmx_file),
+        source_sha256=hashlib.sha256(snap.read_bytes()).hexdigest(),
+        context_snapshot={"policy_source_hosts": ["jsonplaceholder.typicode.com"]},
+        report_dir=str(run_dir),
+        log_path=str(run_dir / "jmeter.log"),
+    )
+    fake_executor = SimpleNamespace(execute=AsyncMock(side_effect=RuntimeError("launched")))
+    monkeypatch.setattr(el_mod, "persist_execution", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "_persist_owned_state", AsyncMock())
+    monkeypatch.setattr(execution_lifecycle, "emit", AsyncMock())
+    monkeypatch.setitem(store.executions, execution.id, execution)
+    with pytest.raises(RuntimeError, match="launched"):
+        await execution_lifecycle.run(execution.id, wait_for_resources=False, executor=fake_executor)
+    fake_executor.execute.assert_awaited()
 
 
 @pytest.mark.asyncio

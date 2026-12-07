@@ -278,6 +278,44 @@ async def test_reanalysis_drops_a_stale_failed_analysis(stored_run, monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_reanalysis_keeps_the_old_report_when_it_cannot_be_removed(stored_run, monkeypatch, tmp_path):
+    stored_run.held['run'].ai_analysis = ReportAnalysis(
+        analysis_status='failed', overall_assessment='AI analysis failed: quota', conclusion='no')
+    stored_run.held['run'].report_dir = str(tmp_path)
+    report = tmp_path / 'ai_analysis.md'
+    report.write_text('failed report\n', encoding='utf-8')
+
+    def remove(path):
+        raise PermissionError(path)
+    monkeypatch.setattr(post_run.os, 'remove', remove)
+    with pytest.raises(RuntimeError, match='分析报告|previous analysis'):
+        await post_run.start_reanalysis('run')
+    assert not stored_run.saved
+    assert report.read_text(encoding='utf-8') == 'failed report\n'
+    assert stored_run.held['run'].ai_analysis.analysis_status == 'failed'
+    assert 'run' not in post_run._reanalyses
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reanalysis_save_puts_the_old_report_back(stored_run, monkeypatch, tmp_path):
+    from app.services import execution_lifecycle
+    stored_run.held['run'].ai_analysis = ReportAnalysis(
+        analysis_status='invalid', overall_assessment='bad', conclusion='no')
+    stored_run.held['run'].report_dir = str(tmp_path)
+    report = tmp_path / 'ai_analysis.md'
+    report.write_text('invalid report\n', encoding='utf-8')
+
+    async def persist(updated):
+        raise RuntimeError('db down')
+    monkeypatch.setattr(execution_lifecycle, 'persist_execution', persist)
+    with pytest.raises(RuntimeError, match='db down'):
+        await post_run.start_reanalysis('run')
+    assert report.read_text(encoding='utf-8') == 'invalid report\n'
+    assert stored_run.held['run'].ai_analysis.analysis_status == 'invalid'
+    assert 'run' not in post_run._reanalyses
+
+
+@pytest.mark.asyncio
 async def test_an_analysis_can_be_written_again(stored_run, monkeypatch):
     async def analyze(execution, ai_model, lang=None):
         execution.ai_analysis = ReportAnalysis(overall_assessment=f'by {ai_model}', conclusion='done')

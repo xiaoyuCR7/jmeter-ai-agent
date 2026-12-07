@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from datetime import datetime
+from pathlib import Path
 
 from app.core.config import settings
 from app.core.text import tr
@@ -73,18 +74,35 @@ def _fact_check_status(analysis: dict, check: dict) -> str:
     return words['unverified']
 
 
-def _remove_analysis_markdown(execution: TestExecutionInfo) -> None:
-    """Drop the on-disk report so a stale failed analysis is not still served while a new one runs."""
+def _remove_analysis_markdown(execution: TestExecutionInfo) -> bytes | None:
+    """Remove the on-disk report and return its bytes so a failed start can put it back.
+
+    A missing file is a successful cleanup. Any other error stops the reanalysis before it is saved.
+    """
     report_dir = execution.report_dir
     if not report_dir:
-        return
+        return None
     path = os.path.join(report_dir, 'ai_analysis.md')
     try:
+        data = Path(path).read_bytes()
         os.remove(path)
     except FileNotFoundError:
-        return
+        return None
     except OSError as error:
-        logger.warning("Could not remove stale analysis for %s: %s", execution.id, error)
+        raise RuntimeError(tr(
+            '无法删除旧的分析报告', 'Could not remove the previous analysis report')) from error
+    return data
+
+
+def _restore_analysis_markdown(execution: TestExecutionInfo, data: bytes | None) -> None:
+    if not data or not execution.report_dir:
+        return
+    path = os.path.join(execution.report_dir, 'ai_analysis.md')
+    try:
+        with open(path, 'wb') as handle:
+            handle.write(data)
+    except OSError as error:
+        logger.warning("Could not restore the previous analysis for %s: %s", execution.id, error)
 
 
 def save_analysis_markdown(report_dir: str, execution_id: str, analysis) -> str:
@@ -337,10 +355,18 @@ async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestE
     execution = current.model_copy(deep=True)
     execution.report_status, execution.report_error = 'running', None
     # A previous failed or invalid analysis must not stay visible while the new one runs.
-    if execution.ai_analysis is not None and execution.ai_analysis.analysis_status in ('failed', 'invalid'):
+    clearing_failed = (
+        execution.ai_analysis is not None and execution.ai_analysis.analysis_status in ('failed', 'invalid')
+    )
+    previous_markdown = _remove_analysis_markdown(execution) if clearing_failed else None
+    if clearing_failed:
         execution.ai_analysis = None
-        _remove_analysis_markdown(execution)
-    await persist_execution(execution)
+    try:
+        await persist_execution(execution)
+    except Exception:
+        if clearing_failed:
+            _restore_analysis_markdown(execution, previous_markdown)
+        raise
     _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
     return execution
 
