@@ -84,38 +84,49 @@ def safe_endpoint_label(url: str) -> str:
 def _sanitize_urls_in_text(text: str) -> str:
     """Strip URL path/query/userinfo from any inline URLs inside diagnostics."""
     def _repl(match: re.Match[str]) -> str:
-        return safe_endpoint_label(match.group(0)) or "[redacted-url]"
+        try:
+            return safe_endpoint_label(match.group(0)) or "[redacted-url]"
+        except ValueError:
+            return "[redacted-url]"
     return _sanitize_markdown_text(_INLINE_URL_RE.sub(_repl, str(text or "")))
 
 
 def _sanitize_jtl_urls(jtl_path: Path) -> None:
-    """Redact URL path/query/userinfo in the copied JTL ``URL`` column in place."""
+    """Stream-redact URL path/query/userinfo in the copied JTL ``URL`` column in place."""
     if not jtl_path.is_file():
         return
-    with jtl_path.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.reader(f)
-        rows = list(reader)
-    if not rows:
-        return
-    header = rows[0]
-    url_cols = [i for i, col in enumerate(header) if col.strip().lower() == "url"]
-    if not url_cols:
-        return
-    changed = False
-    for row in rows[1:]:
-        for idx in url_cols:
-            if idx < len(row) and row[idx].strip():
-                redacted = safe_endpoint_label(row[idx])
-                if redacted and redacted != row[idx]:
-                    row[idx] = redacted
-                    changed = True
-    if not changed:
-        return
     tmp_path = jtl_path.with_suffix(".jtl.tmp")
-    with tmp_path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerows(rows)
-    os.replace(tmp_path, jtl_path)
+    changed = False
+    try:
+        with jtl_path.open("r", encoding="utf-8", newline="") as src:
+            reader = csv.reader(src)
+            header = next(reader, None)
+            if not header:
+                return
+            url_cols = [i for i, col in enumerate(header) if col.strip().lower() == "url"]
+            if not url_cols:
+                return
+            with tmp_path.open("w", encoding="utf-8", newline="") as dst:
+                writer = csv.writer(dst)
+                writer.writerow(header)
+                for row in reader:
+                    for idx in url_cols:
+                        if idx < len(row) and row[idx].strip():
+                            try:
+                                redacted = safe_endpoint_label(row[idx])
+                            except ValueError:
+                                redacted = ""
+                            if redacted and redacted != row[idx]:
+                                row[idx] = redacted
+                                changed = True
+                    writer.writerow(row)
+        if changed:
+            os.replace(tmp_path, jtl_path)
+        else:
+            tmp_path.unlink(missing_ok=True)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def parse_concurrency_steps(raw: str) -> list[int]:

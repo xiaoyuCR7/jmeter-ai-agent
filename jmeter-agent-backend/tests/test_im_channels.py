@@ -385,3 +385,35 @@ def test_benchmark_jtl_prometheus_and_repro_redaction(tmp_path: Path):
     repro_mcp_redacted = run_ai_benchmark._build_repro_command(args_mcp, "out")
     assert "s3cr3t" not in repro_mcp_redacted
     assert "<TOOL_ARGS_JSON>" in repro_mcp_redacted
+
+
+def test_watchdog_suspect_commit_fields_malformed_urls_and_feishu_retry_classification():
+    slack = im_channels.SlackWebhookAdapter()
+    feishu = im_channels.FeishuWebhookAdapter()
+
+    # Production-shaped Watchdog suspect_commits using git_sha + commit_message, plus malformed URL
+    alert_payload = {
+        "event": "goal.alert",
+        "goal_id": "goal-prod-shape",
+        "goal_name": "Bad URL http://[invalid/secret Watch",
+        "gate_status": "fail",
+        "suspect_commits": [
+            {"git_sha": "cafe12349999", "commit_message": "Fix pool leak on http://[broken/path"}
+        ],
+    }
+    slack_txt = json.dumps(slack.build_body("goal.alert", alert_payload), ensure_ascii=False)
+    feishu_txt = json.dumps(feishu.build_body("goal.alert", alert_payload), ensure_ascii=False)
+    assert "cafe1234" in slack_txt and "Fix pool leak" in slack_txt
+    assert "cafe1234" in feishu_txt and "Fix pool leak" in feishu_txt
+    assert "[redacted-url]" in slack_txt
+
+    # Malformed URL in Prometheus diagnostics must not crash
+    assert "[redacted-url]" in run_ai_benchmark._sanitize_urls_in_text("Error at http://[invalid/path")
+
+    # Malformed/truncated JSON rejected by Feishu check_response
+    assert feishu.check_response(200, '{"code": 19021, "msg": "truncated')[0] is False
+
+    # Structured retry classification covers both code and StatusCode
+    assert feishu.is_retryable_response(200, '{"StatusCode": 11232, "StatusMessage": "rate limited"}') is True
+    assert feishu.is_retryable_response(200, '{"code": 9499, "msg": "throttled"}') is True
+    assert feishu.is_retryable_response(200, '{"code": 19021, "msg": "sign match fail"}') is False

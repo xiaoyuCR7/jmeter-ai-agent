@@ -356,15 +356,32 @@ def _log_safe(text: str) -> str:
     return _clip(' '.join(text.split()), 200)
 
 
-async def _post(client, url: str, body: bytes, headers: dict) -> tuple[int, str]:
-    """POST and read at most 200 bytes of the reply; only the status matters."""
+IM_RESPONSE_MAX_BYTES = 16384
+
+
+async def _post(client, url: str, body: bytes, headers: dict, *, max_bytes: int = 200) -> tuple[int, str]:
+    """POST and read at most ``max_bytes`` of the reply."""
     async with client.stream('POST', url, content=body, headers=headers) as response:
         snippet = b''
         async for chunk in response.aiter_bytes():
             snippet += chunk
-            if len(snippet) >= 200:
+            if len(snippet) >= max_bytes:
                 break
-        return response.status_code, snippet[:200].decode('utf-8', errors='replace')
+        return response.status_code, snippet[:max_bytes].decode('utf-8', errors='replace')
+
+
+async def _post_bounded(client, url: str, body: bytes, headers: dict, *, max_bytes: int = IM_RESPONSE_MAX_BYTES) -> tuple[int, str, bool]:
+    """POST and read up to ``max_bytes``, returning ``(status, text, truncated)``."""
+    async with client.stream('POST', url, content=body, headers=headers) as response:
+        chunks = bytearray()
+        truncated = False
+        async for chunk in response.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > max_bytes:
+                truncated = True
+                del chunks[max_bytes:]
+                break
+        return response.status_code, bytes(chunks).decode('utf-8', errors='replace'), truncated
 
 
 class _PinnedNetworkBackend:
@@ -456,8 +473,6 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
 
 async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id: str) -> bool:
     """Deliver a one-way read-only IM card with SSRF/DNS pinning, no redirects, and retry logic."""
-    from app.services.im_channels import FEISHU_RETRYABLE_CODES
-
     url = adapter.target_url()
     if not url:
         return False
@@ -488,24 +503,28 @@ async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id:
         headers = {'Content-Type': 'application/json'}
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
-                status, reply = await _post(client, target_url, body, headers)
+                status, reply, truncated = await _post_bounded(client, target_url, body, headers)
         except httpx.HTTPError as error:
             problem = type(error).__name__  # never log full URL or embedded webhook token
             continue
         if 300 <= status < 400:
             problem = f'HTTP {status}: IM webhook URL redirects; configure the final endpoint'
             break
+        if truncated:
+            problem = f'HTTP {status}: IM webhook response exceeded {IM_RESPONSE_MAX_BYTES} bytes'
+            break
         ok, detail = adapter.check_response(status, reply)
         if ok:
             logger.info('IM %s notification fired: %s for %s', adapter.name, event, subject_id)
             return True
         problem = detail or f'HTTP {status}: {_log_safe(reply)}'
-        if 200 <= status < 300:
-            # Business-level error in HTTP 200 JSON (e.g., Feishu sign mismatch); retry only rate-limit codes.
-            is_rate_limit = any(f'code={c}' in problem for c in FEISHU_RETRYABLE_CODES)
-            if not is_rate_limit:
-                break
-        elif status < 500 and status not in (408, 429):
+        retryable_fn = getattr(adapter, 'is_retryable_response', None)
+        should_retry = (
+            bool(retryable_fn(status, reply))
+            if callable(retryable_fn)
+            else (status in (408, 429) or status >= 500)
+        )
+        if not should_retry:
             break
     logger.error('IM %s notification %s for %s to %s not delivered: %s', adapter.name, event, subject_id, host, problem)
     return False
