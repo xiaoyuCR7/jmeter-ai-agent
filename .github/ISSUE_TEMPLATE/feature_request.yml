@@ -1,0 +1,50 @@
+name: Feature Request
+description: Propose a new capability, metric, integration, or ergonomics improvement for jmeter-ai-agent.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - MCP Server / Assistant Integration
+        - LLM SSE / MCP Server Load Engines
+        - Apache JMeter / Capacity Search
+        - Deterministic Evidence / FactValidator / Memory Ledger
+        - Policy-as-Code / Approvals / Security
+        - GoalRuntime / Watchdog / Team IM Cards
+        - Docker Compose / Read-Only Console
+        - Documentation / Benchmark Kit
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem_statement
+    attributes:
+      label: Problem Statement
+      description: What workflow bottleneck or reliability gap are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, API/MCP tool interface, or metric semantics you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any workarounds, existing tools, or alternative designs you considered.
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: Privacy & Secret Check
+      options:
+        - label: I confirm this request contains no real API keys, bearer tokens, internal webhook URLs, or proprietary hostnames.
+          required: true

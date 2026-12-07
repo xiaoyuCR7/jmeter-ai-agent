@@ -10,7 +10,7 @@
 
 Hi HN,
 
-We built **jmeter-ai-agent**, an open-source (MIT) headless load-testing execution and evidence backend designed for AI coding assistants (Claude Code, Cursor, OpenAI Dots) and CI pipelines.
+We built **jmeter-ai-agent**, an open-source (Apache 2.0) headless load-testing execution and evidence backend designed for AI coding assistants (Claude Code, Cursor, OpenAI Dots) and CI pipelines.
 
 When we started letting coding agents run performance checks, three things kept breaking:
 1. **Safety**: Prompt instructions are not a guardrail—one typo can send load to production.
@@ -67,7 +67,7 @@ Would love SRE feedback on the approval ticket flow and what guardrails you'd ex
 
 ### Highlights
 
-- **Headless-First MCP & Policy Engine**: Streamable-HTTP MCP endpoint (`/mcp`), strict `MCP_API_TOKENS` vs `APPROVAL_API_TOKEN` separation, fail-closed `policy.yaml` with opt-in `auto_approve_tools: []` default, and SQLite approval tickets with request/JMX SHA-256 binding.
+- **Headless-First MCP & Policy Engine**: Streamable-HTTP MCP endpoint (`/api/v1/mcp`), strict `MCP_API_TOKENS` vs `APPROVAL_API_TOKEN` separation, fail-closed `policy.yaml` with opt-in `auto_approve_tools: []` default, and SQLite approval tickets with request/JMX SHA-256 binding.
 - **AI-Native Load Engines**: Native `AsyncStreamEngine` for OpenAI/Anthropic-compatible LLM SSE (`TTFT`, `TPOT`, `Tokens/s`, `stream_interruption_rate`) and Streamable-HTTP MCP Server load testing alongside Apache JMeter 5.6.3.
 - **Deterministic Evidence & Read-Only Watch**: `FactLedger` + `FactValidator` metric-claim verification, idempotent GitHub PR Performance Gate comments, and crash-recoverable read-only `GoalRuntime` regression watches.
 - **Ecosystem Distribution**:
