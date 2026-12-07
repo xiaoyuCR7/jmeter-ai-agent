@@ -420,8 +420,12 @@ class _PinnedNetworkBackend:
 def _build_pinned_transport(expected_host: str, pinned_ips: tuple[str, ...]) -> httpx.AsyncHTTPTransport:
     transport = httpx.AsyncHTTPTransport()
     pool = getattr(transport, '_pool', None)
-    if pool is not None and getattr(pool, '_network_backend', None) is not None:
-        pool._network_backend = _PinnedNetworkBackend(pool._network_backend, expected_host, pinned_ips)
+    backend = getattr(pool, '_network_backend', None) if pool is not None else None
+    if backend is None:
+        raise RuntimeError(
+            'SSRF DNS pinning unavailable: httpx AsyncHTTPTransport does not expose _pool._network_backend'
+        )
+    pool._network_backend = _PinnedNetworkBackend(backend, expected_host, pinned_ips)
     return transport
 
 
@@ -445,7 +449,11 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
             except ValueError as err:
                 problem = f'SSRF guard blocked delivery: {err}'
                 break
-            client_kwargs['transport'] = _build_pinned_transport(_host(target_url), pinned_ips)
+            try:
+                client_kwargs['transport'] = _build_pinned_transport(_host(target_url), pinned_ips)
+            except RuntimeError as err:
+                problem = f'SSRF guard blocked delivery: {err}'
+                break
         # Signed afresh on every attempt, so a retry is never rejected as stale.
         timestamp = str(int(time.time()))
         headers = {'Content-Type': 'application/json', 'X-JMeter-Agent-Event': event,
@@ -492,10 +500,15 @@ async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id:
         except ValueError as err:
             problem = f'SSRF guard blocked delivery: {err}'
             break
+        try:
+            pinned_transport = _build_pinned_transport(_host(target_url), pinned_ips)
+        except RuntimeError as err:
+            problem = f'SSRF guard blocked delivery: {err}'
+            break
         client_kwargs: dict = {
             'timeout': httpx.Timeout(10.0),
             'follow_redirects': False,
-            'transport': _build_pinned_transport(_host(target_url), pinned_ips),
+            'transport': pinned_transport,
         }
         # Build body fresh on each attempt so time-based signatures (e.g., Feishu timestamp+sign) stay fresh.
         body_dict = adapter.build_body(event, payload)
@@ -539,9 +552,15 @@ async def _deliver(event: str, execution, *, targets: list[tuple[str, bool]], im
         logger.exception('Could not build %s webhook for %s', event, execution.id)
         return
     for url, validate_ssrf in targets:
-        await _deliver_payload(url, event, payload, subject_id=execution.id, validate_ssrf=validate_ssrf)
+        try:
+            await _deliver_payload(url, event, payload, subject_id=execution.id, validate_ssrf=validate_ssrf)
+        except Exception as err:
+            logger.error('Webhook %s for %s to %s failed unexpectedly: %s', event, execution.id, _host(url), type(err).__name__)
     for adapter in (im_adapters or []):
-        await _deliver_im_adapter(adapter, event, payload, subject_id=execution.id)
+        try:
+            await _deliver_im_adapter(adapter, event, payload, subject_id=execution.id)
+        except Exception as err:
+            logger.error('IM %s notification %s for %s failed unexpectedly: %s', adapter.name, event, execution.id, type(err).__name__)
 
 
 def _schedule(coro):
@@ -622,25 +641,33 @@ async def send_goal_event(
     failed_destinations: list[str] = []
     succeeded_requests = 0
     for dest_keys, url, validate_ssrf in targets:
-        ok = await _deliver_payload(
-            url,
-            event,
-            body_payload,
-            subject_id=resolved_subject,
-            validate_ssrf=validate_ssrf,
-        )
+        try:
+            ok = await _deliver_payload(
+                url,
+                event,
+                body_payload,
+                subject_id=resolved_subject,
+                validate_ssrf=validate_ssrf,
+            )
+        except Exception as err:
+            logger.error('Goal webhook %s for %s to %s failed unexpectedly: %s', event, resolved_subject, _host(url), type(err).__name__)
+            ok = False
         if ok:
             succeeded_requests += 1
             succeeded_destinations.extend(dest_keys)
         else:
             failed_destinations.extend(dest_keys)
     for adapter in im_adapters:
-        ok = await _deliver_im_adapter(
-            adapter,
-            event,
-            body_payload,
-            subject_id=resolved_subject,
-        )
+        try:
+            ok = await _deliver_im_adapter(
+                adapter,
+                event,
+                body_payload,
+                subject_id=resolved_subject,
+            )
+        except Exception as err:
+            logger.error('Goal IM %s notification %s for %s failed unexpectedly: %s', adapter.name, event, resolved_subject, type(err).__name__)
+            ok = False
         if ok:
             succeeded_requests += 1
             succeeded_destinations.append(adapter.destination_key)
@@ -674,9 +701,15 @@ def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> N
 
     async def _run_all():
         for url, validate_ssrf in targets:
-            await _deliver_payload(url, event, payload, subject_id=search.id, validate_ssrf=validate_ssrf)
+            try:
+                await _deliver_payload(url, event, payload, subject_id=search.id, validate_ssrf=validate_ssrf)
+            except Exception as err:
+                logger.error('Capacity webhook %s for %s to %s failed unexpectedly: %s', event, search.id, _host(url), type(err).__name__)
         for adapter in im_adapters:
-            await _deliver_im_adapter(adapter, event, payload, subject_id=search.id)
+            try:
+                await _deliver_im_adapter(adapter, event, payload, subject_id=search.id)
+            except Exception as err:
+                logger.error('Capacity IM %s notification %s for %s failed unexpectedly: %s', adapter.name, event, search.id, type(err).__name__)
 
     _schedule(_run_all())
 

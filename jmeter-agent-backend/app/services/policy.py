@@ -57,6 +57,7 @@ class _PlanContext:
     api_key_env: str | None = None
     # Hosts named in the plan file before the active environment rewrites them.
     source_hosts: list[str] = field(default_factory=list)
+    distributed_engine_count: int = 0
 
 
 def _normalize_host(raw: str) -> str | None:
@@ -473,7 +474,7 @@ def _inspect_plan_context(
     # Re-inspect the scaled JMX when available so total effective threads include all groups.
     scaled_threads: int | None = None
     if tool_name == "start_capacity_search":
-        scaled_threads = _extract_int(arguments, ("step_threads", "max_threads", "threads"))
+        scaled_threads = _extract_int(arguments, ("start_threads", "step_threads", "max_threads", "threads"))
     elif tool_name == "start_verification_run" and isinstance(details, dict):
         scaled_threads = _extract_int(details, ("threads",))
 
@@ -509,8 +510,15 @@ def _inspect_plan_context(
                 engine_list = list(dist_executor.get_engines() or [])
             except Exception:
                 ctx.has_unresolved_host = True
+        ctx.distributed_engine_count = len(engine_list)
         if not engine_list:
             ctx.has_unresolved_host = True
+            ctx.has_unresolved_threads = True
+        else:
+            if ctx.threads is not None:
+                ctx.threads = ctx.threads * len(engine_list)
+            else:
+                ctx.has_unresolved_threads = True
         for engine in engine_list:
             worker_host = _normalize_host(engine)
             if worker_host:
@@ -606,6 +614,20 @@ class PolicyEvaluator:
                 reason=f"Tool '{tool_name}' is not in auto_approve_tools",
                 matched_rule="tool_not_auto_approved",
             )
+
+        # 5b. Distributed engine count cap
+        if ctx.distributed_engine_count > 0:
+            from app.core.config import settings as _settings
+            max_engines = int(getattr(_settings, 'JMETER_DISTRIBUTED_MAX_ENGINES', 4) or 4)
+            if ctx.distributed_engine_count > max_engines:
+                return PolicyDecision(
+                    action='deny',
+                    reason=(
+                        f'Requested distributed engines ({ctx.distributed_engine_count}) exceeds '
+                        f'JMETER_DISTRIBUTED_MAX_ENGINES ({max_engines})'
+                    ),
+                    matched_rule='distributed_engines_exceed_limit',
+                )
 
         # 6. Thread budget (fail-closed on unresolved expressions like ${__P(users,1000)})
         if ctx.has_unresolved_threads:

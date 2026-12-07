@@ -53,6 +53,7 @@ def _trusted_caller(request, monkeypatch):
         'test_headless_guard',
         'test_console_api_and_compose',
         'test_stage4_e2e',
+        'test_p0_security_and_guards',
     ):
         monkeypatch.setattr(local_access, 'is_authorized', lambda scope: True)
         monkeypatch.setattr(local_access, 'is_loopback_client', lambda scope: True)

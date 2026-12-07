@@ -453,8 +453,51 @@ class MCPServer:
 
         # Resolve dynamic resources
         if uri == "resource://projects":
+            from app.models.schemas import SECRET_MASK
             from app.services.db_store import db_store
-            result = await db_store.list_projects(limit=200)
+            from app.services.storage import SharedStore
+            import re as _re
+            _LEGACY_SECRET_SEGMENTS = frozenset({
+                "authorization", "apikey", "token", "secret", "password",
+                "passwd", "cookie", "credential", "credentials", "bearer",
+            })
+            _LEGACY_SECRET_COMPOUNDS = (
+                "api_key", "api-key", "access_key", "access-key",
+                "private_key", "private-key", "auth_key", "auth-key",
+                "client_secret", "client-secret",
+            )
+            def _is_legacy_secret_name(raw_name: str) -> bool:
+                camel_split = _re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw_name)
+                camel_split = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", camel_split)
+                lowered = camel_split.lower()
+                if any(comp in lowered for comp in _LEGACY_SECRET_COMPOUNDS):
+                    return True
+                parts = [p for p in _re.split(r"[^a-z0-9]+", lowered) if p]
+                return any(p in _LEGACY_SECRET_SEGMENTS for p in parts)
+
+            raw = await db_store.list_projects(limit=200)
+            sanitized = []
+            for item in raw.get("projects", []):
+                proj_obj = SharedStore._project_value(item)
+                dumped = proj_obj.model_dump(mode="json")
+                known_secrets: set[str] = set()
+                if proj_obj.environments and proj_obj.environments.environments:
+                    for env_cfg in proj_obj.environments.environments:
+                        for sk in (env_cfg.secret_keys or []):
+                            if isinstance(sk, str) and sk.strip():
+                                known_secrets.add(sk.strip().lower())
+                legacy_env = dumped.get("environment")
+                if isinstance(legacy_env, dict):
+                    for map_key in ("headers", "variables"):
+                        mapping = legacy_env.get(map_key)
+                        if isinstance(mapping, dict):
+                            for k, v in list(mapping.items()):
+                                raw_k = str(k).strip()
+                                kl = raw_k.lower()
+                                if v and (kl in known_secrets or _is_legacy_secret_name(raw_k)):
+                                    mapping[k] = SECRET_MASK
+                sanitized.append(dumped)
+            result = {"projects": sanitized, "total": raw.get("total", len(sanitized))}
             data = json.dumps(result, ensure_ascii=False, default=str)
         elif uri == "resource://test-plans":
             from app.services.db_store import db_store

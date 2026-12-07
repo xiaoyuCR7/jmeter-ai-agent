@@ -54,22 +54,45 @@ class ExecutionCache(MutableMapping):
         self._light: Dict[str, Any] = {}
         self._hot: 'OrderedDict[str, Any]' = OrderedDict()
         self._pinned: set = set()
+        self._cache_lock = threading.RLock()
+
+    def peek_hot(self, execution_id: str):
+        """Return full execution if already hot in memory without hitting the sync DB loader."""
+        with self._cache_lock:
+            if execution_id in self._hot:
+                self._hot.move_to_end(execution_id)
+                return self._hot[execution_id]
+            return None
+
+    def put_if_absent(self, execution_id: str, execution, persisted: bool = False):
+        """Atomically return an existing hot entry or insert ``execution`` under the cache lock."""
+        with self._cache_lock:
+            if execution_id in self._hot:
+                self._hot.move_to_end(execution_id)
+                return self._hot[execution_id]
+            self.put(execution_id, execution, persisted=persisted)
+            return execution
 
     def __getitem__(self, execution_id):
-        if execution_id in self._hot:
-            self._hot.move_to_end(execution_id)
-            return self._hot[execution_id]
-        light = self._light[execution_id]
+        with self._cache_lock:
+            if execution_id in self._hot:
+                self._hot.move_to_end(execution_id)
+                return self._hot[execution_id]
+            light = self._light[execution_id]
+            loader = self._loader
         whole = None
-        if self._loader is not None:
+        if loader is not None:
             try:
-                whole = self._loader(execution_id)
+                whole = loader(execution_id)
             except Exception as error:
                 logger.warning('Run %s could not be read back from the database: %s', execution_id, error)
         if whole is None:
             return light  # Its row is gone or unreadable; what is known is still better than nothing.
-        self._hot[execution_id] = whole
-        self._evict()
+        with self._cache_lock:
+            if execution_id in self._light:
+                self._hot[execution_id] = whole
+                self._hot.move_to_end(execution_id)
+                self._evict()
         return whole
 
     def __setitem__(self, execution_id, execution):
@@ -77,52 +100,62 @@ class ExecutionCache(MutableMapping):
 
     def put(self, execution_id, execution, persisted: bool = False):
         """``persisted``: the database holds exactly this, so it may be dropped from memory and read back."""
-        if getattr(execution, 'detail_loaded', True) is False:
-            self._light[execution_id] = execution
-            return
-        self._light[execution_id] = headline(execution) if hasattr(execution, 'model_copy') else execution
-        self._hot[execution_id] = execution
-        self._hot.move_to_end(execution_id)
-        status = getattr(getattr(execution, 'status', None), 'value', getattr(execution, 'status', None))
-        if persisted and status not in ACTIVE and self._loader is not None:
-            self._pinned.discard(execution_id)
-        else:
-            self._pinned.add(execution_id)
-        self._evict()
+        with self._cache_lock:
+            if getattr(execution, 'detail_loaded', True) is False:
+                self._light[execution_id] = execution
+                return
+            self._light[execution_id] = headline(execution) if hasattr(execution, 'model_copy') else execution
+            self._hot[execution_id] = execution
+            self._hot.move_to_end(execution_id)
+            status = getattr(getattr(execution, 'status', None), 'value', getattr(execution, 'status', None))
+            if persisted and status not in ACTIVE and self._loader is not None:
+                self._pinned.discard(execution_id)
+            else:
+                self._pinned.add(execution_id)
+            self._evict()
 
     def add_headline(self, execution_id, light):
         """A run known to be in the database, loaded without its detail."""
-        self._light[execution_id] = light
+        with self._cache_lock:
+            self._light[execution_id] = light
 
     def _evict(self):
-        spare = len(self._hot) - len(self._pinned) - self._hot_limit
-        if spare <= 0:
-            return
-        for execution_id in [key for key in self._hot if key not in self._pinned][:spare]:
-            del self._hot[execution_id]
+        with self._cache_lock:
+            spare = len(self._hot) - len(self._pinned) - self._hot_limit
+            if spare <= 0:
+                return
+            for execution_id in [key for key in self._hot if key not in self._pinned][:spare]:
+                del self._hot[execution_id]
 
     def __delitem__(self, execution_id):
-        del self._light[execution_id]
-        self._hot.pop(execution_id, None)
-        self._pinned.discard(execution_id)
+        with self._cache_lock:
+            del self._light[execution_id]
+            self._hot.pop(execution_id, None)
+            self._pinned.discard(execution_id)
 
     def __contains__(self, execution_id):
-        return execution_id in self._light
+        with self._cache_lock:
+            return execution_id in self._light
 
     def __iter__(self):
-        return iter(list(self._light))
+        with self._cache_lock:
+            return iter(list(self._light))
 
     def __len__(self):
-        return len(self._light)
+        with self._cache_lock:
+            return len(self._light)
 
     def values(self):
-        return [self._hot.get(key, light) for key, light in list(self._light.items())]
+        with self._cache_lock:
+            return [self._hot.get(key, light) for key, light in list(self._light.items())]
 
     def items(self):
-        return [(key, self._hot.get(key, light)) for key, light in list(self._light.items())]
+        with self._cache_lock:
+            return [(key, self._hot.get(key, light)) for key, light in list(self._light.items())]
 
     def whole_count(self) -> int:
-        return len(self._hot)
+        with self._cache_lock:
+            return len(self._hot)
 
 
 def _load_whole_execution(execution_id: str):
@@ -212,6 +245,27 @@ class SharedStore:
     def get_execution(self, execution_id: str):
         """The whole run, read back from the database if it is not in memory."""
         return self.executions.get(execution_id)
+
+    async def get_execution_full(self, execution_id: str):
+        """Async full-execution lookup: avoids blocking event loop on cache miss and works on non-SQLite."""
+        cache = self.executions
+        if isinstance(cache, ExecutionCache):
+            hot = cache.peek_hot(execution_id)
+            if hot is not None:
+                return hot
+        else:
+            cached = cache.get(execution_id)
+            if cached is not None and getattr(cached, 'detail_loaded', True):
+                return cached
+        from app.services.db_store import db_store
+        row = await db_store.get_execution(execution_id)
+        if row is None:
+            return None
+        whole = self._execution_value(row)
+        if isinstance(cache, ExecutionCache):
+            return cache.put_if_absent(execution_id, whole, persisted=True)
+        self.set_execution(execution_id, whole, persisted=True)
+        return whole
 
     def set_execution(self, execution_id: str, execution, persisted: bool = False):
         """``persisted``: the caller has just saved exactly this to the database."""

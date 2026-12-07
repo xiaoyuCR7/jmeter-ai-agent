@@ -128,7 +128,7 @@ def _compute_gate(ev: evidence_service.ExecutionEvidence) -> tuple[str, list[str
     if reasons:
         return 'fail', reasons
     if req_verdict == 'none' and not baseline_verdict:
-        return 'error', ['Neither performance requirements nor a baseline are recorded for this run']
+        return 'unconfigured', ['Neither performance requirements nor a baseline are recorded for this run']
     return 'pass', ['All evaluated requirements and baseline checks passed']
 
 

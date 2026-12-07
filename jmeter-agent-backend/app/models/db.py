@@ -146,16 +146,27 @@ def get_engine():
         _engine = create_async_engine(
             db_url,
             echo=False,
-            connect_args={"check_same_thread": False} if "sqlite" in db_url else {},
+            connect_args={"check_same_thread": False, "timeout": 30} if "sqlite" in db_url else {},
         )
-        # Enable WAL mode on SQLite
+        # Enable WAL mode, busy_timeout, synchronous=NORMAL, and BEGIN IMMEDIATE on SQLite
         if "sqlite" in db_url:
+            is_memory = ":memory:" in db_url or "mode=memory" in db_url.lower()
+
             @event.listens_for(_engine.sync_engine, "connect")
             def set_sqlite_pragma(dbapi_connection, connection_record):
+                if not is_memory:
+                    dbapi_connection.isolation_level = None
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=30000")
+                cursor.execute("PRAGMA synchronous=NORMAL")
                 cursor.close()
+
+            if not is_memory:
+                @event.listens_for(_engine.sync_engine, "begin")
+                def do_begin(conn):
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
     return _engine
 
 
@@ -183,7 +194,19 @@ def get_sync_engine():
         return None
     key = str(url)
     if key not in _sync_engines:
-        _sync_engines[key] = create_engine(url.set(drivername='sqlite'), poolclass=NullPool)
+        sync_eng = create_engine(
+            url.set(drivername='sqlite'),
+            poolclass=NullPool,
+            connect_args={"timeout": 30},
+        )
+        @event.listens_for(sync_eng, "connect")
+        def _set_sync_sqlite_pragma(dbapi_connection, connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+        _sync_engines[key] = sync_eng
     return _sync_engines[key]
 
 

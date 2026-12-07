@@ -14,6 +14,8 @@ services:
       # Fail-closed: refuse startup unless MCP_API_TOKENS is explicitly provided in .env or shell.
       MCP_API_TOKENS: ${MCP_API_TOKENS:?Set MCP_API_TOKENS in .env before starting}
       APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:-}
+      APPROVAL_API_TOKENS: ${APPROVAL_API_TOKENS:-[]}
+      ADMIN_API_TOKENS: ${ADMIN_API_TOKENS:-[]}
       # Include container service name "jmeter-agent" so evidence-console reverse proxy passes TrustedHostMiddleware.
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-["localhost","127.0.0.1","jmeter-agent"]}
       # Allow the optional local evidence-console origin for POST /api/v1/approvals/{id}/decide while keeping OriginGuardMiddleware active.

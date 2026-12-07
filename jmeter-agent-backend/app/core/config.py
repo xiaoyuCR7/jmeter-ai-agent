@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     ALLOWED_HOSTS: List[str] = ["localhost", "127.0.0.1", "::1"]
     MCP_API_TOKENS: List[str] = []
     APPROVAL_API_TOKEN: str = ""
+    APPROVAL_API_TOKENS: List[str] = []
+    ADMIN_API_TOKENS: List[str] = []
     POLICY_FILE: str = ""
 
     # Database
@@ -233,9 +235,21 @@ def validate_deployment_security():
         valid_tokens = [t.strip() for t in settings.MCP_API_TOKENS if isinstance(t, str) and t.strip()]
         if not valid_tokens:
             raise RuntimeError('Headless mode requires at least one non-empty token in MCP_API_TOKENS')
-        approval_token = settings.APPROVAL_API_TOKEN.strip()
-        if approval_token and approval_token in valid_tokens:
-            raise RuntimeError('APPROVAL_API_TOKEN must not overlap with MCP_API_TOKENS')
+        approval_tokens = [t.strip() for t in settings.APPROVAL_API_TOKENS if isinstance(t, str) and t.strip()]
+        admin_tokens = [t.strip() for t in settings.ADMIN_API_TOKENS if isinstance(t, str) and t.strip()]
+        if not approval_tokens and not admin_tokens:
+            legacy_approval = settings.APPROVAL_API_TOKEN.strip()
+            if legacy_approval:
+                approval_tokens.append(legacy_approval)
+        if any(t in valid_tokens for t in approval_tokens):
+            raise RuntimeError('APPROVAL_API_TOKEN / APPROVAL_API_TOKENS must not overlap with MCP_API_TOKENS')
+        if any(t in valid_tokens for t in admin_tokens):
+            raise RuntimeError('ADMIN_API_TOKENS must not overlap with MCP_API_TOKENS')
+        if not approval_tokens and not admin_tokens:
+            logger.warning(
+                'Headless mode started without APPROVAL_API_TOKENS / APPROVAL_API_TOKEN; '
+                'approval tickets cannot be decided until a privileged token is configured.'
+            )
         if not settings.ALLOWED_HOSTS or any('*' in host for host in settings.ALLOWED_HOSTS):
             raise RuntimeError("Headless mode requires explicit ALLOWED_HOSTS without '*'")
     elif settings.HOST not in ('127.0.0.1', 'localhost', '::1'):
