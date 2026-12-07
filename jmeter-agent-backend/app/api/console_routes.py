@@ -15,6 +15,8 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app.core.config import settings
 from app.services import im_channels, pr_reporter, requirements as requirements_service
+import asyncio
+from app.services.ai.memory import experience as experience_store
 from app.services.ai.memory.fact_ledger import fact_ledger
 from app.services.ai.memory.hypothesis_ledger import hypothesis_ledger
 from app.services.confirmations import confirmations
@@ -186,6 +188,69 @@ def _serialize_fact_sheet(fact: Any) -> Optional[dict[str, Any]]:
     }
 
 
+def _serialize_experience(doc: Any) -> dict[str, Any]:
+    v = experience_store.view(doc)
+    return {
+        "id": v["id"],
+        "kind": v["kind"],
+        "project_id": v["project_id"],
+        "title": _sanitize_text(v["title"], limit=140),
+        "content": _sanitize_text(v["content"], limit=500),
+        "labels": [_sanitize_text(lb, limit=80) for lb in (v.get("labels") or [])[:20]],
+        "source_execution_id": v.get("source_execution_id"),
+        "status": v.get("status"),
+        "cited_count": v.get("cited_count", 0),
+        "last_cited_at": v.get("last_cited_at"),
+        "needs_review": bool(v.get("needs_review")),
+        "retired_reason": _sanitize_text(v.get("retired_reason"), limit=200) or None,
+        "reviewed_at": v.get("reviewed_at"),
+        "updated_at": v.get("updated_at"),
+    }
+
+
+async def _load_console_experiences(
+    project_id: Optional[str],
+    *,
+    query: Optional[str] = None,
+    include_retired: bool = False,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    try:
+        if project_id:
+            if query and query.strip():
+                docs = await asyncio.to_thread(
+                    experience_store.search,
+                    project_id,
+                    query.strip(),
+                    None,
+                    include_retired=include_retired,
+                    limit=limit,
+                )
+            else:
+                docs = await asyncio.to_thread(
+                    experience_store.for_project,
+                    project_id,
+                    include_retired=include_retired,
+                    limit=limit,
+                )
+            return [_serialize_experience(d) for d in docs]
+        # No project filter: aggregate across known projects (read-only)
+        all_docs = []
+        for pid in list(store.projects.keys()):
+            docs = await asyncio.to_thread(
+                experience_store.for_project,
+                pid,
+                include_retired=include_retired,
+                limit=limit,
+            )
+            all_docs.extend(docs)
+        all_docs.sort(key=lambda d: d.updated_at, reverse=True)
+        return [_serialize_experience(d) for d in all_docs[:limit]]
+    except Exception as exc:
+        logger.warning("Console could not load experiences: %s", exc)
+        return []
+
+
 async def _load_recent_hypotheses(project_id: Optional[str], limit: int) -> list[dict[str, Any]]:
     try:
         if project_id:
@@ -328,6 +393,7 @@ async def get_console_overview(
 
     goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
     hypotheses = await _load_recent_hypotheses(clean_project, limit=limit)
+    experiences = await _load_console_experiences(clean_project, include_retired=False, limit=limit)
 
     return {
         "service": {
@@ -341,6 +407,30 @@ async def get_console_overview(
         "pending_approvals": pending_tickets,
         "watch_goals": goals,
         "recent_hypotheses": hypotheses,
+        "experiences": experiences,
+    }
+
+
+@router.get("/experiences")
+async def get_console_experiences(
+    project_id: Optional[str] = Query(default=None),
+    query: Optional[str] = Query(default=None),
+    include_retired: bool = Query(default=False),
+    limit: int = Query(default=30, ge=1, le=100),
+) -> dict[str, Any]:
+    """Read-only sanitized team experiences (lessons) ledger view for the console."""
+    clean_project = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+    items = await _load_console_experiences(
+        clean_project,
+        query=query,
+        include_retired=include_retired,
+        limit=limit,
+    )
+    return {
+        "project_id": clean_project,
+        "experiences": items,
+        "total": len(items),
+        "needs_review_count": sum(1 for item in items if item.get("needs_review")),
     }
 
 

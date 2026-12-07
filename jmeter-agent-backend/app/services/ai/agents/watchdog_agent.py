@@ -1,3 +1,5 @@
+import json
+import hashlib
 """Code-level read-only WatchdogAgent for proactive regression triage and Git diff attribution.
 
 Architectural invariants:
@@ -281,7 +283,19 @@ class WatchdogAgent:
                 f"若 {metric_name} 恢复至基线/需求阈值以内则证实，否则证伪。"
             )
             raw_metric_l = str(metric_name).lower()
-            if 'p95' in raw_metric_l:
+            if 'ttft' in raw_metric_l and 'p95' in raw_metric_l:
+                prediction_metric = 'ttft_p95'
+            elif 'ttft' in raw_metric_l and 'p99' in raw_metric_l:
+                prediction_metric = 'ttft_p99'
+            elif 'ttft' in raw_metric_l:
+                prediction_metric = 'ttft_avg'
+            elif 'tpot' in raw_metric_l:
+                prediction_metric = 'tpot_avg'
+            elif 'tokens_per_sec' in raw_metric_l or 'tok/s' in raw_metric_l:
+                prediction_metric = 'tokens_per_sec'
+            elif 'interruption' in raw_metric_l:
+                prediction_metric = 'stream_interruption_rate'
+            elif 'p95' in raw_metric_l:
                 prediction_metric = 'p95'
             elif 'p99' in raw_metric_l:
                 prediction_metric = 'p99'
@@ -295,7 +309,7 @@ class WatchdogAgent:
                 prediction_metric = raw_metric_l
             direction_op = str(top_reg.get('operator') or '').lower()
             if not direction_op:
-                direction_op = 'gte' if prediction_metric == 'throughput' else 'lte'
+                direction_op = 'gte' if prediction_metric in ('throughput', 'tokens_per_sec') else 'lte'
             prediction_obj: Optional[dict[str, Any]] = None
             target_val = top_reg.get('expected') if top_reg.get('expected') is not None else top_reg.get('baseline')
             per_label_keys = set((getattr(execution.summary, 'per_label', None) or {}).keys())
@@ -335,8 +349,11 @@ class WatchdogAgent:
             hyp_id: Optional[str] = None
             if persist_hypotheses:
                 try:
+                    det_hyp_id = hashlib.sha256(
+                        json.dumps([execution.id, 'watchdog', prediction_metric, resolved_label or ''], ensure_ascii=False).encode()
+                    ).hexdigest()
                     hyp = Hypothesis(
-                        hypothesis_id='',
+                        hypothesis_id=det_hyp_id,
                         source_execution_id=execution.id,
                         project_id=execution.project_id or 'default',
                         module=execution.test_plan_id or execution.id,
@@ -351,7 +368,7 @@ class WatchdogAgent:
                         falsification_design=falsification,
                         prediction=prediction_obj,
                     )
-                    hyp_id = await hypothesis_ledger.add(hyp)
+                    hyp_id = await hypothesis_ledger.add(hyp, if_absent=True)
                 except Exception as err:
                     logger.warning('Watchdog failed to persist hypothesis for %s: %s', execution.id, err)
 

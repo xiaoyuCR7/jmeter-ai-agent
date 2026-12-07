@@ -145,20 +145,59 @@ def save_analysis_markdown(report_dir: str, execution_id: str, analysis) -> str:
         return ""
 
 
-async def analysis_evidence(execution):
-    """The same requirement verdicts, baseline comparison and server metrics the report shows."""
+async def _analysis_evidence_bundle(execution):
+    """Return (evidence_text, verdict, comparison_numbers, recalled_experience_ids)."""
     from app.services.evidence import build_evidence, comparison_values, format_for_prompt
     try:
         evidence = await build_evidence(execution, execution.summary)
     except Exception as error:
         logger.warning("Evidence unavailable for analysis of %s: %s", execution.id, error)
-        return "", None, []
+        return "", None, [], []
     req = evidence.requirements
     verdict = {"verdict": req.verdict, "passed": req.passed, "failed": req.failed, "missing": req.missing}
     from app.services.ai.analysis_context import recall
     remembered = await recall(execution)
-    return (format_for_prompt(evidence) + remembered.text, verdict,
-            [*comparison_values(evidence), *remembered.numbers])
+    return (
+        format_for_prompt(evidence) + remembered.text,
+        verdict,
+        [*comparison_values(evidence), *remembered.numbers],
+        list(remembered.experience_ids or []),
+    )
+
+
+async def analysis_evidence(execution):
+    """The same requirement verdicts, baseline comparison and server metrics the report shows."""
+    text, verdict, numbers, _ = await _analysis_evidence_bundle(execution)
+    return text, verdict, numbers
+
+
+def _cite_referenced_experiences(analysis: ReportAnalysis, experience_ids: list[str]) -> None:
+    """Increment cited_count only for recalled lessons actually referenced in a completed report."""
+    if not experience_ids or getattr(analysis, 'analysis_status', '') != 'completed':
+        return
+    from app.services.ai.memory import experience
+    parts = [
+        analysis.overall_assessment or '',
+        analysis.timeline_analysis or '',
+        analysis.conclusion or '',
+        *(analysis.key_findings or []),
+        *(analysis.performance_bottlenecks or []),
+        *(analysis.error_analysis or []),
+        *(analysis.recommendations or []),
+        *(analysis.risk_areas or []),
+    ]
+    report_text = '\n'.join(str(p) for p in parts).lower()
+    if not report_text.strip():
+        return
+    matched = []
+    for doc_id in experience_ids:
+        doc = experience.lesson_store.get(doc_id)
+        if doc is None:
+            continue
+        if doc.title.lower() in report_text or doc.id[:8].lower() in report_text:
+            matched.append(doc)
+    if matched:
+        experience.cite(matched)
 
 
 HYPOTHESIS_MAX_AGE_DAYS = 30
@@ -173,10 +212,16 @@ async def record_facts(execution: TestExecutionInfo):
     scope = await load_execution_scope(execution.id)
     if not scope or not os.path.isfile(jtl_path):
         return
-    config = (execution.context_snapshot or {}).get('test_config') or {}
+    snapshot = execution.context_snapshot or {}
+    config = snapshot.get('test_config') or {}
+    git_info = snapshot.get('git') or snapshot.get('git_context') or {}
+    git_sha = (
+        str(git_info.get('git_sha') or git_info.get('head_sha') or git_info.get('sha') or '').strip()
+        if isinstance(git_info, dict) else ''
+    ) or 'unknown'
     fact = await asyncio.to_thread(
         fact_ledger.compute_from_summary, summary=execution.summary, execution_id=execution.id, jtl_path=jtl_path,
-        module=execution.test_plan_id, version='unknown', test_type=config.get('test_type', ''))
+        module=execution.test_plan_id, version=git_sha, test_type=config.get('test_type', ''))
     fact.context_scope = scope
     for key, value in run_context(execution).items():
         setattr(fact, key, value)
@@ -281,7 +326,7 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
     test_config = (execution.context_snapshot or {}).get('test_config') or {}
     try:
         analyzer = TestAnalyzer(model_type=ai_model)  # None: the factory picks the default model
-        evidence_text, verdict, comparison_numbers = await analysis_evidence(execution)
+        evidence_text, verdict, comparison_numbers, recalled_exp_ids = await _analysis_evidence_bundle(execution)
         analysis = await analyzer.analyze(
             summary_data=execution.summary.model_dump(), test_config=test_config,
             test_type=test_config.get("test_type", "unknown"), evidence_text=evidence_text, lang=lang)
@@ -297,6 +342,8 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
                 if len((rewritten.fact_check or {}).get('mismatches', [])) < len(wrong):
                     rewritten.fact_check['corrected_from'] = len(wrong)
                     analysis = rewritten
+        if recalled_exp_ids:
+            await asyncio.to_thread(_cite_referenced_experiences, analysis, recalled_exp_ids)
         return analysis
     except Exception as error:
         logger.warning("AI analysis failed for %s: %s", execution.id, error)
