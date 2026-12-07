@@ -14,7 +14,7 @@
 2. **数字编造**：让模型读完 JTL 日志写分析报告，经常把 P95、TPS 写漂，审报告比自己跑还累。
 3. **测不了 AI 网关**：传统工具只看 HTTP 总耗时，看不到 LLM 流式输出的 TTFT（首字延迟）、TPOT（单 token 延迟）、Tokens/s 和断流率，也没法压 Streamable-HTTP 的 MCP Server。
 
-所以我们把之前的桌面压测工具彻底升级成了一个 **Headless-First 的压测执行与证据后端**（MIT 开源）：`jmeter-ai-agent`。
+所以我们把之前的桌面压测工具彻底升级成了一个 **Headless-First 的压测执行与证据后端**（Apache 2.0 开源）：`jmeter-ai-agent`。
 
 ### 核心做了什么
 
