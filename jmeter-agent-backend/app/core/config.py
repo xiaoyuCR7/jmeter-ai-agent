@@ -236,10 +236,11 @@ def validate_deployment_security():
         if not valid_tokens:
             raise RuntimeError('Headless mode requires at least one non-empty token in MCP_API_TOKENS')
         approval_tokens = [t.strip() for t in settings.APPROVAL_API_TOKENS if isinstance(t, str) and t.strip()]
-        legacy_approval = settings.APPROVAL_API_TOKEN.strip()
-        if legacy_approval and legacy_approval not in approval_tokens:
-            approval_tokens.append(legacy_approval)
         admin_tokens = [t.strip() for t in settings.ADMIN_API_TOKENS if isinstance(t, str) and t.strip()]
+        if not approval_tokens and not admin_tokens:
+            legacy_approval = settings.APPROVAL_API_TOKEN.strip()
+            if legacy_approval:
+                approval_tokens.append(legacy_approval)
         if any(t in valid_tokens for t in approval_tokens):
             raise RuntimeError('APPROVAL_API_TOKEN / APPROVAL_API_TOKENS must not overlap with MCP_API_TOKENS')
         if any(t in valid_tokens for t in admin_tokens):

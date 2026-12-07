@@ -127,7 +127,14 @@ class LocalAccessMiddleware:
                     is_readonly_console = (
                         is_http_get and bool(_HEADLESS_READONLY_CONSOLE_PATH.match(path))
                     )
-                    if not (is_mcp_route or is_readonly_approval_list or is_readonly_pr_comment or is_readonly_goals or is_readonly_console):
+                    if is_mcp_route:
+                        if not local_access.is_mcp_authorized(scope):
+                            return await _deny(
+                                scope, receive, send, 403,
+                                'MCP token required for MCP endpoints',
+                                code='privileged_token_required',
+                            )
+                    elif not (is_readonly_approval_list or is_readonly_pr_comment or is_readonly_goals or is_readonly_console):
                         is_approval_route = bool(_HEADLESS_APPROVAL_PATH.match(path))
                         if is_approval_route:
                             if not local_access.is_approval_authorized(scope):

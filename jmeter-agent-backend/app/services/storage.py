@@ -253,6 +253,10 @@ class SharedStore:
         if row is None:
             return None
         whole = self._execution_value(row)
+        if isinstance(cache, ExecutionCache):
+            newer = cache.peek_hot(execution_id)
+            if newer is not None:
+                return newer
         self.set_execution(execution_id, whole, persisted=True)
         return whole
 

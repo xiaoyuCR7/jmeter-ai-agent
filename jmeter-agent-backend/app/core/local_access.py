@@ -83,19 +83,25 @@ def _matches_any(candidate: str | None, tokens: list[str]) -> bool:
     )
 
 
+def _normalized_token_list(attr: str) -> list[str]:
+    return [t.strip() for t in getattr(settings, attr, []) if isinstance(t, str) and t.strip()]
+
+
 def _effective_approval_tokens() -> list[str]:
-    tokens = [t.strip() for t in getattr(settings, 'APPROVAL_API_TOKENS', []) if isinstance(t, str) and t.strip()]
+    explicit_approval = _normalized_token_list('APPROVAL_API_TOKENS')
+    explicit_admin = _normalized_token_list('ADMIN_API_TOKENS')
+    if explicit_approval or explicit_admin:
+        # Legacy single-token fallback is disabled once either split token list is configured.
+        return explicit_approval
     legacy = (getattr(settings, 'APPROVAL_API_TOKEN', '') or '').strip()
-    if legacy and legacy not in tokens:
-        tokens.append(legacy)
-    return tokens
+    return [legacy] if legacy else []
 
 
 def _effective_admin_tokens() -> list[str]:
-    explicit_admin = [t.strip() for t in getattr(settings, 'ADMIN_API_TOKENS', []) if isinstance(t, str) and t.strip()]
+    explicit_admin = _normalized_token_list('ADMIN_API_TOKENS')
     if explicit_admin:
         return explicit_admin
-    explicit_approval = [t.strip() for t in getattr(settings, 'APPROVAL_API_TOKENS', []) if isinstance(t, str) and t.strip()]
+    explicit_approval = _normalized_token_list('APPROVAL_API_TOKENS')
     if explicit_approval:
         # Explicit APPROVAL_API_TOKENS isolates approval from admin routes.
         return []
@@ -108,6 +114,16 @@ def is_authorized(scope) -> bool:
     bearer = _extract_bearer(connection)
     if settings.DEPLOY_MODE == 'headless':
         allowed = list(settings.MCP_API_TOKENS) + _effective_approval_tokens() + _effective_admin_tokens()
+        return _matches_any(bearer, allowed)
+    return token_matches(connection.cookies.get(COOKIE_NAME)) or token_matches(bearer)
+
+
+def is_mcp_authorized(scope) -> bool:
+    """MCP execution check: approval-only tokens cannot invoke MCP tools."""
+    connection = HTTPConnection(scope)
+    bearer = _extract_bearer(connection)
+    if settings.DEPLOY_MODE == 'headless':
+        allowed = list(settings.MCP_API_TOKENS) + _effective_admin_tokens()
         return _matches_any(bearer, allowed)
     return token_matches(connection.cookies.get(COOKIE_NAME)) or token_matches(bearer)
 

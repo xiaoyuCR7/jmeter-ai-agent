@@ -150,9 +150,12 @@ def get_engine():
         )
         # Enable WAL mode, busy_timeout, synchronous=NORMAL, and BEGIN IMMEDIATE on SQLite
         if "sqlite" in db_url:
+            is_memory = ":memory:" in db_url or "mode=memory" in db_url.lower()
+
             @event.listens_for(_engine.sync_engine, "connect")
             def set_sqlite_pragma(dbapi_connection, connection_record):
-                dbapi_connection.isolation_level = None
+                if not is_memory:
+                    dbapi_connection.isolation_level = None
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA foreign_keys=ON")
@@ -160,9 +163,10 @@ def get_engine():
                 cursor.execute("PRAGMA synchronous=NORMAL")
                 cursor.close()
 
-            @event.listens_for(_engine.sync_engine, "begin")
-            def do_begin(conn):
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if not is_memory:
+                @event.listens_for(_engine.sync_engine, "begin")
+                def do_begin(conn):
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
     return _engine
 
 
