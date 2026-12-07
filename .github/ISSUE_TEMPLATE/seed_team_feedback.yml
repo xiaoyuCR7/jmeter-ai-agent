@@ -1,0 +1,74 @@
+name: Seed Team Feedback & Onboarding
+description: Share feedback from trying jmeter-ai-agent with your AI coding assistant, CI PR gate, or LLM/MCP benchmark workflow.
+title: "[Seed Feedback] "
+labels: ["feedback", "seed-team"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing **jmeter-ai-agent**! Tell us how your team used the headless MCP backend, policy guardrails, LLM/MCP load engines, or PR/IM evidence loop so we can prioritize what matters most.
+
+  - type: dropdown
+    id: workload_type
+    attributes:
+      label: Primary Workload Tested
+      description: Which load testing engine(s) did you try?
+      multiple: true
+      options:
+        - Apache JMeter 5.6.3 (HTTP / API / JMX)
+        - LLM SSE Streaming Benchmark (TTFT / TPOT / Tokens/s)
+        - Streamable-HTTP MCP Server Benchmark
+        - GoalRuntime Read-Only Regression Watch
+    validations:
+      required: true
+
+  - type: dropdown
+    id: assistant_client
+    attributes:
+      label: AI Assistant / Integration Surface
+      multiple: true
+      options:
+        - Claude Code (MCP + SKILL.md)
+        - Cursor (MCP)
+        - OpenAI Dots / Remote Webhook Bot
+        - GitHub Actions PR Performance Gate
+        - Local CLI (benchmarks/run_ai_benchmark.py)
+        - Optional Read-Only Console (--profile ui)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deploy_mode
+    attributes:
+      label: Deployment Mode
+      options:
+        - Docker Compose (headless)
+        - Docker Compose + Read-Only Console (--profile ui)
+        - Local Python / Uvicorn (headless)
+        - Desktop Mode (FastAPI + Vue Workbench)
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_worked
+    attributes:
+      label: What worked well?
+      description: Which capabilities saved time or gave you confidence (e.g., FactValidator, policy.yaml approval tickets, TTFT knee detection, Slack/Feishu cards)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: friction_points
+    attributes:
+      label: Friction points or missing features
+      description: Where did you hit setup friction, policy confusion, or missing metrics/protocol support?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: Privacy & Secret Check
+      options:
+        - label: I confirm this report contains no real API keys, bearer tokens, internal webhook URLs, or proprietary hostnames.
+          required: true

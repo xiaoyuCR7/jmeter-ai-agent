@@ -1,0 +1,88 @@
+# English Launch Posts & Release Notes Drafts
+
+> Pre-publish checklist: replace every `[TODO: ...]` placeholder with verified links or measured numbers before posting. Never publish unverified figures.
+
+## 1. Show HN Draft
+
+**Title**: Show HN: jmeter-ai-agent – Policy-guarded MCP backend for JMeter, LLM SSE, and MCP load tests
+
+**Body**:
+
+Hi HN,
+
+We built **jmeter-ai-agent**, an open-source (MIT) headless load-testing execution and evidence backend designed for AI coding assistants (Claude Code, Cursor, OpenAI Dots) and CI pipelines.
+
+When we started letting coding agents run performance checks, three things kept breaking:
+1. **Safety**: Prompt instructions are not a guardrail—one typo can send load to production.
+2. **Numeric trust**: LLMs summarizing JTL logs frequently hallucinate P95/TPS numbers.
+3. **AI-native workloads**: Standard HTTP load tools don't track LLM streaming TTFT/TPOT/Tokens/s/interruption rate or Streamable-HTTP MCP session lifecycles.
+
+What it does:
+- **Dual engines**: Apache JMeter 5.6.3 for classic API/JMX plans, plus an async streaming engine for OpenAI/Anthropic-compatible LLM SSE gateways and Streamable-HTTP MCP servers.
+- **Policy-as-Code + SQLite approval tickets**: `policy.yaml` enforces host allow/deny rules, concurrency/duration caps, and opt-in `auto_approve_tools` (empty by default). Over-budget or unapproved calls pause with a request-hashed approval ticket instead of firing load blindly. Target API keys are referenced only via `BENCH_*` env var names.
+- **Deterministic evidence**: `FactLedger` persists parsed metrics and `FactValidator` checks extracted metric claims in reports against the ledger.
+- **Team loop**: Idempotent GitHub PR performance comments, one-way read-only Slack/Feishu cards (SSRF + DNS pinning + no-redirect), read-only `GoalRuntime` regression watch, and an optional static read-only console (`docker compose --profile ui up -d`).
+
+Try the 90-second local demo (loopback mock targets, no Java/Docker/API keys needed):
+
+```bash
+git clone https://github.com/xiaoyuCR7/jmeter-ai-agent.git
+cd jmeter-ai-agent
+pip install -r jmeter-agent-backend/requirements.txt
+python3 docs/launch/demo_90s_runner.py
+```
+
+Repo: https://github.com/xiaoyuCR7/jmeter-ai-agent
+Demo video: [TODO: Add recording URL]
+
+Happy to hear feedback on the policy model, MCP tool design, or streaming metrics!
+
+## 2. Reddit `r/sre` Draft
+
+**Title**: Built an open-source, policy-guarded load testing backend for AI agents & CI (JMeter + LLM SSE TTFT/TPOT + MCP Server)
+
+**Body**:
+
+If your team is experimenting with Claude Code / Cursor or automated PR gates for performance testing, you've probably hit the same guardrail problem we did: letting an agent run raw load scripts is risky, and letting an LLM summarize raw latency logs leads to hallucinated percentiles.
+
+We open-sourced **jmeter-ai-agent** (`https://github.com/xiaoyuCR7/jmeter-ai-agent`) to solve this as a headless MCP + REST backend:
+- **Fail-closed headless deployment**: Requires `MCP_API_TOKENS` + separate `APPROVAL_API_TOKEN`, binds `127.0.0.1` by default, and enforces `policy.yaml` (opt-in `auto_approve_tools: []` by default, host allow/deny lists, thread/duration caps, TOCTOU-checked SQLite approval tickets).
+- **LLM SSE & MCP load engines alongside JMeter 5.6.3**: Measures TTFT P50/P95/P99, TPOT, Tokens/s, and stream interruption rate alongside standard JMeter JTL metrics.
+- **Deterministic verification & read-only alerting**: `FactValidator` checks extracted metric claims against `FactLedger`; `GoalRuntime` runs strictly read-only regression checks and pushes one-way Slack/Feishu cards (never triggering load from chat).
+
+You can run a 90-second local demo against loopback mocks without Java or external keys:
+
+```bash
+pip install -r jmeter-agent-backend/requirements.txt
+python3 docs/launch/demo_90s_runner.py
+```
+
+[TODO: Add real staging benchmark observations or link to your benchmark write-up]
+
+Would love SRE feedback on the approval ticket flow and what guardrails you'd expect before wiring this into staging CI.
+
+## 3. GitHub Release Notes Draft (`v1.0.0`)
+
+**Title**: `v1.0.0` — Headless MCP Load-Testing Backend, LLM/MCP Engines & Ecosystem Launch
+
+### Highlights
+
+- **Headless-First MCP & Policy Engine**: Streamable-HTTP MCP endpoint (`/mcp`), strict `MCP_API_TOKENS` vs `APPROVAL_API_TOKEN` separation, fail-closed `policy.yaml` with opt-in `auto_approve_tools: []` default, and SQLite approval tickets with request/JMX SHA-256 binding.
+- **AI-Native Load Engines**: Native `AsyncStreamEngine` for OpenAI/Anthropic-compatible LLM SSE (`TTFT`, `TPOT`, `Tokens/s`, `stream_interruption_rate`) and Streamable-HTTP MCP Server load testing alongside Apache JMeter 5.6.3.
+- **Deterministic Evidence & Read-Only Watch**: `FactLedger` + `FactValidator` metric-claim verification, idempotent GitHub PR Performance Gate comments, and crash-recoverable read-only `GoalRuntime` regression watches.
+- **Ecosystem Distribution**:
+  - One-way read-only Slack Block Kit & Feishu Interactive Card adapters (with HMAC-SHA256 signing and SSRF/DNS-pinning protection).
+  - Production-ready `docker-compose.yml` + optional static read-only Evidence & Approval Console (`--profile ui`).
+  - Bilingual `README.md` / `README.zh-CN.md`, assistant & team integration guides (`docs/guides/`), and 90-second local demo kit (`docs/launch/demo_90s_runner.py`).
+
+### Quick Start
+
+```bash
+cp .env.example .env
+# Edit MCP_API_TOKENS and APPROVAL_API_TOKEN in .env
+docker compose up -d
+# Optional read-only console on http://127.0.0.1:8080
+docker compose --profile ui up -d
+```
+
+[TODO: Add link to recorded 90-second demo video and v1.0.0 changelog compare URL]
