@@ -68,9 +68,8 @@ def default_environments(environment):
         variables=environment.variables, headers=environment.headers)], active_id="env_default")
 
 
-def check_environment_limits(environment, content: bytes, confirm_production: bool):
-    """An environment's thread cap always holds; a production one also waits for an explicit yes."""
-    threads = sum(group['threads'] for group in jmx_lint.planned_load(content))
+def check_environment_thread_and_production_limits(environment, threads: int, confirm_production: bool):
+    """Enforce an environment's thread cap and production confirmation gate for any engine."""
     if environment.max_threads and threads > environment.max_threads:
         raise ValueError(tr(
             f'计划共 {threads} 个线程，超过环境「{environment.name}」允许的上限 '
@@ -79,6 +78,12 @@ def check_environment_limits(environment, content: bytes, confirm_production: bo
             f'"{environment.name}" allows; use fewer threads or raise the limit in the environment settings'))
     if environment.kind == 'production' and not confirm_production:
         raise ProductionRunNeedsConfirmation(environment.name, environment.base_url, threads)
+
+
+def check_environment_limits(environment, content: bytes, confirm_production: bool):
+    """An environment's thread cap always holds; a production one also waits for an explicit yes."""
+    threads = sum(group['threads'] for group in jmx_lint.planned_load(content))
+    check_environment_thread_and_production_limits(environment, threads, confirm_production)
 
 
 def _directory_project(path):
@@ -535,6 +540,7 @@ class ExecutionLifecycle:
         callback_url: str | None = None,
         callback_tag: str | None = None,
         git_context: dict | None = None,
+        confirm_production: bool = False,
     ) -> TestExecutionInfo:
         """Prepare a zero-Java native workload snapshot; runtime credentials stay strictly in memory."""
         if self._closed:
@@ -584,10 +590,8 @@ class ExecutionLifecycle:
             fingerprint = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
 
         req_concurrency = max(1, int(workload_spec.get('concurrency') or 1))
-        if active is not None and active.max_threads and req_concurrency > active.max_threads:
-            raise ValueError(tr(
-                f'原生负载并发数 {req_concurrency} 超过环境「{active.name}」允许的上限 {active.max_threads}',
-                f'Requested concurrency ({req_concurrency}) exceeds environment "{active.name}" max_threads ({active.max_threads})'))
+        if active is not None:
+            check_environment_thread_and_production_limits(active, req_concurrency, confirm_production)
 
         full_runtime_url = str(runtime_target_url or workload_spec.get('target_url') or '').strip()
         safe_spec = self._strip_sensitive_workload_keys(dict(workload_spec))
@@ -737,6 +741,7 @@ class ExecutionLifecycle:
         callback_url: str | None = None,
         callback_tag: str | None = None,
         git_context: dict | None = None,
+        confirm_production: bool = False,
         **kwargs,
     ) -> TestExecutionInfo:
         execution = await self.prepare_native_workload(
@@ -751,6 +756,7 @@ class ExecutionLifecycle:
             callback_url=callback_url,
             callback_tag=callback_tag,
             git_context=git_context,
+            confirm_production=confirm_production,
         )
         self.submit_prepared(execution, **kwargs)
         return execution
@@ -804,12 +810,14 @@ class ExecutionLifecycle:
                 if evaluator.config is None:
                     policy_denial = evaluator.load_error or 'Policy file could not be loaded'
                 elif is_native_engine and isinstance(workload_data, dict):
-                    raw_target = str(workload_data.get('target_url') or '')
+                    raw_target = str(self._runtime_target_urls.get(execution_id) or workload_data.get('target_url') or '')
                     host = _normalize_host(raw_target)
                     if not host:
                         policy_denial = 'Native workload target_url host could not be resolved'
                     elif _matches_patterns(host, evaluator.config.denied_hosts):
                         policy_denial = f"Target host '{host}' matches denied_hosts policy"
+                    elif evaluator.config.allowed_hosts and not _matches_patterns(host, evaluator.config.allowed_hosts):
+                        policy_denial = f"Target host '{host}' is not in allowed_hosts policy"
                 else:
                     try:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
@@ -832,7 +840,10 @@ class ExecutionLifecycle:
                                 policy_denial = f"Target host '{host}' matches denied_hosts policy"
                                 break
                 if policy_denial is not None:
-                    if not is_native_engine and execution.jmx_path:
+                    if is_native_engine:
+                        self._runtime_headers.pop(execution_id, None)
+                        self._runtime_target_urls.pop(execution_id, None)
+                    elif execution.jmx_path:
                         try:
                             await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
                         except Exception as scrub_err:
