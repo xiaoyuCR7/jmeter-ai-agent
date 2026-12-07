@@ -169,6 +169,20 @@ class GoalRuntime:
             self._locks[goal_id] = lock
         return lock
 
+    @staticmethod
+    async def _prune_old_run_logs(session, goal_id: str, keep: int = 200) -> None:
+        keep_ids_stmt = (
+            select(GoalRunLogModel.id)
+            .where(GoalRunLogModel.goal_id == goal_id)
+            .order_by(GoalRunLogModel.started_at.desc())
+            .offset(keep)
+        )
+        old_ids = [r[0] for r in (await session.execute(keep_ids_stmt)).all()]
+        if old_ids:
+            await session.execute(
+                delete(GoalRunLogModel).where(GoalRunLogModel.id.in_(old_ids))
+            )
+
     async def create_goal(
         self,
         *,
@@ -473,6 +487,8 @@ class GoalRuntime:
                     ):
                         checkpoint["last_alerted_execution_id"] = item_exec_id
                         checkpoint["last_alert_at"] = now_done.isoformat()
+                        if item.get("fingerprint"):
+                            checkpoint["last_alert_fingerprint"] = item["fingerprint"]
             else:
                 remaining.append(
                     {
@@ -480,6 +496,7 @@ class GoalRuntime:
                         "gate_status": item_gate,
                         "delivery_id": send_res.get("delivery_id") or delivery_id,
                         "failed_destinations": failed_dests,
+                        "fingerprint": item.get("fingerprint"),
                         "payload": payload,
                     }
                 )
@@ -534,7 +551,7 @@ class GoalRuntime:
                 goal_deterministic = bool(goal.deterministic_only)
                 goal_callback = goal.callback_url_internal
 
-                has_pending_alerts = bool(checkpoint.get("pending_alerts"))
+                has_pending_alerts = bool(initial_pending)
                 last_seen_snapshot = checkpoint.get("last_seen_execution_id")
 
             # Fast-path noop watermark check outside the first session so nested BEGIN IMMEDIATE never self-locks.
@@ -616,6 +633,7 @@ class GoalRuntime:
                                 finished + timedelta(seconds=goal_interval) if still_pending else None
                             )
                             goal.updated_at = finished
+                        await self._prune_old_run_logs(session, goal_id)
                         await session.commit()
                         if goal is not None:
                             await session.refresh(goal)
@@ -664,6 +682,7 @@ class GoalRuntime:
                             if goal.status == "active":
                                 goal.next_run_at = finished + timedelta(seconds=goal_interval)
                             goal.updated_at = finished
+                        await self._prune_old_run_logs(session, goal_id)
                         await session.commit()
                         if goal is not None:
                             await session.refresh(goal)
@@ -761,6 +780,7 @@ class GoalRuntime:
                                 "gate_status": report.gate_status,
                                 "delivery_id": send_res.get("delivery_id") or delivery_id,
                                 "failed_destinations": failed_dests,
+                                "fingerprint": regression_fp,
                                 "payload": alert_payload,
                             }
                         )
@@ -813,17 +833,7 @@ class GoalRuntime:
                             )
                         elif goal.status == "active":
                             goal.next_run_at = finished + timedelta(seconds=goal_interval)
-                    keep_ids_stmt = (
-                        select(GoalRunLogModel.id)
-                        .where(GoalRunLogModel.goal_id == goal_id)
-                        .order_by(GoalRunLogModel.started_at.desc())
-                        .offset(200)
-                    )
-                    old_ids = [r[0] for r in (await session.execute(keep_ids_stmt)).all()]
-                    if old_ids:
-                        await session.execute(
-                            delete(GoalRunLogModel).where(GoalRunLogModel.id.in_(old_ids))
-                        )
+                    await self._prune_old_run_logs(session, goal_id)
                     await session.commit()
                     if goal is not None:
                         await session.refresh(goal)
@@ -889,6 +899,7 @@ class GoalRuntime:
                             elif goal.status == "active":
                                 backoff = min(goal_interval * (2 ** min(failures, 4)), MAX_BACKOFF_SECONDS)
                                 goal.next_run_at = finished + timedelta(seconds=backoff)
+                    await self._prune_old_run_logs(session, goal_id)
                     await session.commit()
                     if goal is not None:
                         await session.refresh(goal)

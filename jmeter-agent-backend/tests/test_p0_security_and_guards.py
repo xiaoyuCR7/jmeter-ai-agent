@@ -418,3 +418,94 @@ def test_notifications_pinned_transport_fail_closed():
     with patch.object(notifications.httpx, "AsyncHTTPTransport", return_value=_BrokenTransport()):
         with pytest.raises(RuntimeError, match="SSRF DNS pinning unavailable"):
             notifications._build_pinned_transport("hooks.example.com", ("93.184.216.34",))
+
+
+@pytest.mark.asyncio
+async def test_mcp_resource_projects_masks_legacy_environment_secrets():
+    from app.models.schemas import ProjectEnvironment
+
+    await init_db()
+    legacy_secret = "sk-LEGACY-ENV-SECRET-VALUE-777"
+    project = ProjectInfo(
+        id="proj-legacy-secret-test",
+        name="Legacy Secret Project",
+        environment=ProjectEnvironment(
+            base_url="https://staging.example.com",
+            headers={"Authorization": f"Bearer {legacy_secret}", "X-Tenant": "acme"},
+            variables={"api_token": legacy_secret, "region": "us-west"},
+        ),
+    )
+    await persist_project(project, create=True)
+
+    server = MCPServer()
+    res = await server._handle_resources_read({"uri": "resource://projects"})
+    raw_text = res["contents"][0]["text"]
+    assert legacy_secret not in raw_text
+    parsed = json.loads(raw_text)
+    proj_row = next(p for p in parsed["projects"] if p["id"] == "proj-legacy-secret-test")
+    assert proj_row["environment"]["headers"]["Authorization"] == SECRET_MASK
+    assert proj_row["environment"]["headers"]["X-Tenant"] == "acme"
+    assert proj_row["environment"]["variables"]["api_token"] == SECRET_MASK
+    assert proj_row["environment"]["variables"]["region"] == "us-west"
+
+
+@pytest.mark.asyncio
+async def test_legacy_approval_token_disabled_on_split_and_approval_token_blocked_from_mcp(monkeypatch):
+    await init_db()
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "MCP_API_TOKENS", ["mcp-only-tok"])
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "legacy-old-tok")
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKENS", ["appr-split-tok"])
+    monkeypatch.setattr(settings, "ADMIN_API_TOKENS", ["admin-split-tok"])
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", ["localhost", "127.0.0.1"])
+    validate_deployment_security()
+
+    transport = httpx.ASGITransport(app=fastapi_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        # Legacy APPROVAL_API_TOKEN is rejected (401) once split lists are configured
+        r_legacy = await client.get(
+            "/api/v1/approvals",
+            headers={"Authorization": "Bearer legacy-old-tok"},
+        )
+        assert r_legacy.status_code == 401
+
+        # Approval-only token is blocked (403) from executing MCP tools on /api/v1/mcp
+        r_mcp = await client.post(
+            "/api/v1/mcp",
+            headers={"Authorization": "Bearer appr-split-tok"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert r_mcp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_send_goal_event_contains_pinned_transport_runtime_error(monkeypatch):
+    monkeypatch.setattr(settings, "WEBHOOK_URL", "https://global.example.com/hook")
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", ["cb.example.com"])
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOW_PRIVATE_IPS", False)
+
+    class _BrokenTransport:
+        _pool = object()
+
+    delivered_global = []
+
+    async def fake_post(client, url, body, headers, *, max_bytes=200):
+        delivered_global.append(url)
+        return 200, "ok"
+
+    monkeypatch.setattr(notifications, "_post", fake_post)
+    monkeypatch.setattr(
+        notifications,
+        "resolve_and_validate_callback_url",
+        lambda url, require_whitelist=True: (url, ("93.184.216.34",)),
+    )
+    with patch.object(notifications.httpx, "AsyncHTTPTransport", return_value=_BrokenTransport()):
+        res = await notifications.send_goal_event(
+            "goal.alert",
+            {"goal_id": "goal-contain"},
+            callback_url="https://cb.example.com/hook",
+        )
+    assert res["delivered"] is False
+    assert res["succeeded_destinations"] == ["global"]
+    assert res["failed_destinations"] == ["callback"]
+    assert delivered_global == ["https://global.example.com/hook"]

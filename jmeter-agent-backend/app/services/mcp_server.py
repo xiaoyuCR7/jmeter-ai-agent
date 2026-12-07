@@ -453,13 +453,35 @@ class MCPServer:
 
         # Resolve dynamic resources
         if uri == "resource://projects":
+            from app.models.schemas import SECRET_MASK
             from app.services.db_store import db_store
             from app.services.storage import SharedStore
+            _LEGACY_SECRET_TOKENS = (
+                "authorization", "api_key", "apikey", "api-key", "token",
+                "secret", "password", "passwd", "cookie", "private_key",
+                "access_key", "credential", "bearer",
+            )
             raw = await db_store.list_projects(limit=200)
-            sanitized = [
-                SharedStore._project_value(item).model_dump(mode="json")
-                for item in raw.get("projects", [])
-            ]
+            sanitized = []
+            for item in raw.get("projects", []):
+                proj_obj = SharedStore._project_value(item)
+                dumped = proj_obj.model_dump(mode="json")
+                known_secrets: set[str] = set()
+                if proj_obj.environments and proj_obj.environments.environments:
+                    for env_cfg in proj_obj.environments.environments:
+                        for sk in (env_cfg.secret_keys or []):
+                            if isinstance(sk, str) and sk.strip():
+                                known_secrets.add(sk.strip().lower())
+                legacy_env = dumped.get("environment")
+                if isinstance(legacy_env, dict):
+                    for map_key in ("headers", "variables"):
+                        mapping = legacy_env.get(map_key)
+                        if isinstance(mapping, dict):
+                            for k, v in list(mapping.items()):
+                                kl = str(k).strip().lower()
+                                if v and (kl in known_secrets or any(tok in kl for tok in _LEGACY_SECRET_TOKENS)):
+                                    mapping[k] = SECRET_MASK
+                sanitized.append(dumped)
             result = {"projects": sanitized, "total": raw.get("total", len(sanitized))}
             data = json.dumps(result, ensure_ascii=False, default=str)
         elif uri == "resource://test-plans":
