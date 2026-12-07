@@ -1,0 +1,340 @@
+"""Strictly read-only, sanitized aggregation endpoints for the optional Evidence & Approval Console.
+
+Every response strips host absolute paths, internal webhook URLs, and raw secrets.
+Write operations are never exposed here; approval decisions go through the dedicated
+privileged ``POST /api/v1/approvals/{ticket_id}/decide`` endpoint.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any, Optional
+
+from fastapi import APIRouter, HTTPException, Query
+
+from app.core.config import settings
+from app.services import im_channels, pr_reporter, requirements as requirements_service
+from app.services.ai.memory.fact_ledger import fact_ledger
+from app.services.ai.memory.hypothesis_ledger import hypothesis_ledger
+from app.services.confirmations import confirmations
+from app.services.db_store import db_store
+from app.services.goal_runtime import goal_runtime
+from app.services.notifications import _key_metrics, safe_error
+from app.services.storage import store
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/console", tags=["console"])
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _iso(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _sanitize_text(text: Any, *, limit: int = 300) -> str:
+    if not text:
+        return ""
+    return im_channels.sanitize_im_text(str(text), limit=limit)
+
+
+def _compact_summary(summary_obj: Any) -> Optional[dict[str, Any]]:
+    if summary_obj is None:
+        return None
+    raw = summary_obj.model_dump() if hasattr(summary_obj, "model_dump") else (
+        dict(summary_obj) if isinstance(summary_obj, dict) else None
+    )
+    if not raw:
+        return None
+    return _key_metrics(raw)
+
+
+def _derive_gate_status(status_val: str, req_verdict: Optional[dict[str, Any]]) -> str:
+    if isinstance(req_verdict, dict) and req_verdict.get("verdict") in ("pass", "fail", "incomplete"):
+        return str(req_verdict["verdict"])
+    if status_val == "failed":
+        return "fail"
+    if status_val == "completed":
+        return "ok"
+    return status_val or "unknown"
+
+
+def _sanitize_git_context(raw_ctx: Any) -> Optional[dict[str, Any]]:
+    """Return metadata-only Git context (never code diffs or local repository paths)."""
+    if not isinstance(raw_ctx, dict) or not raw_ctx:
+        return None
+    commits_out: list[dict[str, Any]] = []
+    for item in (raw_ctx.get("commits") or [])[:10]:
+        if not isinstance(item, dict):
+            continue
+        sha = str(item.get("git_sha") or item.get("sha") or "")[:12]
+        commits_out.append(
+            {
+                "sha": sha,
+                "author": _sanitize_text(item.get("author"), limit=80),
+                "subject": _sanitize_text(item.get("commit_message") or item.get("subject") or item.get("title"), limit=140),
+                "committed_at": _iso(item.get("committed_at") or item.get("date")),
+                "files_changed": item.get("files_changed") if isinstance(item.get("files_changed"), int) else None,
+            }
+        )
+    return {
+        "branch": _sanitize_text(raw_ctx.get("branch"), limit=80) or None,
+        "head_sha": str(raw_ctx.get("head_sha") or raw_ctx.get("sha") or "")[:12] or None,
+        "base_sha": str(raw_ctx.get("base_sha") or "")[:12] or None,
+        "commits": commits_out,
+    }
+
+
+def _serialize_hypothesis(hyp: Any) -> dict[str, Any]:
+    return {
+        "hypothesis_id": hyp.hypothesis_id,
+        "source_execution_id": hyp.source_execution_id,
+        "project_id": hyp.project_id,
+        "module": _sanitize_text(hyp.module, limit=80),
+        "version": _sanitize_text(hyp.version, limit=60) or None,
+        "category": hyp.category.value if hasattr(hyp.category, "value") else str(hyp.category),
+        "statement": _sanitize_text(hyp.statement, limit=280),
+        "confidence": hyp.confidence,
+        "status": hyp.status.value if hasattr(hyp.status, "value") else str(hyp.status),
+        "testable_prediction": _sanitize_text(hyp.testable_prediction, limit=200) or None,
+        "verified_by_execution_id": hyp.verified_by_execution_id,
+        "refuted_by_execution_id": hyp.refuted_by_execution_id,
+        "updated_at": _iso(hyp.updated_at),
+    }
+
+
+def _serialize_fact_sheet(fact: Any) -> Optional[dict[str, Any]]:
+    """Return deterministic FactSheet metrics without leaking host ``jtl_path``."""
+    if fact is None:
+        return None
+    sm = fact.streaming_metrics
+    streaming_out = None
+    if sm is not None:
+        streaming_out = {
+            "kind": sm.kind,
+            "ttft_avg_ms": sm.ttft_avg_ms,
+            "ttft_percentiles": dict(sm.ttft_percentiles or {}),
+            "tpot_avg_ms": sm.tpot_avg_ms,
+            "tpot_p95_ms": sm.tpot_p95_ms,
+            "tokens_per_sec": sm.tokens_per_sec,
+            "total_output_tokens": sm.total_output_tokens,
+            "stream_interruption_rate": sm.stream_interruption_rate,
+            "protocol_errors": dict(sm.protocol_errors or {}),
+        }
+    return {
+        "execution_id": fact.execution_id,
+        "module": _sanitize_text(fact.module, limit=80),
+        "version": _sanitize_text(fact.version, limit=60) or None,
+        "test_type": fact.test_type,
+        "total_requests": fact.total_requests,
+        "failed_requests": getattr(fact, "failed_requests", None),
+        "error_rate": fact.error_rate,
+        "avg_response_time": fact.avg_response_time,
+        "min_response_time": fact.min_response_time,
+        "max_response_time": fact.max_response_time,
+        "throughput": fact.throughput,
+        "percentiles": dict(fact.percentiles or {}),
+        "streaming_metrics": streaming_out,
+        "created_at": _iso(getattr(fact, "created_at", None)),
+    }
+
+
+async def _load_recent_hypotheses(project_id: Optional[str], limit: int) -> list[dict[str, Any]]:
+    try:
+        if project_id:
+            items = await hypothesis_ledger.list_for_project(project_id, limit=limit)
+            return [_serialize_hypothesis(h) for h in items]
+        await hypothesis_ledger._ensure_table()
+        db = await hypothesis_ledger._get_db()
+        cursor = await db.execute(
+            "SELECT hypothesis_id, source_execution_id, module, version, test_type, category, "
+            "statement, confidence, status, supporting_facts, testable_prediction, falsification_design, "
+            "verified_by_execution_id, refuted_by_execution_id, verification_notes, created_at, updated_at, "
+            "project_id, prediction_json FROM hypotheses ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        )
+        rows = await cursor.fetchall()
+        return [_serialize_hypothesis(hypothesis_ledger._row_to_hypothesis(r)) for r in rows]
+    except Exception as exc:
+        logger.warning("Console overview could not load recent hypotheses: %s", exc)
+        return []
+
+
+async def _load_execution_hypotheses(execution_id: str) -> list[dict[str, Any]]:
+    try:
+        await hypothesis_ledger._ensure_table()
+        db = await hypothesis_ledger._get_db()
+        cursor = await db.execute(
+            "SELECT hypothesis_id, source_execution_id, module, version, test_type, category, "
+            "statement, confidence, status, supporting_facts, testable_prediction, falsification_design, "
+            "verified_by_execution_id, refuted_by_execution_id, verification_notes, created_at, updated_at, "
+            "project_id, prediction_json FROM hypotheses "
+            "WHERE source_execution_id = ? OR verified_by_execution_id = ? OR refuted_by_execution_id = ? "
+            "ORDER BY updated_at DESC LIMIT 30",
+            (execution_id, execution_id, execution_id),
+        )
+        rows = await cursor.fetchall()
+        return [_serialize_hypothesis(hypothesis_ledger._row_to_hypothesis(r)) for r in rows]
+    except Exception as exc:
+        logger.warning("Console execution detail could not load hypotheses for %s: %s", execution_id, exc)
+        return []
+
+
+def _format_execution_row(raw: dict[str, Any], plan_names: dict[str, str]) -> dict[str, Any]:
+    plan_id = raw.get("test_plan_id") or ""
+    plan_name = raw.get("test_plan_name") or plan_names.get(plan_id, "")
+    status_val = raw.get("status") or ""
+    if hasattr(status_val, "value"):
+        status_val = status_val.value
+    snapshot = raw.get("context_snapshot") if isinstance(raw.get("context_snapshot"), dict) else {}
+    engine = snapshot.get("engine") or raw.get("engine") or "jmeter"
+    summary_compact = _compact_summary(raw.get("summary") or raw.get("summary_data"))
+    ai_analysis = raw.get("ai_analysis")
+    req_verdict = None
+    if isinstance(ai_analysis, dict):
+        req_verdict = ai_analysis.get("requirements_verdict")
+    elif hasattr(ai_analysis, "requirements_verdict"):
+        req_verdict = ai_analysis.requirements_verdict
+    return {
+        "id": raw.get("id"),
+        "project_id": raw.get("project_id") or "",
+        "test_plan_id": plan_id,
+        "test_plan_name": _sanitize_text(plan_name, limit=120),
+        "status": str(status_val),
+        "report_status": str(raw.get("report_status") or ""),
+        "start_time": _iso(raw.get("start_time")),
+        "end_time": _iso(raw.get("end_time")),
+        "engine": _sanitize_text(engine, limit=40),
+        "summary": summary_compact,
+        "gate_status": _derive_gate_status(str(status_val), req_verdict),
+        "error": safe_error(raw["error_message"]) if raw.get("error_message") else None,
+    }
+
+
+@router.get("/overview")
+async def get_console_overview(
+    project_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    """Read-only sanitized overview for the Evidence & Approval Console."""
+    clean_project = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+
+    plan_names: dict[str, str] = {
+        pid: plan.name for pid, plan in store.test_plans.items() if getattr(plan, "name", None)
+    }
+
+    exec_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        db_rows = await db_store.list_executions(project_id=clean_project, limit=limit)
+        for row in db_rows:
+            if isinstance(row, dict) and row.get("id"):
+                exec_by_id[row["id"]] = row
+    except Exception as exc:
+        logger.warning("Console overview DB execution query failed: %s", exc)
+
+    for exe in store.executions.values():
+        if clean_project and exe.project_id != clean_project:
+            continue
+        exec_by_id[exe.id] = exe.model_dump()
+
+    sorted_execs = sorted(
+        exec_by_id.values(),
+        key=lambda r: str(_iso(r.get("start_time")) or _iso(r.get("created_at")) or ""),
+        reverse=True,
+    )[:limit]
+    executions_out = [_format_execution_row(r, plan_names) for r in sorted_execs]
+
+    pending_tickets = await confirmations.list_tickets(status="pending")
+    if clean_project:
+        pending_tickets = [t for t in pending_tickets if t.get("project") == clean_project]
+
+    goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
+    hypotheses = await _load_recent_hypotheses(clean_project, limit=limit)
+
+    return {
+        "service": {
+            "app_name": settings.APP_NAME,
+            "version": settings.APP_VERSION,
+            "deploy_mode": settings.DEPLOY_MODE,
+            "goal_runtime_enabled": bool(settings.GOAL_RUNTIME_ENABLED),
+            "configured_im_channels": im_channels.configured_channel_names(),
+        },
+        "executions": executions_out,
+        "pending_approvals": pending_tickets,
+        "watch_goals": goals,
+        "recent_hypotheses": hypotheses,
+    }
+
+
+@router.get("/executions/{execution_id}")
+async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
+    """Read-only sanitized evidence bundle for a single execution."""
+    if not _SAFE_ID_RE.match(execution_id or ""):
+        raise HTTPException(status_code=404, detail="Execution not found")
+
+    exe = store.get_execution(execution_id)
+    raw_dict: Optional[dict[str, Any]] = None
+    if exe is not None:
+        raw_dict = exe.model_dump()
+    else:
+        raw_dict = await db_store.get_execution(execution_id)
+        if raw_dict is None:
+            raise HTTPException(status_code=404, detail="Execution not found")
+
+    plan_id = raw_dict.get("test_plan_id") or ""
+    plan = store.get_test_plan(plan_id) if plan_id else None
+    plan_names = {plan_id: plan.name} if plan else {}
+    execution_meta = _format_execution_row(raw_dict, plan_names)
+
+    req_verdict_out: Optional[dict[str, Any]] = None
+    summary_obj = exe.summary if exe is not None else None
+    if summary_obj is not None:
+        try:
+            stored_req = await requirements_service.get_requirements(execution_meta["project_id"] or "default")
+            eval_res = requirements_service.evaluate_run(stored_req, summary_obj, exe.jmx_path if exe else None)
+            req_verdict_out = eval_res.model_dump() if hasattr(eval_res, "model_dump") else {
+                "verdict": eval_res.verdict,
+                "passed": eval_res.passed,
+                "failed": eval_res.failed,
+                "missing": eval_res.missing,
+                "items": [
+                    it.model_dump() if hasattr(it, "model_dump") else dict(it)
+                    for it in getattr(eval_res, "items", [])
+                ],
+            }
+        except Exception as exc:
+            logger.warning("Console execution detail requirements check unavailable for %s: %s", execution_id, exc)
+
+    fact = await fact_ledger.load(execution_id)
+    fact_out = _serialize_fact_sheet(fact)
+    hypotheses = await _load_execution_hypotheses(execution_id)
+
+    snapshot = raw_dict.get("context_snapshot") if isinstance(raw_dict.get("context_snapshot"), dict) else {}
+    git_context = _sanitize_git_context(snapshot.get("git_context"))
+
+    pr_comment_md: Optional[str] = None
+    fact_check: Optional[dict[str, Any]] = None
+    if summary_obj is not None or raw_dict.get("summary_data"):
+        try:
+            pr_res = await pr_reporter.build_pr_comment(execution_id)
+            pr_comment_md = pr_res.get("markdown")
+            fact_check = pr_res.get("fact_check")
+        except Exception as exc:
+            logger.warning("Console execution detail PR comment unavailable for %s: %s", execution_id, exc)
+
+    return {
+        "execution": execution_meta,
+        "summary": execution_meta["summary"],
+        "requirements_verdict": req_verdict_out,
+        "fact_sheet": fact_out,
+        "hypotheses": hypotheses,
+        "git_context": git_context,
+        "pr_comment_markdown": pr_comment_md,
+        "fact_check": fact_check,
+    }
