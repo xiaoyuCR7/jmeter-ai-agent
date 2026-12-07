@@ -2,6 +2,15 @@
 # Copy to policy.yaml and set POLICY_FILE=/app/policy.yaml in headless mode.
 # Any target outside allowed_hosts, over budget, targeting a production environment,
 # or containing unapproved scripts creates a SQLite approval ticket instead of auto-approving.
+#
+# Notes for Stage 3 capabilities:
+# - inspect_mcp_server enforces allowed_hosts / denied_hosts / metadata-IP SSRF checks.
+# - run_llm_benchmark & run_mcp_benchmark require finite duration_seconds <= max_duration_seconds
+#   and concurrency <= max_threads; credentials passed via api_key / headers are redacted in
+#   approval tickets and never written to disk.
+# - Watch goals (create_watch_goal / update_watch_goal_status) are strictly read-only with respect
+#   to load execution (WatchdogAgent + signed goal.alert webhooks only; never auto-trigger load).
+#   They are left commented out below so operators explicitly opt in if ticket-free writes are desired.
 
 allowed_hosts:
   - "staging.*"
@@ -24,6 +33,10 @@ auto_approve_tools:
   - trial_run_plan
   - run_llm_benchmark
   - run_mcp_benchmark
+  # Opt-in persistent write tools (require individual approval tickets unless uncommented):
+  # - generate_mcp_test_plan
+  # - create_watch_goal
+  # - update_watch_goal_status
 
 require_script_approval: true
 ticket_ttl_seconds: 86400

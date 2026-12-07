@@ -1,6 +1,6 @@
 ---
 name: jmeter-ai-agent
-description: Operate a self-hosted Headless JMeter AI Agent over MCP to design, validate, execute, and verify performance load tests with deterministic JTL/Prometheus evidence. Use when running load tests, capacity searches, regression checks, or analyzing JMeter performance reports.
+description: Operate a self-hosted Headless JMeter AI Agent over MCP to design, validate, execute, monitor, and verify JMeter, LLM SSE streaming, and MCP Server load tests with deterministic JTL/Prometheus evidence.
 ---
 
 # JMeter AI Agent (Headless MCP Execution Backend)
@@ -13,9 +13,9 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
    - Prefer `trial_run_plan(plan_id)` as the default preflight check before launching sustained load (`execute_test`) or capacity exploration (`start_capacity_search`). `trial_run_plan` executes a 1-user, 1-iteration copy under the project's active environment (with timers/schedules disabled), returns masked request/response samples and assertion outcomes, and leaves the saved `.jmx` and run history untouched.
    - If you are working with a raw `.jmx` path without a saved `plan_id` (or need a multi-iteration smoke check), prepare a **separate, bounded low-concurrency, short-duration smoke-test `.jmx`** (leaving the sustained-load `.jmx` unchanged), run `validate_jmx`, execute it via `execute_test`, and verify `get_execution_evidence` before starting sustained load.
    - Do not start sustained load if `trial_run_plan` or the bounded smoke run fails.
-2. **Never tight-loop poll**: `execute_test` and `start_capacity_search` return immediately after queueing/starting. Wait at intervals proportional to the planned test duration (for example, 30-120 seconds for multi-minute runs) rather than polling every few seconds.
+2. **Never tight-loop poll**: `execute_test`, `start_capacity_search`, `run_llm_benchmark`, and `run_mcp_benchmark` return immediately after queueing/starting. Wait at intervals proportional to the planned test duration (for example, 30-120 seconds for multi-minute runs) rather than polling every few seconds.
 3. **Always ground reports in deterministic evidence and verify numeric claims**:
-   - After a run completes, call `get_execution_evidence` before reporting any latency percentile (P50/P95/P99), TPS, error rate, or saturation status. Never invent or extrapolate metrics.
+   - After a run completes, call `get_execution_evidence` before reporting any latency percentile (P50/P95/P99), TTFT/TPOT, Tokens/s, stream interruption rate, TPS, error rate, or saturation status. Never invent or extrapolate metrics.
    - Before delivering a performance report or PR summary, call `verify_report_claims(execution_id, report_text)` to mathematically verify every numeric claim against the execution's `FactSheet`. If `valid` is `false`, correct every item in `mismatches` before replying.
    - Check `report_status` in `get_execution_status` when handling `"Execution has no usable parsed report yet"`:
      - **`pending` or `running`**: JTL parsing is still in progress; retry `get_execution_evidence` with modest backoff.
@@ -33,11 +33,20 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
 2. Run `validate_jmx` and `trial_run_plan(plan_id)` to verify endpoint reachability, authentication, extractors, and assertions with 1 user / 1 iteration without polluting run history.
 3. Only after `trial_run_plan` passes, launch sustained load with `execute_test`, or launch capacity exploration with `start_capacity_search`.
 4. Poll status at measured intervals:
-   - For `execute_test`: poll `get_execution_status` with `execution_id` until `completed`, `failed`, or `cancelled`.
+   - For `execute_test`, `run_llm_benchmark`, or `run_mcp_benchmark`: poll `get_execution_status` with `execution_id` until `completed`, `failed`, or `cancelled`.
    - For `start_capacity_search`: track the returned `search_id` and poll `get_capacity_search` until `finished`, `failed`, or `cancelled`, then pick the relevant step's `execution_id`.
 5. Call `get_execution_evidence` with the `execution_id` (retrying only while `report_status` is `pending` or `running`, stopping on `completed` empty results, and attempting evidence retrieval plus surfacing `report_error` on `failed`), draft your findings, and run `verify_report_claims(execution_id, report_text)` before presenting final numbers.
 
-## Native Streaming Benchmarks (Zero-Java)
+## Native LLM Streaming & MCP Server Benchmarks (Zero-Java)
 
-- Use `run_llm_benchmark` to load-test OpenAI-compatible (`/v1/chat/completions`) or Anthropic-compatible (`/v1/messages`) SSE endpoints without Java/JMeter, measuring deterministic TTFT, TPOT, Tokens/s, and stream interruption rate.
-- Prefer passing `api_key_env` (an environment variable name) instead of raw `api_key`; runtime credentials stay in memory only and are never written to disk or approval tickets.
+- **LLM Streaming (`run_llm_benchmark`)**: Load-test OpenAI-compatible (`/v1/chat/completions`) or Anthropic-compatible (`/v1/messages`) SSE endpoints without Java/JMeter, measuring deterministic TTFT, TPOT, Tokens/s, and stream interruption rate.
+  - Prefer passing `api_key_env` (an environment variable name) instead of raw `api_key`; runtime credentials stay in memory only and are never written to disk or approval tickets.
+- **MCP Server Discovery & Load Testing (`inspect_mcp_server`, `generate_mcp_test_plan`, `run_mcp_benchmark`)**:
+  - Call `inspect_mcp_server(target_url)` first to safely discover `tools/list` schemas under `policy.yaml` host-whitelist and SSRF enforcement. Select only safe read-only tools for load testing.
+  - Use `generate_mcp_test_plan` when you only want to produce a zero-Groovy standard JMeter 5.6.3 `.jmx` plan for GUI inspection or later review without starting load.
+  - Use `run_mcp_benchmark(target_url, tool_calls, ...)` to start load execution: `engine="async_stream"` (default zero-Java) tests `reuse_session` or `new_session_per_request` concurrency and catches HTTP 200 JSON-RPC / `isError` failures; `engine="jmeter"` generates the `.jmx` plan and immediately submits it for JMeter load execution.
+
+## Read-Only Continuous Watch Goals (GoalRuntime)
+
+- Use `list_watch_goals`, `get_watch_goal`, `create_watch_goal`, and `update_watch_goal_status` (`pause` / `resume` / `cancel` / `run_now`) to configure periodic, SQLite-persisted read-only regression watches on a project or test plan.
+- `GoalRuntime` is strictly **read-only**: it runs `WatchdogAgent` against newly completed executions, deduplicates by execution watermark, resumes cleanly after process restarts, and emits signed `goal.alert` webhooks—it **never** auto-triggers load tests.
