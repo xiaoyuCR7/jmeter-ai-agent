@@ -20,7 +20,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests -q
 ```
 
-To run tests that exercise a real Apache JMeter 5.6.3 installation (`JMETER_HOME` configured or `jmeter` on `PATH`):
+To run tests that exercise a real Apache JMeter 5.6.3 installation, extract JMeter into the repository-root (`bin/jmeter`, or `bin/jmeter.bat` on Windows, plus `lib/`); those tests do not read `JMETER_HOME` or `PATH`:
 
 ```bash
 cd jmeter-agent-backend
