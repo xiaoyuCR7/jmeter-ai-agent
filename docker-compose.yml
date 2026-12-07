@@ -1,0 +1,64 @@
+services:
+  jmeter-agent:
+    build: .
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # Bound to loopback by default; expose externally only via reverse proxy / Tailscale / Tunnel.
+      - "127.0.0.1:${JMETER_AGENT_PORT:-8000}:8000"
+    environment:
+      DEPLOY_MODE: headless
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      # Fail-closed: refuse startup unless MCP_API_TOKENS is explicitly provided in .env or shell.
+      MCP_API_TOKENS: ${MCP_API_TOKENS:?Set MCP_API_TOKENS in .env before starting}
+      APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:-}
+      # Include container service name "jmeter-agent" so evidence-console reverse proxy passes TrustedHostMiddleware.
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-["localhost","127.0.0.1","jmeter-agent"]}
+      POLICY_FILE: /app/policy.yaml
+      GOAL_RUNTIME_ENABLED: ${GOAL_RUNTIME_ENABLED:-true}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-[]}
+      WEBHOOK_ALLOW_PRIVATE_IPS: ${WEBHOOK_ALLOW_PRIVATE_IPS:-false}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:-}
+      FEISHU_WEBHOOK_SECRET: ${FEISHU_WEBHOOK_SECRET:-}
+      IM_NOTIFY_EVENTS: ${IM_NOTIFY_EVENTS:-["test.completed","test.failed","test.cancelled","capacity.completed","capacity.failed","goal.alert"]}
+    volumes:
+      - jmeter_data:/app/data
+      - jmeter_reports:/app/reports
+      - jmeter_test_plans:/app/test_plans
+      - jmeter_test_data:/app/test_data
+      - jmeter_capacity_searches:/app/capacity_searches
+      # Default mounts policy.example.yaml for out-of-the-box startup; set POLICY_HOST_PATH=./policy.yaml in production.
+      - ${POLICY_HOST_PATH:-./jmeter-agent-backend/policy.example.yaml}:/app/policy.yaml:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  evidence-console:
+    profiles: ["ui"]
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${CONSOLE_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/console/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/console/public:/usr/share/nginx/html:ro
+    depends_on:
+      jmeter-agent:
+        condition: service_healthy
+
+volumes:
+  jmeter_data:
+  jmeter_reports:
+  jmeter_test_plans:
+  jmeter_test_data:
+  jmeter_capacity_searches:

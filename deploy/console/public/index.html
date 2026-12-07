@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>JMeter AI Agent · Read-Only Evidence &amp; Approval Console</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>JMeter AI Agent</h1>
+        <span class="subtitle">Read-Only Evidence &amp; Approval Console · 只读证据与审批台</span>
+      </div>
+      <div class="token-bar">
+        <label class="sr-only" for="mcpTokenInput">Read-Only MCP API Token</label>
+        <input
+          id="mcpTokenInput"
+          type="password"
+          autocomplete="off"
+          placeholder="MCP_API_TOKEN (memory-only, never persisted)"
+        />
+        <button id="connectBtn" type="button" class="btn primary">Connect / Refresh</button>
+        <button id="lockBtn" type="button" class="btn ghost">Clear Token / Lock</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <section id="statusBanner" class="banner info" role="status">
+        Enter a read-only MCP_API_TOKEN to load executions, white-box hypotheses, watch goals, and pending approvals.
+      </section>
+
+      <section id="serviceMeta" class="meta-strip hidden" aria-label="Service metadata"></section>
+
+      <div class="grid">
+        <section class="panel wide" aria-labelledby="execHeading">
+          <div class="panel-head">
+            <h2 id="execHeading">Executions &amp; Deterministic Evidence · 执行与证据链</h2>
+            <span id="execCount" class="pill">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Execution / Plan</th>
+                  <th>Engine</th>
+                  <th>Status</th>
+                  <th>P95 / TTFT P95</th>
+                  <th>Error / Interrupt</th>
+                  <th>TPS / Tok/s</th>
+                </tr>
+              </thead>
+              <tbody id="execTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="detailHeading">
+          <div class="panel-head">
+            <h2 id="detailHeading">Evidence Inspector · 证据详情</h2>
+            <span id="factBadge" class="pill">Select a run</span>
+          </div>
+          <div id="detailContainer" class="detail-body">
+            <p class="muted">Click any execution row to inspect metrics, requirements verdict, FactValidator status, and PR report.</p>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="approvalsHeading">
+          <div class="panel-head">
+            <h2 id="approvalsHeading">Pending Approvals · 待审批工单</h2>
+            <span id="approvalsCount" class="pill">0</span>
+          </div>
+          <div id="approvalsList" class="card-list"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="hypHeading">
+          <div class="panel-head">
+            <h2 id="hypHeading">White-Box Hypotheses · 白盒可证伪假设</h2>
+            <span id="hypCount" class="pill">0</span>
+          </div>
+          <div id="hypList" class="card-list"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="goalsHeading">
+          <div class="panel-head">
+            <h2 id="goalsHeading">Read-Only Watch Goals · 7×24 只读巡检</h2>
+            <span id="goalsCount" class="pill">0</span>
+          </div>
+          <div id="goalsList" class="card-list"></div>
+        </section>
+      </div>
+    </main>
+
+    <dialog id="approvalDialog" class="modal">
+      <form id="approvalForm" method="dialog" class="modal-card">
+        <h3 id="approvalModalTitle">Decide Approval Ticket</h3>
+        <p id="approvalModalMeta" class="muted"></p>
+        <label for="approvalTokenInput">Privileged APPROVAL_API_TOKEN (used once, discarded immediately)</label>
+        <input id="approvalTokenInput" type="password" autocomplete="off" required placeholder="APPROVAL_API_TOKEN" />
+        <div class="modal-actions">
+          <button id="cancelDecisionBtn" type="button" class="btn ghost">Cancel</button>
+          <button id="confirmDecisionBtn" type="submit" class="btn primary">Submit Decision</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>
