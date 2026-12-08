@@ -151,9 +151,27 @@ async def _forget_project(project_id: str, executions: list):
             shutil.rmtree(report_dir, ignore_errors=True)
     from app.services.ai.memory import experience, fact_ledger, hypothesis_ledger
     execution_ids = [execution.id for execution in executions]
+    async def _forget_watch_goals():
+        from sqlalchemy import delete, select
+        from app.models.db import GoalRunLogModel, WatchGoalModel, get_session_factory
+        from app.services.goal_runtime import goal_runtime
+
+        factory = get_session_factory()
+        async with factory() as session:
+            goal_ids = list(
+                (await session.execute(select(WatchGoalModel.id).where(WatchGoalModel.project_id == project_id))).scalars()
+            )
+            if goal_ids:
+                await session.execute(delete(GoalRunLogModel).where(GoalRunLogModel.goal_id.in_(goal_ids)))
+                await session.execute(delete(WatchGoalModel).where(WatchGoalModel.id.in_(goal_ids)))
+                await session.commit()
+                for gid in goal_ids:
+                    goal_runtime._locks.pop(gid, None)
+
     for name, forget in (('facts', lambda: fact_ledger.forget_project(project_id, execution_ids)),
                          ('hypotheses', lambda: hypothesis_ledger.forget_project(project_id, execution_ids)),
-                         ('lessons', lambda: asyncio.to_thread(experience.forget_project, project_id))):
+                         ('lessons', lambda: asyncio.to_thread(experience.forget_project, project_id)),
+                         ('watch_goals', _forget_watch_goals)):
         try:
             await forget()
         except Exception as error:

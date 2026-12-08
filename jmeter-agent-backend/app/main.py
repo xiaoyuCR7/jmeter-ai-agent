@@ -27,7 +27,7 @@ from app.core.text import RequestLanguageMiddleware
 from app.middleware.local_guard import (
     LocalAccessMiddleware, OriginGuardMiddleware, ReportSandboxMiddleware, TrustedHostMiddleware,
 )
-from app.models.db import init_db
+from app.models.db import get_engine, init_db
 from app.services import experiments, notifications, post_run, report_retention
 from app.services.ai.adapters.factory import AIAdapterFactory
 from app.services.ai.memory import fact_ledger, hypothesis_ledger
@@ -61,8 +61,13 @@ async def lifespan(app: FastAPI):
     await store.sync_from_dbstore()
     await shared.ensure_default_project()
 
+    async def _dispose_db_engine():
+        await get_engine().dispose()
+
     async with AsyncExitStack() as cleanup:
         # LIFO cleanup remains guaranteed if startup, serving, or one cleanup fails.
+        # Dispose the DB engine last, after all background runtimes finish their final writes.
+        cleanup.push_async_callback(_dispose_db_engine)
         cleanup.push_async_callback(AIAdapterFactory.close_all)
         # Pushed early so they close late. An open connection's thread would keep the process from exiting.
         cleanup.push_async_callback(fact_ledger.close)

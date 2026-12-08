@@ -16,6 +16,24 @@ logger = logging.getLogger(__name__)
 TOKENS_PER_CHAR = 0.35  # conservative estimate for mixed Chinese/English text
 TOKENS_PER_CHAR_CN = 0.65  # Chinese-dominant text
 DEFAULT_MAX_TOKENS = 8000  # Conservative context window for embed + response
+DEFAULT_MAX_TOOL_OUTPUT_CHARS = 12000
+
+
+def truncate_tool_output(text: str, max_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS, *, head_ratio: float = 0.65) -> str:
+    """Preserve head and tail of oversized tool output with an explicit middle omission marker."""
+    if not isinstance(text, str) or max_chars <= 0 or len(text) <= max_chars:
+        return text
+    ratio = min(max(float(head_ratio), 0.1), 0.9)
+    # Reserve space for the omission marker so final length stays bounded near max_chars.
+    marker_budget = 72
+    usable = max(32, max_chars - marker_budget)
+    head_len = max(16, int(usable * ratio))
+    tail_len = max(16, usable - head_len)
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text
+    marker = f"\n\n[... truncated {omitted} chars (total {len(text)} chars) ...]\n\n"
+    return text[:head_len] + marker + text[-tail_len:]
 
 
 def managed_request(method):
@@ -129,6 +147,26 @@ class BaseAIAdapter(ABC):
         required = {i for i, group in enumerate(groups) if any(m.role == 'system' or m.pinned for m in group)}
         required.add(len(groups) - 1)
         used = sum(costs[i] for i in required)
+        if used > budget:
+            # First attempt structured head/tail truncation on oversized tool outputs inside required groups.
+            tool_indices = [
+                (gi, mi)
+                for gi in required
+                for mi, msg in enumerate(groups[gi])
+                if msg.role == 'tool' and isinstance(msg.content, str) and len(msg.content) > 512
+            ]
+            if tool_indices:
+                overflow_tokens = used - budget
+                per_tool_cut_chars = max(512, int((overflow_tokens / len(tool_indices)) / TOKENS_PER_CHAR) + 256)
+                for gi, mi in tool_indices:
+                    msg = groups[gi][mi]
+                    target_chars = max(512, len(msg.content) - per_tool_cut_chars)
+                    trimmed = truncate_tool_output(msg.content, max_chars=target_chars)
+                    groups[gi][mi] = msg.model_copy(update={'content': trimmed})
+                costs = [sum(self.estimate_tokens(json.dumps(m.to_wire(), ensure_ascii=False)) + 8
+                             for m in (self._text_messages(group) if text_fallback else group))
+                         for group in groups]
+                used = sum(costs[i] for i in required)
         if used > budget:
             raise ValueError('Current task/policy/tool exchange exceeds the context budget; reduce input size')
         selected = set(required)

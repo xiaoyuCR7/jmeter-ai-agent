@@ -339,22 +339,50 @@ class GoalRunLogModel(Base):
     finished_at = Column(DateTime, nullable=True)
 
 
-MIGRATIONS = (
+def _ensure_stage34_schema(connection):
+    """Idempotent zero-dependency migration ensuring Stage 3/4 & v2.1 tables, columns, and indexes."""
+    inspector = inspect(connection)
+    tables = set(inspector.get_table_names())
+    if "watch_goals" in tables:
+        existing_wg = {col["name"] for col in inspector.get_columns("watch_goals")}
+        if "lease_owner" not in existing_wg:
+            connection.exec_driver_sql("ALTER TABLE watch_goals ADD COLUMN lease_owner VARCHAR(128)")
+        if "lease_until" not in existing_wg:
+            connection.exec_driver_sql("ALTER TABLE watch_goals ADD COLUMN lease_until DATETIME")
+    for table_name in ("approval_tickets", "watch_goals", "goal_run_logs"):
+        table = Base.metadata.tables.get(table_name)
+        if table is not None and table_name in tables:
+            for index in table.indexes:
+                index.create(connection, checkfirst=True)
+
+
+# Pre-create migrations run before Base.metadata.create_all so obsolete table names can be cleared safely.
+PRE_CREATE_MIGRATIONS = (
     (1, "drop the tables of the multi-user, scheduling and cross-process versions", _drop_multi_user_tables),
     (2, "drop the unused environments table and test_plans.jmx_content", _drop_unused_plan_storage),
 )
+POST_CREATE_MIGRATIONS = (
+    (3, "ensure Stage 3/4 approval_tickets, watch_goals, goal_run_logs columns and indexes", _ensure_stage34_schema),
+)
+MIGRATIONS = PRE_CREATE_MIGRATIONS + POST_CREATE_MIGRATIONS
+
+
+def _applied_versions(connection) -> set[int]:
+    connection.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, description TEXT, applied_at TEXT)")
+    rows = connection.exec_driver_sql("SELECT version FROM schema_migrations").fetchall()
+    return {int(row[0]) for row in rows}
 
 
 def _applied_version(connection) -> int:
-    connection.exec_driver_sql(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, description TEXT, applied_at TEXT)")
-    return connection.exec_driver_sql("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").scalar() or 0
+    versions = _applied_versions(connection)
+    return max(versions) if versions else 0
 
 
-def _migrate(connection):
-    applied = _applied_version(connection)
-    for version, description, step in MIGRATIONS:
-        if version <= applied:
+def _run_migration_batch(connection, batch):
+    applied = _applied_versions(connection)
+    for version, description, step in batch:
+        if version in applied:
             continue
         step(connection)
         connection.exec_driver_sql(
@@ -365,6 +393,10 @@ def _migrate(connection):
         logger.info("Database migration %d applied: %s", version, description)
 
 
+def _migrate(connection):
+    _run_migration_batch(connection, MIGRATIONS)
+
+
 async def init_db():
     """Create missing tables, bring an older database up to date, and apply the one-time migrations."""
     engine = get_engine()
@@ -372,11 +404,16 @@ async def init_db():
         await conn.run_sync(_migrate_before_create)
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_current)
+        await conn.run_sync(_migrate_after_create)
 
 
 def _migrate_before_create(connection):
     # Before create_all: a leftover table of an old version must be gone before its name is reused.
-    _migrate(connection)
+    _run_migration_batch(connection, PRE_CREATE_MIGRATIONS)
+
+
+def _migrate_after_create(connection):
+    _run_migration_batch(connection, POST_CREATE_MIGRATIONS)
 
 
 async def get_db() -> AsyncSession:
