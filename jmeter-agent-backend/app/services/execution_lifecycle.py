@@ -648,14 +648,17 @@ class ExecutionLifecycle:
                 'target_url': str(safe_spec.get('target_url') or ''),
                 'model': str(safe_spec.get('model') or ''),
                 'api_key_env': str(safe_spec.get('api_key_env') or ''),
-                'tools': sorted(
-                    str(tc.get('name') or '')
-                    for tc in (safe_spec.get('tool_calls') or [])
-                    if isinstance(tc, dict)
-                ),
+                'prompt': safe_spec.get('prompt'),
+                'system_prompt': safe_spec.get('system_prompt'),
+                'messages': safe_spec.get('messages'),
+                'max_tokens': safe_spec.get('max_tokens'),
+                'temperature': safe_spec.get('temperature'),
+                'tool_calls': safe_spec.get('tool_calls'),
+                'mcp_session_mode': safe_spec.get('mcp_session_mode'),
             },
             sort_keys=True,
             separators=(',', ':'),
+            ensure_ascii=False,
         )
         workload_sig = hashlib.sha256(workload_identity.encode('utf-8')).hexdigest()[:12]
         plan_id = test_plan_id or (
