@@ -1,5 +1,6 @@
 """Tool definition and registry — function-calling bridge to LLM tools API."""
 
+import asyncio
 import copy
 import inspect
 import logging
@@ -160,6 +161,7 @@ class ToolRegistry:
                             'status': 'approval_required',
                             'ticket_id': outcome.ticket_id,
                             'reason': outcome.reason,
+                            'expires_at': outcome.expires_at,
                         },
                         error=f"Approval required (ticket_id={outcome.ticket_id}): {outcome.reason}",
                         error_category=ErrorCategory.CANCELLED,
@@ -202,7 +204,17 @@ class ToolRegistry:
                         if outcome.env_fingerprint is not None
                         else None
                     )
-            result = await tool.handler(**args)
+            try:
+                result = await asyncio.wait_for(tool.handler(**args), timeout=tool.timeout_seconds)
+            except asyncio.TimeoutError:
+                duration = (time.time() - start) * 1000
+                return ToolResult(
+                    success=False,
+                    error=f"Tool '{name}' timed out after {tool.timeout_seconds}s",
+                    tool_name=name,
+                    duration_ms=duration,
+                    error_category=ErrorCategory.RETRYABLE,
+                )
             duration = (time.time() - start) * 1000
 
             # Explicit business failures must not become successful observations. A run's status is the

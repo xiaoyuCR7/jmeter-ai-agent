@@ -24,7 +24,7 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
 4. **Respect `approval_required` tickets (and reconcile lost responses)**:
    - When a tool call returns `isError: true` and the JSON payload contains `data.status == "approval_required"`, read `data.ticket_id` and `data.reason`. Do not bypass or silently alter the plan.
    - Surface the exact `data.ticket_id`, target host, concurrency/duration, and `data.reason` to the user.
-   - Once the user approves the ticket via `POST /api/v1/approvals/{ticket_id}/decide` (using the privileged `APPROVAL_API_TOKEN`), retry the exact same MCP tool call with `_meta.approval_ticket_id` set to `data.ticket_id`.
+   - Once the user approves the ticket via `POST /api/v1/approvals/{ticket_id}/decide` (using the privileged `APPROVAL_API_TOKENS` / `APPROVAL_API_TOKEN`), retry the exact same MCP tool call passing `approval_ticket_id` in tool `arguments` (or `_meta.approval_ticket_id`) set to `data.ticket_id`.
    - Because the backend atomically consumes the ticket before launching the background run, if the retried call times out or its response is lost, **check existing executions (e.g., `resource://executions` or recent execution status) before requesting a new approval ticket** so an unacknowledged run is not duplicated.
 
 ## Recommended Workflow

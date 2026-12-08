@@ -52,6 +52,11 @@ async def create_watch_goal(
 
 
 async def update_watch_goal_status(goal_id: str, action: str) -> dict:
+    act = (action or "").strip().lower()
+    if act == "run_now":
+        run_result = await goal_runtime.run_goal_once(goal_id, force=True)
+        updated = await goal_runtime.get_goal(goal_id)
+        return {"goal": updated, "run": run_result}
     updated = await goal_runtime.update_status(goal_id, action)
     return {"goal": updated}
 
@@ -123,15 +128,15 @@ goal_tools: list[Tool] = [
     ),
     Tool(
         name="update_watch_goal_status",
-        description="Pause, resume, or cancel an existing regression watch goal.",
+        description="Pause, resume, cancel, or immediately run (run_now) an existing read-only regression watch goal.",
         parameters={
             "type": "object",
             "properties": {
                 "goal_id": {"type": "string", "description": "Watch goal ID"},
                 "action": {
                     "type": "string",
-                    "enum": ["pause", "resume", "cancel"],
-                    "description": "Lifecycle transition to apply",
+                    "enum": ["pause", "resume", "cancel", "run_now"],
+                    "description": "Lifecycle transition or immediate read-only inspection (run_now)",
                 },
             },
             "required": ["goal_id", "action"],
