@@ -11,8 +11,9 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from app.core.errors import ServiceError
@@ -170,6 +171,19 @@ async def persist_execution(execution: TestExecutionInfo, *, create=False):
     store.set_execution(execution.id, execution.model_copy(deep=True), persisted=True)
 
 
+_native_slots: asyncio.Semaphore | None = None
+
+
+@asynccontextmanager
+async def _native_queued_slot():
+    global _native_slots
+    cap = max(4, int(settings.RESOURCE_MAX_CONCURRENT_TESTS or 1) * 4)
+    if _native_slots is None:
+        _native_slots = asyncio.Semaphore(cap)
+    async with _native_slots:
+        yield
+
+
 class ExecutionLifecycle:
     def __init__(self):
         self._tasks = {}
@@ -236,8 +250,15 @@ class ExecutionLifecycle:
         for light in list(store.executions.values()):
             if light.status in TERMINAL or light.id in self._tasks:
                 continue
-            execution = (store.get_execution(light.id) or light).model_copy(deep=True)
-            stopped = await asyncio.to_thread(stop_recorded_process, execution.report_dir)
+            full = await store.get_execution_full(light.id)
+            execution = (full or light).model_copy(deep=True)
+            if not execution.detail_loaded:
+                execution.detail_loaded = True
+            stopped = (
+                await asyncio.to_thread(stop_recorded_process, execution.report_dir)
+                if execution.report_dir
+                else False
+            )
             # The run never masked the secrets its copy of the plan carried (JMeter XML only).
             if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
                 await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
@@ -506,6 +527,7 @@ class ExecutionLifecycle:
         except Exception:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
+            shutil.rmtree(run_dir, ignore_errors=True)
             raise
         self._prepared.add(execution.id)
         return execution
@@ -541,6 +563,7 @@ class ExecutionLifecycle:
         callback_tag: str | None = None,
         git_context: dict | None = None,
         confirm_production: bool = False,
+        purpose: dict | None = None,
     ) -> TestExecutionInfo:
         """Prepare a zero-Java native workload snapshot; runtime credentials stay strictly in memory."""
         if self._closed:
@@ -681,6 +704,8 @@ class ExecutionLifecycle:
             context_snapshot['callback'] = cb_entry
         if sanitized_git:
             context_snapshot['git'] = sanitized_git
+        if purpose:
+            context_snapshot['purpose'] = purpose
 
         execution = TestExecutionInfo(
             id=execution_id,
@@ -712,6 +737,7 @@ class ExecutionLifecycle:
             self._runtime_target_urls.pop(execution.id, None)
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
+            shutil.rmtree(run_dir, ignore_errors=True)
             raise
         if self._closed:
             self._runtime_headers.pop(execution.id, None)
@@ -742,6 +768,7 @@ class ExecutionLifecycle:
         callback_tag: str | None = None,
         git_context: dict | None = None,
         confirm_production: bool = False,
+        purpose: dict | None = None,
         **kwargs,
     ) -> TestExecutionInfo:
         execution = await self.prepare_native_workload(
@@ -757,6 +784,7 @@ class ExecutionLifecycle:
             callback_tag=callback_tag,
             git_context=git_context,
             confirm_production=confirm_production,
+            purpose=purpose,
         )
         self.submit_prepared(execution, **kwargs)
         return execution
@@ -781,10 +809,13 @@ class ExecutionLifecycle:
         try:
             if before_execute:
                 await before_execute(execution)
+            engine_name_pre = str(((execution.context_snapshot or {}).get('engine') or 'jmeter')).strip().lower()
             if execution.status != TestExecutionStatus.CANCELLED:
-                # In line behind the runs already going, still "pending": the clock starts with JMeter.
-                # Before the machine check below, which the run ahead would otherwise fail.
-                await slot.enter_async_context(queued_slot())
+                # Native zero-Java engines use an independent slot pool so JVM JMeter runs do not block them.
+                if engine_name_pre != 'jmeter':
+                    await slot.enter_async_context(_native_queued_slot())
+                else:
+                    await slot.enter_async_context(queued_slot())
             if wait_for_resources and execution.status != TestExecutionStatus.CANCELLED:
                 refused = await get_scheduler().hold_until_ready()
                 if refused:
@@ -1107,7 +1138,15 @@ class ExecutionLifecycle:
             return False
         executor = self._executors.get(execution_id)
         if executor is None and execution.status == TestExecutionStatus.RUNNING:
-            executor = get_executor()
+            eng_name = str(((execution.context_snapshot or {}).get('engine') or 'jmeter')).strip().lower()
+            if eng_name != 'jmeter':
+                from app.services.engines import get_engine
+                try:
+                    executor = get_engine(eng_name)
+                except ValueError:
+                    executor = None
+            else:
+                executor = get_executor()
         if _owns(executor, execution_id):
             stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
             if stopper is not None and not await stopper(execution_id):

@@ -143,7 +143,14 @@ class ReportParser:
                 b["elapsed_sum_ms"] += elapsed_ms
 
             tpot = _num(rec.get("tpot_ms"))
-            if tpot is None and out_tokens >= 2 and elapsed_ms is not None and ttft is not None and elapsed_ms >= ttft:
+            if (
+                tpot is None
+                and not interrupted
+                and out_tokens >= 2
+                and elapsed_ms is not None
+                and ttft is not None
+                and elapsed_ms >= ttft
+            ):
                 tpot = (elapsed_ms - ttft) / (out_tokens - 1)
             if tpot is not None and tpot >= 0 and (out_tokens >= 2 or rec.get("tpot_ms") is not None):
                 b["tpot_hist"][max(0, int(round(tpot * 10)))] += 1
