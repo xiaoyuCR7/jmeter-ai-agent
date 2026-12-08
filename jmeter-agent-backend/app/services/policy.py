@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fnmatch
+import json
 import logging
 import math
 import os
@@ -256,6 +257,18 @@ def _matches_deny_window(windows: list[str], now_utc: datetime | None = None) ->
                     return spec
     return None
 
+
+_LOCAL_CONTROL_WRITE_TOOLS = frozenset({
+    "propose_hypothesis",
+    "decide_hypothesis",
+    "save_experience",
+    "cancel_execution",
+    "cancel_capacity_search",
+    "promote_execution_to_baseline",
+    "save_performance_requirements",
+    "create_watch_goal",
+    "update_watch_goal_status",
+})
 
 _STANDARD_THREAD_GROUPS = frozenset({"ThreadGroup", "SetupThreadGroup", "PostThreadGroup"})
 _HTTP_SAMPLER_TAGS = frozenset({"HTTPSamplerProxy", "HTTPSampler", "HTTPSampler2", "AjpSampler"})
@@ -548,7 +561,41 @@ def _inspect_plan_context(
         except OSError:
             raw_content = None
 
-        if raw_content is not None:
+        if raw_content is not None and resolved_path.lower().endswith(".json"):
+            try:
+                spec = json.loads(raw_content.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                spec = None
+            if not isinstance(spec, dict):
+                ctx.has_unresolved_host = True
+                ctx.has_unresolved_threads = True
+            else:
+                raw_target = spec.get("target_url")
+                if isinstance(raw_target, str) and raw_target.strip():
+                    norm_target = _normalize_host(raw_target)
+                    if norm_target:
+                        if norm_target not in ctx.source_hosts:
+                            ctx.source_hosts.append(norm_target)
+                        if norm_target not in ctx.hosts:
+                            ctx.hosts.append(norm_target)
+                    else:
+                        ctx.has_unresolved_host = True
+                else:
+                    ctx.has_unresolved_host = True
+                raw_conc = spec.get("concurrency")
+                if isinstance(raw_conc, bool) or not isinstance(raw_conc, (int, float)) or raw_conc <= 0:
+                    ctx.has_unresolved_threads = True
+                else:
+                    ctx.threads = max(ctx.threads or 0, int(raw_conc))
+                raw_dur = spec.get("duration_seconds")
+                if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
+                    ctx.has_unbounded_duration = True
+                else:
+                    ctx.duration_seconds = max(ctx.duration_seconds or 0, int(raw_dur))
+                raw_env = spec.get("api_key_env")
+                if isinstance(raw_env, str) and raw_env.strip() and not ctx.api_key_env:
+                    ctx.api_key_env = raw_env.strip()
+        elif raw_content is not None:
             # Keep the hosts the file actually names. apply() below may replace them
             # with the active environment, and that must not hide a denied host.
             try:
@@ -758,13 +805,33 @@ def _inspect_plan_context(
     return ctx
 
 
+def _normalize_pattern(pattern: str) -> str:
+    pat = pattern.strip()
+    if not pat:
+        return ""
+    if "://" in pat:
+        pat = pat.split("://", 1)[1]
+    pat = pat.split("/", 1)[0].strip()
+    if pat.startswith("[") and "]" in pat:
+        pat = pat[1:pat.index("]")]
+    elif pat.count(":") == 1:
+        head, tail = pat.rsplit(":", 1)
+        if tail.isdigit() or tail == "*":
+            pat = head
+    return pat.strip().lower().rstrip(".")
+
+
 def _matches_patterns(host: str, patterns: list[str]) -> bool:
-    norm_host = host.strip().lower().rstrip(".")
-    return any(
-        fnmatch.fnmatch(norm_host, pat.strip().lower().rstrip("."))
-        for pat in patterns
-        if isinstance(pat, str) and pat.strip().rstrip(".")
-    )
+    norm_host = _normalize_host(host) or _normalize_pattern(host)
+    if not norm_host:
+        return False
+    for pat in patterns:
+        if not isinstance(pat, str):
+            continue
+        norm_pat = _normalize_pattern(pat)
+        if norm_pat and fnmatch.fnmatch(norm_host, norm_pat):
+            return True
+    return False
 
 
 class PolicyEvaluator:
@@ -911,27 +978,29 @@ class PolicyEvaluator:
                 matched_rule="duration_exceed_budget",
             )
 
-        # 8. Target host whitelist (fail-closed when any host is unresolved or none identified)
-        if ctx.has_unresolved_host:
-            return PolicyDecision(
-                action="require_approval",
-                reason="Test plan contains an unresolved target host expression that cannot be whitelist-verified",
-                matched_rule="host_not_whitelisted",
-            )
-        if not ctx.hosts:
-            return PolicyDecision(
-                action="require_approval",
-                reason="No target host identified for whitelist verification",
-                matched_rule="host_not_whitelisted",
-            )
-
-        for host in ctx.hosts:
-            if not _matches_patterns(host, self.config.allowed_hosts):
+        # 8. Target host whitelist (traffic/target-bearing tools require allowed_hosts;
+        # local control/memory/requirements/monitoring write tools do not emit target traffic).
+        is_local_control_tool = tool_name in _LOCAL_CONTROL_WRITE_TOOLS
+        if not is_local_control_tool:
+            if ctx.has_unresolved_host:
                 return PolicyDecision(
                     action="require_approval",
-                    reason=f"Target host '{host}' is not in policy allowed_hosts",
+                    reason="Test plan contains an unresolved target host expression that cannot be whitelist-verified",
                     matched_rule="host_not_whitelisted",
                 )
+            if not ctx.hosts:
+                return PolicyDecision(
+                    action="require_approval",
+                    reason="No target host identified for whitelist verification",
+                    matched_rule="host_not_whitelisted",
+                )
+            for host in ctx.hosts:
+                if not _matches_patterns(host, self.config.allowed_hosts):
+                    return PolicyDecision(
+                        action="require_approval",
+                        reason=f"Target host '{host}' is not in policy allowed_hosts",
+                        matched_rule="host_not_whitelisted",
+                    )
 
         # 9. All guardrails passed
         return PolicyDecision(
