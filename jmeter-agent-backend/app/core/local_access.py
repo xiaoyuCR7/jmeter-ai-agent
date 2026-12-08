@@ -55,11 +55,8 @@ def get_token() -> str:
     with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
         file.write(token)
     os.replace(temporary, path)
-    try:
-        st = os.stat(path)
-        _TOKEN_CACHE = (path, st.st_mtime_ns, st.st_size, token)
-    except OSError:
-        _TOKEN_CACHE = None
+    # Leave generation branch uncached so a concurrent writer's file metadata is never paired with our token.
+    _TOKEN_CACHE = None
     return token
 
 

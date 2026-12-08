@@ -7,6 +7,7 @@
   let pendingDecision = null;
   // Incremented on lock so in-flight responses from a locked session are discarded.
   let sessionGen = 0;
+  let refreshGen = 0;
 
   const els = {
     projectFilter: document.getElementById("projectFilterSelect"),
@@ -350,15 +351,18 @@
       const badgeCls = exp.needs_review ? "warn" : statusClass(exp.status || "active");
       head.appendChild(makeEl("span", "pill " + badgeCls, badgeText));
       card.appendChild(head);
-      if (exp.summary) {
-        card.appendChild(makeEl("div", "", exp.summary));
+      const bodyText = exp.content || exp.summary || "";
+      if (bodyText) {
+        card.appendChild(makeEl("div", "", bodyText));
       }
       const metaParts = [
-        "Category: " + (exp.category || "general"),
-        "Scope: " + (exp.scope || "project"),
+        "Kind: " + (exp.kind || "lesson"),
         "Cited: " + String(exp.cited_count || 0),
       ];
       if (exp.project_id) metaParts.push("Project: " + exp.project_id);
+      if (Array.isArray(exp.tags) && exp.tags.length) {
+        metaParts.push("Tags: " + exp.tags.slice(0, 5).join(", "));
+      }
       card.appendChild(makeEl("div", "muted", metaParts.join(" · ")));
       els.expList.appendChild(card);
     }
@@ -366,6 +370,7 @@
 
   async function refreshOverview() {
     const gen = sessionGen;
+    const rGen = ++refreshGen;
     try {
       setBanner("Fetching read-only console overview...", "info");
       const qs = selectedProjectId ? ("?project_id=" + encodeURIComponent(selectedProjectId)) : "";
@@ -373,7 +378,7 @@
         apiGet("/api/v1/console/overview" + qs),
         apiGet("/api/v1/console/experiences" + qs).catch(() => null),
       ]);
-      if (gen !== sessionGen) return;
+      if (gen !== sessionGen || rGen !== refreshGen) return;
       const expItems = (expResp && Array.isArray(expResp.experiences))
         ? expResp.experiences
         : (data.experiences || []);
@@ -389,13 +394,14 @@
       renderExperiences(expItems, needsReview);
       setBanner("Connected (read-only). Token stays in JS memory only.", "ok");
     } catch (err) {
-      if (gen !== sessionGen) return;
+      if (gen !== sessionGen || rGen !== refreshGen) return;
       setBanner("Could not load overview: " + err.message, "error");
     }
   }
 
   function clearAndLock() {
     sessionGen += 1;
+    refreshGen += 1;
     mcpToken = "";
     selectedProjectId = "";
     pendingDecision = null;
