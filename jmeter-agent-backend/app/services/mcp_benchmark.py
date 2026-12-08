@@ -28,10 +28,16 @@ MAX_MCP_DISCOVERY_TOTAL_BYTES = 4 * 1024 * 1024  # 4 MiB cumulative bound across
 MAX_MCP_DISCOVERY_PAGES = 50
 
 
-def resolve_and_validate_mcp_target_url(url: str) -> tuple[str, tuple[str, ...]]:
+def resolve_and_validate_mcp_target_url(
+    url: str,
+    *,
+    skip_host_allowlist: bool = False,
+) -> tuple[str, tuple[str, ...]]:
     """Validate MCP target URL scheme, cloud-metadata IP block, and policy host rules.
 
     Returns ``(cleaned_url, pinned_ips)``.
+    When ``skip_host_allowlist=True`` (explicitly approved via an approval ticket), hard-deny
+    redlines (cloud metadata IP, scheme, and ``denied_hosts``) are still enforced.
     """
     cleaned, pinned_ips = resolve_and_validate_stream_target_url(url)
 
@@ -49,7 +55,11 @@ def resolve_and_validate_mcp_target_url(url: str) -> tuple[str, tuple[str, ...]]
                 raise ValueError(evaluator.load_error or "Policy file could not be loaded (fail-closed)")
             if _matches_patterns(host, evaluator.config.denied_hosts):
                 raise ValueError(f"MCP target host '{host}' is denied by policy")
-            if evaluator.config.allowed_hosts and not _matches_patterns(host, evaluator.config.allowed_hosts):
+            if (
+                not skip_host_allowlist
+                and evaluator.config.allowed_hosts
+                and not _matches_patterns(host, evaluator.config.allowed_hosts)
+            ):
                 raise ValueError(f"MCP target host '{host}' is not in policy allowed_hosts")
 
     return cleaned, pinned_ips
