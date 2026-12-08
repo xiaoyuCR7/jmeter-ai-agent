@@ -109,30 +109,80 @@ def _prune_run(execution, include_jtl: bool) -> int:
     return freed
 
 
-def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime) -> int:
-    """Remove stale orphan directories inside REPORTS_DIR with no execution record."""
+_OWNED_RUN_ARTIFACTS = (
+    'result.jtl',
+    'stream_metrics.jsonl',
+    'jmeter.log',
+    'async_stream.log',
+    'ai_analysis.md',
+    'snapshot.jmx',
+    'snapshot.workload.json',
+    'environment.json',
+)
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    try:
+        pa = os.path.realpath(a)
+        pb = os.path.realpath(b)
+        return os.path.commonpath([pa, pb]) in (pa, pb)
+    except ValueError:
+        return False
+
+
+def _is_owned_report_dir(run_dir: str) -> bool:
+    """Return True only when ``run_dir`` has positive evidence of being a backend run directory."""
+    if os.path.islink(run_dir) or not os.path.isdir(run_dir):
+        return False
+    for fname in _OWNED_RUN_ARTIFACTS:
+        if os.path.isfile(os.path.join(run_dir, fname)):
+            return True
+    html_dir = os.path.join(run_dir, 'html')
+    if os.path.isdir(html_dir) and (
+        os.path.isfile(os.path.join(html_dir, 'index.html'))
+        or os.path.isfile(os.path.join(html_dir, 'statistics.json'))
+    ):
+        return True
+    return False
+
+
+def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bool = False) -> tuple[int, int]:
+    """Prune stale owned orphan directories inside REPORTS_DIR while honoring ``include_jtl``."""
     root = settings.REPORTS_DIR
+    plans_root = getattr(settings, 'TEST_PLANS_DIR', '') or ''
+    if plans_root and _paths_overlap(root, plans_root):
+        logger.warning('Skipping orphan report cleanup because REPORTS_DIR overlaps TEST_PLANS_DIR')
+        return 0, 0
+    pruned_count = 0
     freed = 0
     try:
         names = os.listdir(root)
     except OSError:
-        return 0
+        return 0, 0
     cutoff_ts = cutoff.timestamp()
     for name in names:
         if name in known_ids:
             continue
         run_dir = os.path.join(root, name)
-        if not os.path.isdir(run_dir):
+        if not _is_owned_report_dir(run_dir):
             continue
         try:
             if os.path.getmtime(run_dir) > cutoff_ts:
                 continue
         except OSError:
             continue
-        size = _size(run_dir)
-        shutil.rmtree(run_dir, ignore_errors=True)
-        freed += size - _size(run_dir)
-    return freed
+        before = _size(run_dir)
+        if include_jtl:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        else:
+            html_dir = os.path.join(run_dir, 'html')
+            if os.path.isdir(html_dir):
+                shutil.rmtree(html_dir, ignore_errors=True)
+        delta = max(0, before - _size(run_dir))
+        if delta > 0:
+            freed += delta
+            pruned_count += 1
+    return pruned_count, freed
 
 
 async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = None) -> dict:
@@ -164,12 +214,18 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
         released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
         if released:
             pruned, freed = pruned + 1, freed + released
-    orphan_freed = await asyncio.to_thread(_prune_orphan_dirs, set(store.executions.keys()) | protected, cutoff)
+    orphan_pruned, orphan_freed = await asyncio.to_thread(
+        _prune_orphan_dirs,
+        set(store.executions.keys()) | protected,
+        cutoff,
+        include_jtl=include_jtl,
+    )
+    pruned += orphan_pruned
     freed += orphan_freed
     if pruned or orphan_freed:
         logger.info('Pruned %d run(s) older than %d days, freed %.1f MB', pruned, days, freed / 1024 ** 2)
-    return {'pruned_runs': pruned, 'freed_bytes': freed, 'days': days, 'include_results': include_jtl,
-            'kept_for_baselines': len(protected)}
+    return {'pruned_runs': pruned, 'pruned_orphan_dirs': orphan_pruned, 'freed_bytes': freed,
+            'days': days, 'include_results': include_jtl, 'kept_for_baselines': len(protected)}
 
 
 async def keep_pruned() -> None:

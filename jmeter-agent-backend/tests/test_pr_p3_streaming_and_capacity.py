@@ -228,10 +228,10 @@ def test_capacity_judge_streaming_knee_and_recover_searches_marks_running_steps(
 
 
 def test_prepare_native_spec_reinjects_api_key_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_LLM_KEY_P3", "secret-val-123")
+    monkeypatch.setenv("BENCH_LLM_KEY_P3", "secret-val-123")
     spec_file = tmp_path / "snapshot.workload.json"
     spec_file.write_text(
-        json.dumps({"workload_kind": "llm_sse", "protocol": "openai_sse", "api_key_env": "TEST_LLM_KEY_P3", "concurrency": 2}),
+        json.dumps({"workload_kind": "llm_sse", "protocol": "openai_sse", "api_key_env": "BENCH_LLM_KEY_P3", "concurrency": 2}),
         encoding="utf-8",
     )
     plan = SimpleNamespace(jmx_path=str(spec_file))
@@ -273,7 +273,8 @@ async def test_retention_prunes_stream_metrics_and_orphan_dirs(tmp_path, monkeyp
     monkeypatch.setattr(fl_mod, "mark_pruned", _fake_mark)
 
     res = await report_retention.prune(days=7, include_jtl=True)
-    assert res["pruned_runs"] == 1
+    assert res["pruned_runs"] == 2
+    assert res["pruned_orphan_dirs"] == 1
     assert not jtl.exists()
     assert not sidecar.exists()
     assert not orphan_dir.exists()
@@ -317,3 +318,71 @@ async def test_lifecycle_cancel_routes_native_engine_not_jmeter(monkeypatch):
     assert ok is True
     assert called["native"] is True
     assert called["jmeter"] is False
+
+
+def test_prepare_native_spec_rejects_excess_concurrency_and_non_bench_env(tmp_path, monkeypatch):
+    spec_file = tmp_path / "snapshot.workload.json"
+    spec_file.write_text(
+        json.dumps({"workload_kind": "llm_sse", "protocol": "openai_sse", "api_key_env": "OTHER_SECRET", "concurrency": 2}),
+        encoding="utf-8",
+    )
+    plan = SimpleNamespace(jmx_path=str(spec_file))
+    with pytest.raises(ValueError, match="BENCH_"):
+        experiments._prepare_native_spec_and_headers(plan, threads=4)
+
+    spec_file.write_text(
+        json.dumps({"workload_kind": "llm_sse", "protocol": "openai_sse", "concurrency": 2}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exceeds native engine limit"):
+        experiments._prepare_native_spec_and_headers(plan, threads=9999)
+
+
+def test_parse_stream_metrics_excludes_mcp_lifecycle_from_overall(tmp_path):
+    jsonl = tmp_path / "stream_metrics.jsonl"
+    jsonl.write_text(
+        json.dumps({"kind": "mcp", "label": "mcp-lifecycle:initialize", "total_ms": 50.0, "stream_completed": False, "interrupted": True}) + "\n"
+        + json.dumps({"kind": "mcp", "label": "mcp:echo", "total_ms": 20.0, "stream_completed": True, "interrupted": False}) + "\n",
+        encoding="utf-8",
+    )
+    sm = ReportParser().parse_stream_metrics(str(jsonl))
+    assert sm is not None
+    assert sm.total_streams == 1
+    assert sm.interrupted_streams == 0
+    assert sm.stream_interruption_rate == 0.0
+    assert "mcp-lifecycle:initialize" in sm.per_label
+    assert "mcp:echo" in sm.per_label
+
+
+@pytest.mark.asyncio
+async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(report_retention.settings, "BASE_DIR", str(tmp_path))
+    reports_dir = Path(report_retention.settings.REPORTS_DIR)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    old_ts = (datetime.now() - timedelta(days=30)).timestamp()
+
+    # Unrelated directory without backend artifacts must never be deleted
+    unrelated = reports_dir / "unrelated-folder"
+    unrelated.mkdir()
+    (unrelated / "notes.txt").write_text("keep me", encoding="utf-8")
+    os.utime(unrelated, (old_ts, old_ts))
+
+    # Owned orphan dir: include_jtl=False should only prune html/ and keep result.jtl
+    owned_orphan = reports_dir / "orphan-owned"
+    owned_orphan.mkdir()
+    (owned_orphan / "result.jtl").write_text("h\n", encoding="utf-8")
+    html_dir = owned_orphan / "html"
+    html_dir.mkdir()
+    (html_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    os.utime(owned_orphan, (old_ts, old_ts))
+
+    monkeypatch.setattr(report_retention, "store", SimpleNamespace(executions={}))
+    async def _no_prot():
+        return set()
+    monkeypatch.setattr(report_retention, "_protected", _no_prot)
+
+    res = await report_retention.prune(days=7, include_jtl=False)
+    assert unrelated.exists()
+    assert (owned_orphan / "result.jtl").exists()
+    assert not html_dir.exists()
+    assert res["pruned_orphan_dirs"] == 1
