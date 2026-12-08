@@ -274,7 +274,6 @@ async def test_retention_prunes_stream_metrics_and_orphan_dirs(tmp_path, monkeyp
 
     res = await report_retention.prune(days=7, include_jtl=True)
     assert res["pruned_runs"] == 2
-    assert res["pruned_orphan_dirs"] == 1
     assert not jtl.exists()
     assert not sidecar.exists()
     assert not orphan_dir.exists()
@@ -385,4 +384,4 @@ async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path
     assert unrelated.exists()
     assert (owned_orphan / "result.jtl").exists()
     assert not html_dir.exists()
-    assert res["pruned_orphan_dirs"] == 1
+    assert res["pruned_runs"] == 1

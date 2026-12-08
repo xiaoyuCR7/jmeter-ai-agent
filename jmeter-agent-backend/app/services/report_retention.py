@@ -224,7 +224,7 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
     freed += orphan_freed
     if pruned or orphan_freed:
         logger.info('Pruned %d run(s) older than %d days, freed %.1f MB', pruned, days, freed / 1024 ** 2)
-    return {'pruned_runs': pruned, 'pruned_orphan_dirs': orphan_pruned, 'freed_bytes': freed,
+    return {'pruned_runs': pruned, 'freed_bytes': freed,
             'days': days, 'include_results': include_jtl, 'kept_for_baselines': len(protected)}
 
 
