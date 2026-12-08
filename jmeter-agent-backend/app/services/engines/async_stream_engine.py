@@ -522,6 +522,7 @@ class AsyncStreamEngine:
         writer_task: Optional[asyncio.Task] = None
         sample_queue: asyncio.Queue[Optional[tuple[Optional[dict[str, Any]], dict[str, Any]]]] = asyncio.Queue(maxsize=2048)
         sample_counter = {"count": 0}
+        writer_error: list[BaseException] = []
 
         def _append_log(msg: str) -> None:
             if log_file is None:
@@ -573,6 +574,11 @@ class AsyncStreamEngine:
                         batch.append(nxt)
                     try:
                         await asyncio.to_thread(_flush_batch, batch)
+                    except BaseException as exc:
+                        if not isinstance(exc, asyncio.CancelledError):
+                            writer_error.append(exc)
+                            stop_event.set()
+                        raise
                     finally:
                         for _ in batch:
                             sample_queue.task_done()
@@ -582,8 +588,20 @@ class AsyncStreamEngine:
             writer_task = asyncio.create_task(_writer_loop())
 
             async def _record_sample(jtl_row: Optional[dict[str, Any]], stream_rec: dict[str, Any]) -> None:
-                sample_counter["count"] += 1
-                await sample_queue.put((jtl_row, stream_rec))
+                while True:
+                    if writer_error:
+                        raise writer_error[0]
+                    if writer_task is not None and writer_task.done():
+                        exc = writer_task.exception() if not writer_task.cancelled() else None
+                        raise (exc or RuntimeError("Sample writer exited unexpectedly"))
+                    try:
+                        sample_queue.put_nowait((jtl_row, stream_rec))
+                        sample_counter["count"] += 1
+                        return
+                    except asyncio.QueueFull:
+                        if stop_event.is_set():
+                            return
+                        await asyncio.sleep(0.005)
 
             async def _progress_loop() -> None:
                 if progress_callback is None:
@@ -660,6 +678,9 @@ class AsyncStreamEngine:
             ]
             if entry["cancel_requested"]:
                 info.status = TestExecutionStatus.CANCELLED
+            elif writer_error:
+                info.status = TestExecutionStatus.FAILED
+                info.error_message = f"Sample writer error: {writer_error[0]}"
             elif unexpected_errors:
                 info.status = TestExecutionStatus.FAILED
                 info.error_message = f"Virtual user worker error: {unexpected_errors[0]}"
@@ -694,8 +715,24 @@ class AsyncStreamEngine:
             if entry["tasks"]:
                 await asyncio.gather(*entry["tasks"], return_exceptions=True)
             if writer_task is not None:
-                await sample_queue.put(None)
-                await asyncio.gather(writer_task, return_exceptions=True)
+                if not writer_task.done():
+                    try:
+                        sample_queue.put_nowait(None)
+                    except asyncio.QueueFull:
+                        put_task = asyncio.create_task(sample_queue.put(None))
+                        _, pending_set = await asyncio.wait(
+                            {put_task, writer_task}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if put_task in pending_set:
+                            put_task.cancel()
+                            await asyncio.gather(put_task, return_exceptions=True)
+                writer_results = await asyncio.gather(writer_task, return_exceptions=True)
+                if writer_results and isinstance(writer_results[0], BaseException) and not isinstance(writer_results[0], asyncio.CancelledError):
+                    if not writer_error:
+                        writer_error.append(writer_results[0])
+            if writer_error and info.status == TestExecutionStatus.COMPLETED:
+                info.status = TestExecutionStatus.FAILED
+                info.error_message = f"Sample writer error: {writer_error[0]}"
             if not client.is_closed:
                 await client.aclose()
             if jtl_file is not None:
@@ -1285,11 +1322,60 @@ class AsyncStreamEngine:
                 failure_msg = ""
 
                 try:
+                    init_failed_as_lifecycle = False
                     if session_mode == "new_session_per_request" or not session_ready:
                         init_start_ts_ms = int(time.time() * 1000)
                         init_start_mono = time.monotonic()
-                        active_session_id, active_protocol_version, init_err, init_status = await _establish_session()
-                        init_end_mono = time.monotonic()
+                        init_status = 0
+                        init_err: Optional[str] = None
+                        init_deadline_cutoff = False
+                        try:
+                            active_session_id, active_protocol_version, init_err, init_status = await _establish_session()
+                            init_end_mono = time.monotonic()
+                        except asyncio.TimeoutError as init_exc:
+                            init_end_mono = getattr(init_exc, "occurred_at", time.monotonic())
+                            if init_end_mono >= deadline:
+                                init_deadline_cutoff = True
+                            else:
+                                init_err = "request_timeout"
+                        except ValueError as init_exc:
+                            init_end_mono = time.monotonic()
+                            msg = str(init_exc)
+                            if "exceeded maximum allowed size" in msg:
+                                init_err = "response_too_large"
+                            elif "malformed compression" in msg:
+                                init_err = "malformed_compression"
+                            else:
+                                init_err = "invalid_response"
+                        except httpx.HTTPError as init_exc:
+                            init_end_mono = time.monotonic()
+                            init_err = type(init_exc).__name__.lower()
+
+                        if init_deadline_cutoff:
+                            cutoff_ms = round((init_end_mono - init_start_mono) * 1000.0, 3)
+                            cutoff_label = "mcp-lifecycle:initialize" if session_mode == "new_session_per_request" else label
+                            await record_sample(
+                                None,
+                                {
+                                    "kind": "mcp",
+                                    "label": cutoff_label,
+                                    "protocol": "mcp_streamable_http",
+                                    "start_ts_ms": init_start_ts_ms,
+                                    "end_ts_ms": init_start_ts_ms + max(0, int(round(cutoff_ms))),
+                                    "total_ms": cutoff_ms,
+                                    "ttft_ms": None,
+                                    "tpot_ms": None,
+                                    "output_tokens": 0,
+                                    "tokens_per_sec": 0.0,
+                                    "stream_completed": False,
+                                    "interrupted": False,
+                                    "deadline_cutoff": True,
+                                    "finish_reason": None,
+                                    "protocol_error_code": "benchmark_deadline",
+                                },
+                            )
+                            break
+
                         if session_mode == "new_session_per_request":
                             init_ms = round((init_end_mono - init_start_mono) * 1000.0, 3)
                             init_ok = init_err is None
@@ -1335,14 +1421,21 @@ class AsyncStreamEngine:
                             # Reset clock so tools/call latency excludes handshake overhead
                             start_ts_ms = int(time.time() * 1000)
                             req_start = time.monotonic()
-                        if init_err is not None:
-                            req_end = time.monotonic()
+                            if init_err is not None:
+                                init_failed_as_lifecycle = True
+                                session_ready = False
+                        if init_err is not None and not init_failed_as_lifecycle:
+                            req_end = init_end_mono
                             status_code = init_status
                             protocol_error_code = init_err
                             failure_msg = f"mcp_init_failed:{init_err}"
                             session_ready = False
-                        else:
+                        elif init_err is None:
                             session_ready = True
+
+                    if init_failed_as_lifecycle:
+                        completed_iters += 1
+                        continue
 
                     if protocol_error_code is None:
                         call_id = rpc_id_seq
