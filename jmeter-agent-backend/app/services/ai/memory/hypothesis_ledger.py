@@ -387,12 +387,28 @@ class HypothesisLedger(MemoryDatabase):
         if not hyp or hyp.status != HypothesisStatus.UNTESTED or hyp.source_execution_id == new_execution_id:
             return hyp
         expected = hyp.prediction or predictions.from_text(hyp.testable_prediction)
-        if not predictions.checkable(expected):
-            return hyp  # Not checkable by a program; the user can decide it on the report page.
+        if not expected:
+            return hyp
         new_fact = await fact_ledger.load(new_execution_id, **read_options)
         source = await fact_ledger.load(hyp.source_execution_id, **read_options)
         if not new_fact or not source:
             return hyp
+        if not predictions.checkable(expected):
+            # For after-gated hypotheses, surface a human-confirmation prompt when git_sha changed and target is met.
+            candidate_note = predictions.check_after_fix_candidate(expected, source, new_fact)
+            if candidate_note and candidate_note != hyp.verification_notes:
+                try:
+                    await self.update_status(
+                        hypothesis_id,
+                        HypothesisStatus.UNTESTED,
+                        notes=candidate_note,
+                        expected_status=HypothesisStatus.UNTESTED,
+                        expected_updated_at=hyp.updated_at,
+                    )
+                    return await self.get(hypothesis_id, **read_options)
+                except HypothesisUpdateConflict:
+                    return await self.get(hypothesis_id, **read_options)
+            return hyp  # Not checkable by a program; the user can decide it on the report page.
         outcome = predictions.check(expected, source, new_fact)
         if outcome is None:
             return hyp

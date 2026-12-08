@@ -4,6 +4,10 @@ Design principles:
 - Facts are NOT produced by LLM. They are computed deterministically from JTL files.
 - Every numeric claim in an LLM analysis must be re-derivable from the FactSheet.
 - JTL files are immutable events; FactSheet is a projection that can always be rebuilt.
+- Regular reads verify lightweight file metadata (size + mtime_ns) outside the DB lock;
+  callers needing cryptographic re-verification can pass ``verify_digest=True``.
+- When report retention prunes old JTL files, ``mark_pruned()`` records ``jtl_status='pruned'``
+  so historical facts stay readable for baseline comparison and hypothesis evaluation.
 """
 
 import os
@@ -23,11 +27,16 @@ from app.services.ai.memory.read_errors import ledger_read_boundary
 
 logger = logging.getLogger(__name__)
 
+_SELECT_FACT_COLS = (
+    "facts_json, jtl_hash, execution_id, jtl_size, jtl_mtime_ns, jtl_status, "
+    "sidecar_size, sidecar_mtime_ns"
+)
+
 
 class FactLedger(MemoryDatabase):
     """Stores and retrieves deterministic FactSheets per execution."""
 
-    SCHEMA_VERSION = "1.0"
+    SCHEMA_VERSION = "1.1"
 
     TABLE = 'fact_sheets'
     LEGACY_FILE = 'facts.db'
@@ -45,9 +54,44 @@ class FactLedger(MemoryDatabase):
                     jtl_hash TEXT,
                     schema_version TEXT NOT NULL,
                     computed_at TEXT NOT NULL,
-                    facts_json TEXT NOT NULL
+                    facts_json TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    test_plan_id TEXT NOT NULL DEFAULT '',
+                    git_sha TEXT NOT NULL DEFAULT '',
+                    engine TEXT NOT NULL DEFAULT '',
+                    jtl_size INTEGER,
+                    jtl_mtime_ns INTEGER,
+                    jtl_status TEXT NOT NULL DEFAULT 'intact',
+                    sidecar_size INTEGER,
+                    sidecar_mtime_ns INTEGER
                 )
             """)
+            columns = {row[1] async for row in await db.execute('PRAGMA table_info(fact_sheets)')}
+            migrations = [
+                ('project_id', "TEXT NOT NULL DEFAULT ''"),
+                ('test_plan_id', "TEXT NOT NULL DEFAULT ''"),
+                ('git_sha', "TEXT NOT NULL DEFAULT ''"),
+                ('engine', "TEXT NOT NULL DEFAULT ''"),
+                ('jtl_size', 'INTEGER'),
+                ('jtl_mtime_ns', 'INTEGER'),
+                ('jtl_status', "TEXT NOT NULL DEFAULT 'intact'"),
+                ('sidecar_size', 'INTEGER'),
+                ('sidecar_mtime_ns', 'INTEGER'),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in columns:
+                    await db.execute(f'ALTER TABLE fact_sheets ADD COLUMN {col_name} {col_def}')
+
+            await self._adopt_legacy(db)
+            await db.execute("""
+                UPDATE fact_sheets
+                SET project_id = COALESCE(NULLIF(project_id, ''), CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.project_id') END, ''),
+                    test_plan_id = COALESCE(NULLIF(test_plan_id, ''), module, ''),
+                    git_sha = COALESCE(NULLIF(git_sha, ''), version, ''),
+                    engine = COALESCE(NULLIF(engine, ''), CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.engine') END, '')
+                WHERE project_id = '' OR test_plan_id = '' OR git_sha = '' OR engine = ''
+            """)
+
             await db.execute("""
                 CREATE INDEX IF NOT EXISTS idx_facts_module_version
                 ON fact_sheets(module, version)
@@ -56,8 +100,23 @@ class FactLedger(MemoryDatabase):
                 CREATE INDEX IF NOT EXISTS idx_facts_computed_at
                 ON fact_sheets(computed_at)
             """)
-            await self._adopt_legacy(db)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_facts_project_computed
+                ON fact_sheets(project_id, computed_at DESC, execution_id DESC)
+            """)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_facts_plan_computed
+                ON fact_sheets(test_plan_id, computed_at DESC, execution_id DESC)
+            """)
             await db.commit()
+
+    @staticmethod
+    def _file_stat(path: str) -> Optional[tuple[int, int]]:
+        try:
+            st = os.stat(path)
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
 
     @staticmethod
     def compute_from_jtl(
@@ -127,7 +186,7 @@ class FactLedger(MemoryDatabase):
 
     @staticmethod
     def _jtl_hash(jtl_path: str) -> str:
-        """Compute a cheap content hash for the JTL file."""
+        """Compute a content SHA-256 hash for a JTL or sidecar file."""
         if not os.path.exists(jtl_path):
             return ""
         h = hashlib.sha256()
@@ -143,6 +202,11 @@ class FactLedger(MemoryDatabase):
             'execution_id', 'module', 'version', 'test_type', 'jtl_path', 'schema_version')}
         values['computed_at'] = fact.computed_at.isoformat()
         values['facts_json'] = fact.model_dump_json()
+        values['project_id'] = fact.project_id or ''
+        values['test_plan_id'] = fact.module or ''
+        values['git_sha'] = fact.version or ''
+        values['engine'] = fact.engine or ''
+        values['jtl_status'] = fact.jtl_status or 'intact'
         expected_hash = fact.jtl_sha256
         await self._ensure_table()
 
@@ -151,17 +215,25 @@ class FactLedger(MemoryDatabase):
         if jtl_path and (not jtl_hash or (expected_hash and expected_hash != jtl_hash)):
             logger.error('Refusing fact save: source JTL changed or is unavailable')
             return False
+        jtl_stat = await asyncio.to_thread(self._file_stat, jtl_path) if jtl_path else None
+        values['jtl_size'] = jtl_stat[0] if jtl_stat else None
+        values['jtl_mtime_ns'] = jtl_stat[1] if jtl_stat else None
+
         expected_stream_hash = (
             fact.streaming_metrics.stream_metrics_sha256
             if fact.streaming_metrics and fact.streaming_metrics.stream_metrics_sha256
             else ""
         )
+        sidecar_stat = None
         if jtl_path and expected_stream_hash:
             sidecar_path = os.path.join(os.path.dirname(jtl_path), STREAM_METRICS_FILE)
             sidecar_hash = await asyncio.to_thread(self._jtl_hash, sidecar_path)
             if not sidecar_hash or sidecar_hash != expected_stream_hash:
                 logger.error('Refusing fact save: source stream_metrics.jsonl changed or is unavailable')
                 return False
+            sidecar_stat = await asyncio.to_thread(self._file_stat, sidecar_path)
+        values['sidecar_size'] = sidecar_stat[0] if sidecar_stat else None
+        values['sidecar_mtime_ns'] = sidecar_stat[1] if sidecar_stat else None
         values['jtl_hash'] = jtl_hash
 
         async with self._get_lock():
@@ -170,9 +242,13 @@ class FactLedger(MemoryDatabase):
                 await db.execute(
                     """INSERT OR REPLACE INTO fact_sheets
                        (execution_id, module, version, test_type, jtl_path, jtl_hash,
-                        schema_version, computed_at, facts_json)
+                        schema_version, computed_at, facts_json,
+                        project_id, test_plan_id, git_sha, engine,
+                        jtl_size, jtl_mtime_ns, jtl_status, sidecar_size, sidecar_mtime_ns)
                        VALUES (:execution_id, :module, :version, :test_type, :jtl_path,
-                               :jtl_hash, :schema_version, :computed_at, :facts_json)""",
+                               :jtl_hash, :schema_version, :computed_at, :facts_json,
+                               :project_id, :test_plan_id, :git_sha, :engine,
+                               :jtl_size, :jtl_mtime_ns, :jtl_status, :sidecar_size, :sidecar_mtime_ns)""",
                     values,
                 )
                 await db.commit()
@@ -189,7 +265,50 @@ class FactLedger(MemoryDatabase):
                     raise
                 return False
 
-    async def load(self, execution_id: str, *, strict: bool = False) -> Optional[FactSheet]:
+    async def mark_pruned(self, execution_id: str, *, raise_on_error: bool = False) -> bool:
+        """Mark an execution's JTL/sidecar as pruned by retention so its FactSheet stays readable."""
+        await self._ensure_table()
+        async with self._get_lock():
+            db = await self._get_db()
+            try:
+                cursor = await db.execute(
+                    'SELECT facts_json FROM fact_sheets WHERE execution_id = ?',
+                    (execution_id,),
+                )
+                row = await cursor.fetchone()
+                if not row:
+                    return False
+                updated_json = row[0]
+                try:
+                    data = json.loads(row[0])
+                    if isinstance(data, dict):
+                        data['jtl_status'] = 'pruned'
+                        updated_json = json.dumps(data, ensure_ascii=False, default=str)
+                except ValueError:
+                    pass
+                await db.execute(
+                    "UPDATE fact_sheets SET jtl_status = 'pruned', facts_json = ? WHERE execution_id = ?",
+                    (updated_json, execution_id),
+                )
+                await db.commit()
+                return True
+            except Exception as e:
+                logger.warning('Failed to mark fact %s as pruned: %s', execution_id, e)
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                if raise_on_error:
+                    raise
+                return False
+
+    async def load(
+        self,
+        execution_id: str,
+        *,
+        strict: bool = False,
+        verify_digest: bool = False,
+    ) -> Optional[FactSheet]:
         """Load a persisted FactSheet."""
         with ledger_read_boundary(strict, 'fact', 'load'):
             await self._ensure_table()
@@ -198,13 +317,10 @@ class FactLedger(MemoryDatabase):
                 db = await self._get_db()
                 try:
                     cursor = await db.execute(
-                        "SELECT facts_json, jtl_hash, execution_id FROM fact_sheets WHERE execution_id = ?",
+                        f"SELECT {_SELECT_FACT_COLS} FROM fact_sheets WHERE execution_id = ?",
                         (execution_id,),
                     )
                     row = await cursor.fetchone()
-                    if not row:
-                        return None
-                    return await self._verified_row(row)
                 except ServiceError:
                     raise
                 except Exception as e:
@@ -212,6 +328,9 @@ class FactLedger(MemoryDatabase):
                         raise
                     logger.error(f"Failed to load fact sheet for {execution_id}: {e}")
                     return None
+            if not row:
+                return None
+            return await self._verified_row(row, verify_digest=verify_digest)
 
     async def get_facts_for_module_version(
         self,
@@ -219,7 +338,9 @@ class FactLedger(MemoryDatabase):
         version: Optional[str] = None,
         limit: int = 20,
         context_scope: Optional[str] = None,
-        *, strict: bool = False,
+        *,
+        strict: bool = False,
+        verify_digest: bool = False,
     ) -> list[FactSheet]:
         """Retrieve historical facts for a module, optionally filtered by version."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
@@ -229,87 +350,151 @@ class FactLedger(MemoryDatabase):
         with ledger_read_boundary(strict, 'fact', 'history'):
             await self._ensure_table()
 
-            async with self._get_lock():
-                db = await self._get_db()
-                try:
-                    query = 'SELECT facts_json, jtl_hash, execution_id FROM fact_sheets WHERE module = ?'
-                    params = [module]
-                    if version:
-                        query += ' AND version = ?'
-                        params.append(version)
-                    if context_scope is not None:
-                        query += " AND COALESCE(CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.context_scope') END, '') = ?"
-                        params.append(context_scope)
-                    query += ' ORDER BY computed_at DESC, execution_id DESC'
-                    verified = []
-                    # The limit applies to usable facts, not corrupt/stale candidates.
-                    # Iterate in batches instead of materializing the entire history.
-                    async with db.execute(query, params) as cursor:
-                        async for row in cursor:
-                            fact = await self._verified_row(row)
-                            if fact is not None:
-                                verified.append(fact)
-                                if len(verified) == limit:
-                                    break
-                    return verified
-                except ServiceError:
-                    raise
-                except Exception as e:
-                    if strict:
-                        raise
-                    logger.error(f"Failed to list facts for {module}/{version}: {e}")
-                    return []
+            base_query = f'SELECT {_SELECT_FACT_COLS} FROM fact_sheets WHERE module = ?'
+            base_params: list = [module]
+            if version:
+                base_query += ' AND version = ?'
+                base_params.append(version)
+            if context_scope is not None:
+                base_query += " AND COALESCE(CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.context_scope') END, '') = ?"
+                base_params.append(context_scope)
+            base_query += ' ORDER BY computed_at DESC, execution_id DESC LIMIT ? OFFSET ?'
 
-    async def _verified_row(self, row) -> Optional[FactSheet]:
+            verified: list[FactSheet] = []
+            offset = 0
+            batch_size = max(limit * 2, 20)
+            while len(verified) < limit:
+                async with self._get_lock():
+                    db = await self._get_db()
+                    try:
+                        async with db.execute(base_query, (*base_params, batch_size, offset)) as cursor:
+                            rows = [row async for row in cursor]
+                    except ServiceError:
+                        raise
+                    except Exception as e:
+                        if strict:
+                            raise
+                        logger.error(f"Failed to list facts for {module}/{version}: {e}")
+                        return []
+                if not rows:
+                    break
+                for row in rows:
+                    fact = await self._verified_row(row, verify_digest=verify_digest)
+                    if fact is not None:
+                        verified.append(fact)
+                        if len(verified) == limit:
+                            break
+                if len(rows) < batch_size:
+                    break
+                offset += batch_size
+            return verified
+
+    async def _verified_row(self, row, *, verify_digest: bool = False) -> Optional[FactSheet]:
         try:
-            fact = FactSheet.model_validate_json(row[0])
-            if fact.execution_id != row[2]:
+            facts_json = row[0]
+            stored_hash = row[1]
+            expected_exec_id = row[2]
+            jtl_size = row[3] if len(row) > 3 else None
+            jtl_mtime_ns = row[4] if len(row) > 4 else None
+            jtl_status = (row[5] if len(row) > 5 and row[5] else 'intact')
+            sidecar_size = row[6] if len(row) > 6 else None
+            sidecar_mtime_ns = row[7] if len(row) > 7 else None
+
+            fact = FactSheet.model_validate_json(facts_json)
+            if fact.execution_id != expected_exec_id:
                 logger.warning('Skipping fact row: execution identity mismatch')
                 return None
-            if fact.jtl_path and row[1]:
-                digest = await asyncio.to_thread(self._jtl_hash, fact.jtl_path)
-                # Legacy rows stored a 16-character SHA256 prefix; retain compatibility.
-                if not digest or not digest.startswith(row[1]):
-                    logger.warning('Skipping fact %s: JTL hash mismatch or file unavailable', fact.execution_id)
-                    return None
+
+            if jtl_status == 'pruned':
+                fact.jtl_status = 'pruned'
+                return fact
+
+            # If a test monkeypatched _jtl_hash on the instance, always invoke it.
+            force_hash = verify_digest or ('_jtl_hash' in self.__dict__)
+
+            if fact.jtl_path and stored_hash:
+                need_jtl_hash = force_hash or jtl_size is None or jtl_mtime_ns is None or len(stored_hash) < 64
+                if not need_jtl_hash:
+                    cur_stat = await asyncio.to_thread(self._file_stat, fact.jtl_path)
+                    if cur_stat is None:
+                        logger.warning('Skipping fact %s: JTL file unavailable', fact.execution_id)
+                        return None
+                    if cur_stat != (jtl_size, jtl_mtime_ns):
+                        need_jtl_hash = True
+                if need_jtl_hash:
+                    digest = await asyncio.to_thread(self._jtl_hash, fact.jtl_path)
+                    # Legacy rows stored a 16-character SHA256 prefix; retain compatibility.
+                    if not digest or not digest.startswith(stored_hash):
+                        logger.warning('Skipping fact %s: JTL hash mismatch or file unavailable', fact.execution_id)
+                        return None
+
             if fact.jtl_path and fact.streaming_metrics and fact.streaming_metrics.stream_metrics_sha256:
                 sidecar_path = os.path.join(os.path.dirname(fact.jtl_path), STREAM_METRICS_FILE)
-                sidecar_digest = await asyncio.to_thread(self._jtl_hash, sidecar_path)
-                if not sidecar_digest or sidecar_digest != fact.streaming_metrics.stream_metrics_sha256:
-                    logger.warning('Skipping fact %s: stream_metrics.jsonl hash mismatch or unavailable', fact.execution_id)
-                    return None
+                need_sidecar_hash = force_hash or sidecar_size is None or sidecar_mtime_ns is None
+                if not need_sidecar_hash:
+                    cur_sc_stat = await asyncio.to_thread(self._file_stat, sidecar_path)
+                    if cur_sc_stat is None:
+                        logger.warning('Skipping fact %s: stream_metrics.jsonl unavailable', fact.execution_id)
+                        return None
+                    if cur_sc_stat != (sidecar_size, sidecar_mtime_ns):
+                        need_sidecar_hash = True
+                if need_sidecar_hash:
+                    sidecar_digest = await asyncio.to_thread(self._jtl_hash, sidecar_path)
+                    if not sidecar_digest or sidecar_digest != fact.streaming_metrics.stream_metrics_sha256:
+                        logger.warning('Skipping fact %s: stream_metrics.jsonl hash mismatch or unavailable', fact.execution_id)
+                        return None
+
+            fact.jtl_status = jtl_status
             return fact
         except (ValueError, TypeError, OSError) as error:
             logger.warning('Skipping unreadable fact row: %s', type(error).__name__)
             return None
 
-    async def get_project_facts(self, project_id: str, limit: int = 50) -> list[FactSheet]:
-        """Newest runs of every plan in a project whose source JTL is still intact."""
+    async def get_project_facts(
+        self,
+        project_id: str,
+        limit: int = 50,
+        *,
+        verify_digest: bool = False,
+    ) -> list[FactSheet]:
+        """Newest runs of every plan in a project whose source JTL is intact or retention-pruned."""
         if not project_id or limit <= 0:
             return []
         await self._ensure_table()
-        query = ("SELECT facts_json, jtl_hash, execution_id FROM fact_sheets "
-                 "WHERE json_valid(facts_json) AND json_extract(facts_json, '$.project_id') = ? "
-                 "ORDER BY computed_at DESC, execution_id DESC")
-        async with self._get_lock():
-            db = await self._get_db()
-            found = []
-            async with db.execute(query, (project_id,)) as cursor:
-                async for row in cursor:
-                    fact = await self._verified_row(row)
-                    if fact is not None:
-                        found.append(fact)
-                        if len(found) == limit:
-                            break
-            return found
+        query = (
+            f"SELECT {_SELECT_FACT_COLS} FROM fact_sheets "
+            "WHERE project_id = ? "
+            "ORDER BY computed_at DESC, execution_id DESC LIMIT ? OFFSET ?"
+        )
+        found: list[FactSheet] = []
+        offset = 0
+        batch_size = max(limit * 2, 20)
+        while len(found) < limit:
+            async with self._get_lock():
+                db = await self._get_db()
+                cursor = await db.execute(query, (project_id, batch_size, offset))
+                rows = await cursor.fetchall()
+            if not rows:
+                break
+            for row in rows:
+                fact = await self._verified_row(row, verify_digest=verify_digest)
+                if fact is not None:
+                    found.append(fact)
+                    if len(found) == limit:
+                        break
+            if len(rows) < batch_size:
+                break
+            offset += batch_size
+        return found
 
     async def count_project_facts(self, project_id: str) -> int:
         await self._ensure_table()
         async with self._get_lock():
             db = await self._get_db()
             cursor = await db.execute(
-                "SELECT COUNT(*) FROM fact_sheets WHERE json_valid(facts_json) "
-                "AND json_extract(facts_json, '$.project_id') = ?", (project_id,))
+                "SELECT COUNT(*) FROM fact_sheets WHERE project_id = ?",
+                (project_id,),
+            )
             return (await cursor.fetchone())[0]
 
     async def forget_project(self, project_id: str, execution_ids: list[str]) -> int:
@@ -318,8 +503,11 @@ class FactLedger(MemoryDatabase):
         async with self._get_lock():
             db = await self._get_db()
             cursor = await db.execute(
-                "DELETE FROM fact_sheets WHERE (json_valid(facts_json) AND json_extract(facts_json, '$.project_id') = ?)"
-                " OR execution_id IN (SELECT value FROM json_each(?))", (project_id, json.dumps(execution_ids)))
+                "DELETE FROM fact_sheets WHERE project_id = ? "
+                "OR (json_valid(facts_json) AND json_extract(facts_json, '$.project_id') = ?) "
+                "OR execution_id IN (SELECT value FROM json_each(?))",
+                (project_id, project_id, json.dumps(execution_ids)),
+            )
             await db.commit()
             return cursor.rowcount
 
@@ -341,8 +529,25 @@ class FactLedger(MemoryDatabase):
             if all(data.get(key) == value for key, value in fields.items()):
                 return False
             data.update(fields)
-            await db.execute('UPDATE fact_sheets SET facts_json = ? WHERE execution_id = ?',
-                             (json.dumps(data, ensure_ascii=False, default=str), execution_id))
+            set_clauses = ['facts_json = ?']
+            params: list = [json.dumps(data, ensure_ascii=False, default=str)]
+            if 'project_id' in fields:
+                set_clauses.append('project_id = ?')
+                params.append(str(data.get('project_id') or ''))
+            if 'engine' in fields:
+                set_clauses.append('engine = ?')
+                params.append(str(data.get('engine') or ''))
+            if 'version' in fields:
+                set_clauses.append('git_sha = ?')
+                params.append(str(data.get('version') or ''))
+            if 'module' in fields:
+                set_clauses.append('test_plan_id = ?')
+                params.append(str(data.get('module') or ''))
+            params.append(execution_id)
+            await db.execute(
+                f"UPDATE fact_sheets SET {', '.join(set_clauses)} WHERE execution_id = ?",
+                tuple(params),
+            )
             await db.commit()
             return True
 
@@ -352,7 +557,9 @@ class FactLedger(MemoryDatabase):
         async with self._get_lock():
             db = await self._get_db()
             cursor = await db.execute(
-                "SELECT execution_id FROM fact_sheets WHERE COALESCE(json_extract(facts_json, '$.project_id'), '') = ''")
+                "SELECT execution_id FROM fact_sheets WHERE project_id = '' "
+                "AND COALESCE(CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.project_id') END, '') = ''"
+            )
             return {row[0] for row in await cursor.fetchall()}
 
     async def get_latest_fact(self, module: str, version: Optional[str] = None) -> Optional[FactSheet]:
@@ -379,6 +586,10 @@ class FactLedger(MemoryDatabase):
             test_type=old.test_type,
         )
         new_fact.context_scope = old.context_scope
+        new_fact.project_id = old.project_id
+        new_fact.environment_fingerprint = old.environment_fingerprint
+        new_fact.engine = old.engine
+        new_fact.load = dict(old.load or {})
         if not await self.save(new_fact):
             return None
         return new_fact

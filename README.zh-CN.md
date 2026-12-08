@@ -115,6 +115,13 @@ pip install -r jmeter-agent-backend/requirements.txt
 | `generate_mcp_test_plan` | `write` | 导出零 Groovy 的标准 JMeter 5.6.3 MCP 压测 `.jmx` |
 | `create_watch_goal` | `write` | 创建持久化只读回归巡检目标 |
 | `update_watch_goal_status` | `write` | 暂停、恢复或取消只读巡检目标 |
+| `recall_project_memory` | `read` | 召回执行或项目的确定性事实、历史假设与 FTS5 匹配的团队经验 |
+| `list_hypotheses` | `read` | 按状态列出项目假设并获取 `hypothesis_id` 供验证重跑使用 |
+| `list_experiences` | `read` | 列出或按 SQLite FTS5 全文检索团队已确认的项目经验（已知问题/复盘/标准） |
+| `get_memory_overview` | `read` | 查看项目白盒记忆概览（事实数、假设各状态统计与超 90 天待复审经验数） |
+| `propose_hypothesis` | `write` | 基于某次执行提出可证伪假设（严格写入 `untested` 状态，支持结构化预测） |
+| `decide_hypothesis` | `write` | 人工/审批决断假设为 `confirmed`、`refuted` 或 `deprecated` 并记录备注 |
+| `save_experience` | `write` | 保存团队确认的经验条目到项目知识库（受策略审批控制） |
 | `trial_run_plan` | `execute` | 1 用户 1 轮次预检试跑（不污染正式执行历史） |
 | `execute_test` | `execute` | 异步启动持续 JMeter 压测 |
 | `execute_distributed` | `execute` | 启动分布式 JMeter 压测 |

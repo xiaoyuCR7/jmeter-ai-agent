@@ -306,7 +306,7 @@ async def test_ledger_initialization_failure_closes_connection_and_can_retry(mon
         first.close.assert_awaited_once()
         assert await ledger._get_db() is second
         assert await ledger._get_db() is second
-        assert connect.await_count == 2 and second.execute.await_count == 2
+        assert connect.await_count == 2 and second.execute.await_count == 4
     finally:
         await ledger.close()
 

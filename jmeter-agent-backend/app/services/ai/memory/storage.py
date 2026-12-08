@@ -62,6 +62,8 @@ class MemoryDatabase:
         try:
             await db.execute("PRAGMA journal_mode=WAL")
             await db.execute("PRAGMA foreign_keys=ON")
+            await db.execute("PRAGMA busy_timeout=30000")
+            await db.execute("PRAGMA synchronous=NORMAL")
         except (Exception, asyncio.CancelledError):
             await self._close_quietly(db)
             raise

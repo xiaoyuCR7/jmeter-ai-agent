@@ -606,8 +606,10 @@ class FactSheet(BaseModel):
     # Where and under what load it ran, so runs of other plans and other loads can be compared.
     project_id: str = ""
     environment_fingerprint: str = ""
+    engine: str = ""
     load: Dict[str, Any] = Field(default_factory=dict, description="实际线程组的总线程数、时长和 think time")
     jtl_sha256: str = ""
+    jtl_status: str = Field("intact", description="JTL 源文件状态: intact | pruned | missing")
     schema_version: str = Field("1.0", description="事实 schema 版本")
     computed_at: datetime = Field(default_factory=datetime.now, description="计算时间")
 

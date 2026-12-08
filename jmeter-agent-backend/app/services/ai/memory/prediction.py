@@ -7,19 +7,64 @@ import math
 import re
 from typing import Optional
 
-METRICS = ('p95', 'p99', 'avg', 'error_rate', 'throughput')
+METRICS = (
+    'p95', 'p99', 'avg', 'error_rate', 'throughput',
+    'ttft_p95', 'ttft_p99', 'ttft_avg', 'tpot_avg', 'tokens_per_sec', 'stream_interruption_rate',
+)
+STREAMING_METRICS = (
+    'ttft_p95', 'ttft_p99', 'ttft_avg', 'tpot_avg', 'tokens_per_sec', 'stream_interruption_rate',
+)
 CHANGES = ('decrease', 'increase', 'below', 'above')
 _ALIASES = {
     'p95_response_time': 'p95', 'p99_response_time': 'p99', 'avg_response_time': 'avg', 'average': 'avg',
     '平均': 'avg', '平均响应时间': 'avg', 'tps': 'throughput', '吞吐量': 'throughput', '错误率': 'error_rate',
+    'ttft_p95_ms': 'ttft_p95', 'ttft_p99_ms': 'ttft_p99', 'ttft_avg_ms': 'ttft_avg',
+    'tpot_avg_ms': 'tpot_avg', 'tpot': 'tpot_avg',
+    'tok/s': 'tokens_per_sec', 'tokens_per_second': 'tokens_per_sec', 'token_throughput': 'tokens_per_sec',
+    'interruption_rate': 'stream_interruption_rate', '断流率': 'stream_interruption_rate',
 }
-_TOTALS = {'p95': lambda f: f.percentiles.get('p95'), 'p99': lambda f: f.percentiles.get('p99'),
-           'avg': lambda f: f.avg_response_time, 'error_rate': lambda f: f.error_rate,
-           'throughput': lambda f: f.throughput}
-_PER_LABEL = {'p95': 'p95_response_time', 'p99': 'p99_response_time', 'avg': 'avg_response_time',
-              'error_rate': 'error_rate', 'throughput': 'throughput'}
-_NAMES = {'p95': 'P95 ', 'p99': 'P99 ', 'avg': '平均响应时间', 'error_rate': '错误率', 'throughput': '吞吐量'}
-_UNITS = {'p95': 'ms', 'p99': 'ms', 'avg': 'ms', 'error_rate': '%', 'throughput': '/s'}
+
+
+def _stream_field(fact, getter):
+    sm = getattr(fact, 'streaming_metrics', None)
+    if sm is None:
+        return None
+    return getter(sm)
+
+
+_TOTALS = {
+    'p95': lambda f: f.percentiles.get('p95'),
+    'p99': lambda f: f.percentiles.get('p99'),
+    'avg': lambda f: f.avg_response_time,
+    'error_rate': lambda f: f.error_rate,
+    'throughput': lambda f: f.throughput,
+    'ttft_p95': lambda f: _stream_field(f, lambda sm: (sm.ttft_percentiles or {}).get('p95')),
+    'ttft_p99': lambda f: _stream_field(f, lambda sm: (sm.ttft_percentiles or {}).get('p99')),
+    'ttft_avg': lambda f: _stream_field(f, lambda sm: sm.ttft_avg_ms),
+    'tpot_avg': lambda f: _stream_field(f, lambda sm: sm.tpot_avg_ms),
+    'tokens_per_sec': lambda f: _stream_field(f, lambda sm: sm.tokens_per_sec),
+    'stream_interruption_rate': lambda f: _stream_field(f, lambda sm: sm.stream_interruption_rate),
+}
+_PER_LABEL = {
+    'p95': 'p95_response_time', 'p99': 'p99_response_time', 'avg': 'avg_response_time',
+    'error_rate': 'error_rate', 'throughput': 'throughput',
+    'ttft_p95': 'ttft_p95_ms', 'ttft_p99': 'ttft_p99_ms', 'ttft_avg': 'ttft_avg_ms',
+    'tpot_avg': 'tpot_avg_ms', 'tokens_per_sec': 'tokens_per_sec',
+    'stream_interruption_rate': 'stream_interruption_rate',
+}
+_NAMES = {
+    'p95': 'P95 ', 'p99': 'P99 ', 'avg': '平均响应时间', 'error_rate': '错误率', 'throughput': '吞吐量',
+    'ttft_p95': 'TTFT P95 ', 'ttft_p99': 'TTFT P99 ', 'ttft_avg': '平均 TTFT ',
+    'tpot_avg': '平均 TPOT ', 'tokens_per_sec': 'Tokens/s ', 'stream_interruption_rate': '断流率',
+}
+_UNITS = {
+    'p95': 'ms', 'p99': 'ms', 'avg': 'ms', 'error_rate': '%', 'throughput': '/s',
+    'ttft_p95': 'ms', 'ttft_p99': 'ms', 'ttft_avg': 'ms', 'tpot_avg': 'ms/tok',
+    'tokens_per_sec': 'tok/s', 'stream_interruption_rate': '%',
+}
+
+# Allowable duration ratio when comparing two runs for overall/same-load predictions
+MAX_DURATION_RATIO = 3.0
 
 
 def _number(value) -> Optional[float]:
@@ -45,7 +90,7 @@ def normalize(raw, labels) -> Optional[dict]:
     prediction = {'metric': metric, 'change': change, 'value': value}
     label = str(raw.get('label') or '').strip()
     if label:
-        if label not in labels:
+        if labels and label not in labels:
             return None  # A request this run does not have can never be compared.
         prediction['label'] = label
     threads = _number(raw.get('threads'))
@@ -97,51 +142,86 @@ def describe(prediction: Optional[dict]) -> str:
     if not prediction:
         return ''
     target = f"{prediction['label']} 的" if prediction.get('label') else '整体'
-    value, unit = prediction['value'], _UNITS[prediction['metric']]
+    metric = prediction['metric']
+    if metric not in _NAMES:
+        return ''
+    value, unit = prediction['value'], _UNITS[metric]
     how = {'decrease': f'下降至少 {value:g}%', 'increase': f'上升至少 {value:g}%',
            'below': f'低于 {value:g}{unit}', 'above': f'高于 {value:g}{unit}'}[prediction['change']]
     when = f"（线程数 {prediction['threads']}）" if prediction.get('threads') else '（负载不变）'
     after = f"，前提：{prediction['after']}" if prediction.get('after') else ''
-    return f"{target}{_NAMES[prediction['metric']]}{how}{when}{after}"
+    return f"{target}{_NAMES[metric]}{how}{when}{after}"
 
 
 def _value(fact, prediction) -> Optional[float]:
     label = prediction.get('label')
+    metric = prediction['metric']
+    if metric not in _TOTALS:
+        return None
     if label:
         row = (fact.per_label or {}).get(label) or {}
-        if not row.get('count'):
-            return None
-        return _number(row.get(_PER_LABEL[prediction['metric']]))
-    return _number(_TOTALS[prediction['metric']](fact))
+        val = _number(row.get(_PER_LABEL[metric])) if row.get('count') else None
+        if val is None and metric in STREAMING_METRICS:
+            sm = getattr(fact, 'streaming_metrics', None)
+            sm_per_label = (getattr(sm, 'per_label', None) or {}) if sm is not None else {}
+            sm_row = sm_per_label.get(label) or {}
+            if sm_row:
+                val = _number(sm_row.get(_PER_LABEL[metric]))
+        return val
+    return _number(_TOTALS[metric](fact))
 
 
-def applies(prediction: dict, source, run) -> bool:
-    """Whether ``run`` is the run the prediction was about: same project and environment, stated load."""
-    if not checkable(prediction):
-        return False
+def _same_duration_magnitude(source, run) -> bool:
+    d1 = _number((getattr(source, 'load', None) or {}).get('duration_seconds'))
+    d2 = _number((getattr(run, 'load', None) or {}).get('duration_seconds'))
+    if d1 is not None and d1 > 0 and d2 is not None and d2 > 0:
+        ratio = max(d1, d2) / min(d1, d2)
+        if ratio > MAX_DURATION_RATIO:
+            return False
+    return True
+
+
+def _base_compatible(prediction: dict, source, run) -> bool:
     if run.execution_id == source.execution_id or run.total_requests <= 0 or source.total_requests <= 0:
         return False
     if not source.project_id or source.project_id != run.project_id:
         return False
     if not source.environment_fingerprint or source.environment_fingerprint != run.environment_fingerprint:
         return False
-    threads = run.load.get('threads')
+    # Overall (unlabeled) predictions must match the same test plan (module) and engine,
+    # preventing Plan B at the same thread count from falsely refuting Plan A.
+    if not prediction.get('label'):
+        if source.module and run.module and source.module != run.module:
+            return False
+        source_engine = str(getattr(source, 'engine', '') or '').strip().lower()
+        run_engine = str(getattr(run, 'engine', '') or '').strip().lower()
+        if source_engine and run_engine and source_engine != run_engine:
+            return False
+    if not _same_duration_magnitude(source, run):
+        return False
+    threads = (run.load or {}).get('threads')
     if prediction.get('threads'):
         return threads == prediction['threads']
     # No load stated: the prediction is about running the same load again.
-    return bool(threads) and threads == source.load.get('threads') \
-        and run.load.get('think_time_ms') == source.load.get('think_time_ms')
+    return bool(threads) and threads == (source.load or {}).get('threads') \
+        and (run.load or {}).get('think_time_ms') == (source.load or {}).get('think_time_ms')
 
 
-def check(prediction: dict, source, run) -> Optional[tuple[bool, str]]:
-    """(held, note) when ``run`` can answer the prediction, otherwise None."""
-    if not applies(prediction, source, run):
-        return None
+def applies(prediction: dict, source, run) -> bool:
+    """Whether ``run`` is the run the prediction was about: same project, environment, plan/engine, and stated load."""
+    if not checkable(prediction):
+        return False
+    return _base_compatible(prediction, source, run)
+
+
+def check_values(prediction: dict, source, run) -> Optional[tuple[bool, str]]:
+    """Evaluate metric movement/threshold without requiring ``checkable(prediction)``."""
     change, value = prediction['change'], prediction['value']
     if not math.isfinite(value) or (change in ('decrease', 'increase') and value > 1000):
         return None
     new = _value(run, prediction)
-    if new is None or new < 0 or (prediction['metric'] == 'error_rate' and new > 100):
+    metric = prediction['metric']
+    if new is None or new < 0 or (metric in ('error_rate', 'stream_interruption_rate') and new > 100):
         return None
     if change in ('below', 'above'):
         held = new < value if change == 'below' else new > value
@@ -155,3 +235,32 @@ def check(prediction: dict, source, run) -> Optional[tuple[bool, str]]:
     held = (-delta if change == 'decrease' else delta) >= value
     return held, (f"只检查了预测：{describe(prediction)}；{old:g} → {new:g}（{delta:+.1f}%），"
                   f"运行 {source.execution_id} → {run.execution_id}。")
+
+
+def check(prediction: dict, source, run) -> Optional[tuple[bool, str]]:
+    """(held, note) when ``run`` can answer the prediction, otherwise None."""
+    if not applies(prediction, source, run):
+        return None
+    return check_values(prediction, source, run)
+
+
+def check_after_fix_candidate(prediction: Optional[dict], source, run) -> Optional[str]:
+    """For an ``after``-gated hypothesis, return a human-review prompt when git_sha changed and metrics met target."""
+    if not prediction or not prediction.get('after'):
+        return None
+    src_ver = str(getattr(source, 'version', '') or '').strip()
+    run_ver = str(getattr(run, 'version', '') or '').strip()
+    if not src_ver or not run_ver or src_ver == 'unknown' or run_ver == 'unknown' or src_ver == run_ver:
+        return None
+    if not _base_compatible(prediction, source, run):
+        return None
+    outcome = check_values(prediction, source, run)
+    if outcome is None:
+        return None
+    held, detail = outcome
+    if not held:
+        return None
+    return (
+        f"待人工确认：检测到代码版本变更（{src_ver[:12]} → {run_ver[:12]}）且运行 {run.execution_id} 指标已达标"
+        f"（{detail}），请确认前提「{prediction['after']}」是否已落实并一键决断。"
+    )

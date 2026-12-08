@@ -52,11 +52,37 @@ PERFORMANCE_HEURISTICS: list[HeuristicRule] = [
         implication="错误与负载强相关，属于容量型问题而非功能性缺陷",
         rationale="负载相关错误多为资源或竞争问题。",
     ),
+    # Stage 3 / v2.1 LLM SSE & MCP Server streaming heuristics
+    HeuristicRule(
+        condition="LLM 流式压测中 TTFT（ttft_p95 / ttft_avg）显著飙升，但 TPOT（tpot_avg）保持稳定",
+        implication="优先指向推理队列排队、Prefill 算力饱和、KV Cache 换出或冷启动，而非 Decode 生成阶段瓶颈",
+        rationale="首字延迟受排队与 Prefill 主导，后续单 token 耗时稳定说明 Decode 带宽尚未打满。",
+    ),
+    HeuristicRule(
+        condition="LLM 流式压测中 TPOT（tpot_avg）持续升高且 Tokens/s（tokens_per_sec）下降或见顶",
+        implication="优先指向 GPU 显存带宽饱和、并发 Batch 过大导致的 Decode 争抢或推理网关限速",
+        rationale="Decode 阶段属于访存密集型，单 token 间隔拉长反映显存带宽或调度上限。",
+    ),
+    HeuristicRule(
+        condition="流式断流率（stream_interruption_rate）明显升高",
+        implication="优先排查反向代理读超时（proxy_read_timeout）、上游限流（HTTP 429）或长连接被网关提前断开",
+        rationale="流未收到正常结束标记即中断，通常源于链路超时策略或配额熔断。",
+    ),
+    HeuristicRule(
+        condition="MCP Server 在 new_session_per_request 模式下延迟显著高于 reuse_session 模式",
+        implication="优先指向 initialize 握手开销、会话鉴权链路过重或服务端连接池/会话状态泄漏",
+        rationale="两种模式的核心差异在于是否每次请求都新建会话并完成协议握手。",
+    ),
+    HeuristicRule(
+        condition="MCP tools/call 失败集中在协议层（JSON-RPC error、401/429 或异常 SSE 帧）",
+        implication="优先排查鉴权令牌、工具参数校验、会话状态丢失或上游限流，而非单纯提升并发资源",
+        rationale="协议层错误往往源自会话生命周期或参数契约问题，盲目扩容无法消除。",
+    ),
 ]
 
 
 def get_heuristics_prompt(
-    max_rules: int = 10,
+    max_rules: int = 12,
     prefix: str = "## 领域启发式规则（仅作冷启动参考，不可写入知识库）\n\n",
 ) -> str:
     """Format heuristics as a system prompt fragment."""
