@@ -655,6 +655,7 @@ class ExecutionLifecycle:
             if project_id == 'default'
             else f"native-{kind_slug}-{project_id}-{workload_sig}"
         )
+        created_plan_id: str | None = None
         async with self._registration_lock:
             if not await db_store.get_test_plan(plan_id):
                 native_plan = TestPlanInfo(
@@ -679,6 +680,7 @@ class ExecutionLifecycle:
                     if persisted_plan is not None:
                         native_plan.storage_version = persisted_plan['storage_version']
                         store.set_test_plan(native_plan.id, native_plan.model_copy(deep=True))
+                        created_plan_id = native_plan.id
                 except Exception:
                     if not await db_store.get_test_plan(plan_id):
                         raise
@@ -737,7 +739,19 @@ class ExecutionLifecycle:
             self._runtime_target_urls.pop(execution.id, None)
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
-            shutil.rmtree(run_dir, ignore_errors=True)
+            if created_plan_id:
+                store.test_plans.pop(created_plan_id, None)
+                try:
+                    await db_store.delete_test_plan(created_plan_id)
+                except Exception:
+                    logger.warning('Failed to roll back native plan %s after persist error', created_plan_id)
+            # Only remove run_dir if no registered plan still references a file inside it.
+            plan_refs_dir = any(
+                getattr(p, 'jmx_path', '') and Path(p.jmx_path).resolve().parent == run_dir.resolve()
+                for p in store.test_plans.values()
+            )
+            if not plan_refs_dir:
+                shutil.rmtree(run_dir, ignore_errors=True)
             raise
         if self._closed:
             self._runtime_headers.pop(execution.id, None)

@@ -247,6 +247,7 @@ class ReportParser:
             }
 
         overall = _new_bucket()
+        maintenance_overall = _new_bucket()
         by_label: dict[str, dict[str, Any]] = {}
         detected_kind: Optional[str] = None
         hasher = hashlib.sha256()
@@ -267,14 +268,21 @@ class ReportParser:
                     continue
                 if detected_kind is None and rec.get("kind") in ("llm_sse", "mcp"):
                     detected_kind = str(rec["kind"])
-                _record_bucket(overall, rec)
                 label = str(rec.get("label") or "").strip() or "Unnamed"
+                is_maintenance = label in _MCP_MAINTENANCE_LABELS or label.startswith("mcp-lifecycle:")
+                if is_maintenance:
+                    _record_bucket(maintenance_overall, rec)
+                else:
+                    _record_bucket(overall, rec)
                 if label not in by_label:
                     by_label[label] = _new_bucket()
                 _record_bucket(by_label[label], rec)
 
         if overall["total"] == 0 and overall["deadline_cutoffs"] == 0:
-            return None
+            if maintenance_overall["total"] > 0 or maintenance_overall["deadline_cutoffs"] > 0:
+                overall = maintenance_overall
+            else:
+                return None
 
         agg = _finalize_bucket(overall)
         per_label_summary: dict[str, dict[str, Any]] = {}
