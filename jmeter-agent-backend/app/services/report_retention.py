@@ -147,9 +147,9 @@ def _is_owned_report_dir(run_dir: str) -> bool:
     return False
 
 
-def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bool = False) -> tuple[int, int]:
+def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bool = False, reports_root: Optional[str] = None) -> tuple[int, int]:
     """Prune stale owned orphan directories inside REPORTS_DIR while honoring ``include_jtl``."""
-    root = settings.REPORTS_DIR
+    root = reports_root if reports_root is not None else settings.REPORTS_DIR
     plans_root = getattr(settings, 'TEST_PLANS_DIR', '') or ''
     if plans_root and _paths_overlap(root, plans_root):
         logger.warning('Skipping orphan report cleanup because REPORTS_DIR overlaps TEST_PLANS_DIR')
@@ -234,6 +234,7 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
         set(store.executions.keys()) | protected | plan_protected_dirs,
         cutoff,
         include_jtl=include_jtl,
+        reports_root=str(reports_root_resolved),
     )
     pruned += orphan_pruned
     freed += orphan_freed

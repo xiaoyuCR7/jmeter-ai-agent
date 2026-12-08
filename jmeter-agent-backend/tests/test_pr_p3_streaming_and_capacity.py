@@ -243,6 +243,7 @@ def test_prepare_native_spec_reinjects_api_key_env(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_retention_prunes_stream_metrics_and_orphan_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(report_retention.settings, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(type(report_retention.settings), "REPORTS_DIR", property(lambda _self: str(tmp_path / "reports")))
     reports_dir = Path(report_retention.settings.REPORTS_DIR)
     reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -356,6 +357,7 @@ def test_parse_stream_metrics_excludes_mcp_lifecycle_from_overall(tmp_path):
 @pytest.mark.asyncio
 async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(report_retention.settings, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(type(report_retention.settings), "REPORTS_DIR", property(lambda _self: str(tmp_path / "reports")))
     reports_dir = Path(report_retention.settings.REPORTS_DIR)
     reports_dir.mkdir(parents=True, exist_ok=True)
     old_ts = (datetime.now() - timedelta(days=30)).timestamp()
@@ -390,6 +392,7 @@ async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path
 async def test_retention_protects_dirs_referenced_by_registered_plans(tmp_path, monkeypatch):
     """Orphan cleanup must protect report directories referenced by store.test_plans."""
     monkeypatch.setattr(report_retention.settings, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(type(report_retention.settings), "REPORTS_DIR", property(lambda _self: str(tmp_path / "reports")))
     reports_dir = Path(report_retention.settings.REPORTS_DIR)
     reports_dir.mkdir(parents=True, exist_ok=True)
     old_ts = (datetime.now() - timedelta(days=30)).timestamp()

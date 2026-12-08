@@ -748,11 +748,12 @@ class ExecutionLifecycle:
                         for ex in store.executions.values()
                     )
                     if not other_refs:
-                        store.test_plans.pop(created_plan_id, None)
                         try:
                             await db_store.delete_test_plan(created_plan_id)
                         except Exception:
                             logger.warning('Failed to roll back native plan %s after persist error', created_plan_id)
+                        else:
+                            store.test_plans.pop(created_plan_id, None)
                 # Only remove run_dir if no registered plan still references a file inside it.
                 plan_refs_dir = any(
                     getattr(p, 'jmx_path', '') and Path(p.jmx_path).resolve().parent == run_dir.resolve()
