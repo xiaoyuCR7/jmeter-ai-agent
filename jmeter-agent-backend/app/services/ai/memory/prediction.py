@@ -160,9 +160,14 @@ def _value(fact, prediction) -> Optional[float]:
         return None
     if label:
         row = (fact.per_label or {}).get(label) or {}
-        if not row.get('count'):
-            return None
-        return _number(row.get(_PER_LABEL[metric]))
+        val = _number(row.get(_PER_LABEL[metric])) if row.get('count') else None
+        if val is None and metric in STREAMING_METRICS:
+            sm = getattr(fact, 'streaming_metrics', None)
+            sm_per_label = (getattr(sm, 'per_label', None) or {}) if sm is not None else {}
+            sm_row = sm_per_label.get(label) or {}
+            if sm_row:
+                val = _number(sm_row.get(_PER_LABEL[metric]))
+        return val
     return _number(_TOTALS[metric](fact))
 
 

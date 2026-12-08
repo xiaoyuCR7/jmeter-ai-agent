@@ -460,3 +460,134 @@ async def test_local_guard_allows_readonly_memory_routes_for_mcp_tokens(monkeypa
     assert client.get("/api/v1/console/experiences?project_id=p", headers=mcp_headers).status_code == 200
     # Write memory HTTP route still requires admin token in headless mode
     assert client.post("/api/v1/executions/run-1/experiences", headers=mcp_headers).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_fact_ledger_backfills_indexed_columns_after_legacy_adopt(tmp_path, monkeypatch):
+    """Legacy rows adopted into a fresh DB must have project_id/engine indexed columns backfilled."""
+    import json
+    import sqlite3
+    legacy_db = tmp_path / "facts.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute("""
+        CREATE TABLE fact_sheets (
+            execution_id TEXT PRIMARY KEY,
+            module TEXT,
+            version TEXT,
+            test_type TEXT,
+            jtl_path TEXT,
+            jtl_hash TEXT,
+            schema_version TEXT NOT NULL,
+            computed_at TEXT NOT NULL,
+            facts_json TEXT NOT NULL
+        )
+    """)
+    payload = json.dumps({
+        "execution_id": "legacy-exec-1",
+        "module": "plan-legacy",
+        "version": "sha-legacy",
+        "test_type": "load",
+        "project_id": "proj-legacy",
+        "engine": "async_stream",
+        "schema_version": "1.0",
+        "computed_at": "2026-01-01T00:00:00",
+        "total_requests": 100,
+        "avg_response_time": 50.0,
+        "min_response_time": 10.0,
+        "max_response_time": 120.0,
+        "error_rate": 0.0,
+        "throughput": 20.0,
+        "received_bytes_per_sec": 0.0,
+        "sent_bytes_per_sec": 0.0,
+        "percentiles": {"p95": 90.0},
+    })
+    conn.execute(
+        "INSERT INTO fact_sheets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("legacy-exec-1", "plan-legacy", "sha-legacy", "load", None, "", "1.0", "2026-01-01T00:00:00", payload),
+    )
+    conn.commit()
+    conn.close()
+
+    new_db = tmp_path / "memory.db"
+    from app.services.ai.memory import storage as storage_mod
+    monkeypatch.setattr(storage_mod.settings, 'BASE_DIR', str(tmp_path))
+    ledger = FactLedger(db_path=str(new_db))
+    ledger._adopted = False
+    await ledger._ensure_table()
+    count = await ledger.count_project_facts("proj-legacy")
+    await ledger.close()
+    assert count == 1
+
+
+def test_lesson_store_backfills_fts5_for_preexisting_rows(tmp_path):
+    """Rows already present in lessons table before FTS5 init must be indexed and searchable."""
+    import sqlite3
+    db_file = tmp_path / "lessons.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("""CREATE TABLE lessons (
+        id TEXT PRIMARY KEY, doc_type TEXT NOT NULL, module TEXT NOT NULL, title TEXT NOT NULL,
+        content TEXT NOT NULL, keywords TEXT NOT NULL DEFAULT '[]', source_execution_id TEXT,
+        source_plan_id TEXT, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL)""")
+    conn.execute(
+        "INSERT INTO lessons VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "pre-1", "experience", "proj-fts", "Redis connection pool exhaustion",
+            "Increasing max_connections prevented timeouts under 200 threads",
+            '["redis", "pool"]', None, None, '{"confidence": 0.8}',
+            "2026-01-01T00:00:00", "2026-01-01T00:00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    store_inst = LessonStore(db_path=str(db_file))
+    scores = store_inst.fts_scores("proj-fts", "redis exhaustion")
+    assert "pre-1" in scores and scores["pre-1"] > 0
+
+
+@pytest.mark.asyncio
+async def test_retention_skips_mark_pruned_when_no_jtl_and_keeps_jtl_on_db_error(tmp_path, monkeypatch):
+    """prune() must not mark_pruned when JTL is absent, and must keep JTL if mark_pruned raises."""
+    from datetime import datetime, timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+    from app.services import report_retention
+    from app.services.ai.memory import fact_ledger as fl_mod
+
+    monkeypatch.setattr(report_retention.settings, "BASE_DIR", str(tmp_path))
+    reports_dir = Path(report_retention.settings.REPORTS_DIR)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
+    # Execution 1: no JTL file -> mark_pruned must NOT be called
+    run1 = reports_dir / "exec-no-jtl"
+    (run1 / "html").mkdir(parents=True)
+    (run1 / "html" / "index.html").write_text("hi", encoding="utf-8")
+
+    # Execution 2: has JTL, but mark_pruned raises -> JTL must NOT be deleted
+    run2 = reports_dir / "exec-db-err"
+    run2.mkdir()
+    jtl2 = run2 / "result.jtl"
+    jtl2.write_text("timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success\n", encoding="utf-8")
+
+    old_time = datetime.now() - timedelta(days=40)
+    exec1 = SimpleNamespace(id="exec-no-jtl", status="completed", report_dir=str(run1), end_time=old_time, start_time=old_time)
+    exec2 = SimpleNamespace(id="exec-db-err", status="completed", report_dir=str(run2), end_time=old_time, start_time=old_time)
+
+    monkeypatch.setattr(report_retention, "store", SimpleNamespace(executions={"exec-no-jtl": exec1, "exec-db-err": exec2}))
+    async def _no_protected():
+        return set()
+    monkeypatch.setattr(report_retention, "_protected", _no_protected)
+
+    called_ids = []
+    async def _fake_mark_pruned(exec_id, *, raise_on_error=False):
+        called_ids.append(exec_id)
+        if exec_id == "exec-db-err":
+            raise RuntimeError("db locked")
+        return True
+
+    monkeypatch.setattr(fl_mod, "mark_pruned", _fake_mark_pruned)
+
+    await report_retention.prune(days=7, include_jtl=True)
+    assert called_ids == ["exec-db-err"]
+    assert jtl2.exists(), "JTL must be preserved when mark_pruned fails"

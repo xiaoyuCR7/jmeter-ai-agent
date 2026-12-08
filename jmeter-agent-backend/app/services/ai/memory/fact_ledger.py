@@ -67,7 +67,6 @@ class FactLedger(MemoryDatabase):
                 )
             """)
             columns = {row[1] async for row in await db.execute('PRAGMA table_info(fact_sheets)')}
-            added_indexed_cols = False
             migrations = [
                 ('project_id', "TEXT NOT NULL DEFAULT ''"),
                 ('test_plan_id', "TEXT NOT NULL DEFAULT ''"),
@@ -82,18 +81,16 @@ class FactLedger(MemoryDatabase):
             for col_name, col_def in migrations:
                 if col_name not in columns:
                     await db.execute(f'ALTER TABLE fact_sheets ADD COLUMN {col_name} {col_def}')
-                    if col_name in ('project_id', 'test_plan_id', 'git_sha', 'engine'):
-                        added_indexed_cols = True
 
-            if added_indexed_cols:
-                await db.execute("""
-                    UPDATE fact_sheets
-                    SET project_id = COALESCE(CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.project_id') END, project_id, ''),
-                        test_plan_id = COALESCE(NULLIF(test_plan_id, ''), module, ''),
-                        git_sha = COALESCE(NULLIF(git_sha, ''), version, ''),
-                        engine = COALESCE(CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.engine') END, engine, '')
-                    WHERE project_id = '' OR test_plan_id = '' OR git_sha = ''
-                """)
+            await self._adopt_legacy(db)
+            await db.execute("""
+                UPDATE fact_sheets
+                SET project_id = COALESCE(NULLIF(project_id, ''), CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.project_id') END, ''),
+                    test_plan_id = COALESCE(NULLIF(test_plan_id, ''), module, ''),
+                    git_sha = COALESCE(NULLIF(git_sha, ''), version, ''),
+                    engine = COALESCE(NULLIF(engine, ''), CASE WHEN json_valid(facts_json) THEN json_extract(facts_json, '$.engine') END, '')
+                WHERE project_id = '' OR test_plan_id = '' OR git_sha = '' OR engine = ''
+            """)
 
             await db.execute("""
                 CREATE INDEX IF NOT EXISTS idx_facts_module_version
@@ -111,7 +108,6 @@ class FactLedger(MemoryDatabase):
                 CREATE INDEX IF NOT EXISTS idx_facts_plan_computed
                 ON fact_sheets(test_plan_id, computed_at DESC, execution_id DESC)
             """)
-            await self._adopt_legacy(db)
             await db.commit()
 
     @staticmethod
@@ -269,7 +265,7 @@ class FactLedger(MemoryDatabase):
                     raise
                 return False
 
-    async def mark_pruned(self, execution_id: str) -> bool:
+    async def mark_pruned(self, execution_id: str, *, raise_on_error: bool = False) -> bool:
         """Mark an execution's JTL/sidecar as pruned by retention so its FactSheet stays readable."""
         await self._ensure_table()
         async with self._get_lock():
@@ -302,6 +298,8 @@ class FactLedger(MemoryDatabase):
                     await db.rollback()
                 except Exception:
                     await self.close()
+                if raise_on_error:
+                    raise
                 return False
 
     async def load(

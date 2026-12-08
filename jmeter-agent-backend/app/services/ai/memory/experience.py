@@ -110,6 +110,7 @@ class LessonStore:
                 keywords,
                 tokenize='unicode61'
             )""")
+            self._fts_enabled = True
             # Backfill any existing rows missing from FTS5
             existing_ids = {row[0] for row in db.execute('SELECT lesson_id FROM lessons_fts').fetchall()}
             rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons").fetchall()
@@ -117,7 +118,6 @@ class LessonStore:
                 lesson = _lesson(r)
                 if lesson.id not in existing_ids:
                     self._fts_upsert(db, lesson)
-            self._fts_enabled = True
         except sqlite3.OperationalError as err:
             logger.warning('SQLite FTS5 unavailable for lessons; falling back to keyword/substring search: %s', err)
             self._fts_enabled = False
@@ -157,8 +157,10 @@ class LessonStore:
                 setattr(lesson, key, value)
         lesson.updated_at = datetime.now().isoformat()
         with self._db() as db:
-            db.execute(f"UPDATE lessons SET {', '.join(f'{c} = ?' for c in _COLUMNS[1:])} WHERE id = ?",
-                       (*_row(lesson)[1:], lesson.id))
+            cursor = db.execute(f"UPDATE lessons SET {', '.join(f'{c} = ?' for c in _COLUMNS[1:])} WHERE id = ?",
+                                (*_row(lesson)[1:], lesson.id))
+            if cursor.rowcount != 1:
+                return None
             self._fts_upsert(db, lesson)
         return lesson
 

@@ -307,27 +307,49 @@ async def propose_hypothesis(
         ),
         prediction=normalized_pred,
     )
-    stored_id = await hypothesis_ledger.add(hyp, if_absent=True)
-
-    replaced_id: Optional[str] = None
+    target_to_replace = None
     clean_replaces = (replaces or "").strip()
     if clean_replaces:
         open_hyps = await hypothesis_ledger.list_for_project(project_id, status=HypothesisStatus.UNTESTED, limit=200)
-        for old in open_hyps:
-            if old.hypothesis_id == stored_id:
-                continue
-            if old.hypothesis_id == clean_replaces or old.hypothesis_id.startswith(clean_replaces[:REF_LENGTH]):
-                try:
-                    await hypothesis_ledger.update_status(
-                        old.hypothesis_id,
-                        HypothesisStatus.DEPRECATED,
-                        notes=f"Replaced by hypothesis {stored_id[:REF_LENGTH]} from execution {clean_exec[:8]}",
-                        expected_status=HypothesisStatus.UNTESTED,
+        exact = [old for old in open_hyps if old.hypothesis_id == clean_replaces and old.hypothesis_id != hyp_id]
+        if exact:
+            target_to_replace = exact[0]
+        else:
+            if len(clean_replaces) < REF_LENGTH:
+                return {
+                    "error": (
+                        f"replaces reference '{clean_replaces}' is too short; "
+                        f"provide at least {REF_LENGTH} characters or a full hypothesis_id."
                     )
-                    replaced_id = old.hypothesis_id
-                except HypothesisUpdateConflict:
-                    pass
-                break
+                }
+            matches = [
+                old for old in open_hyps
+                if old.hypothesis_id != hyp_id and old.hypothesis_id.startswith(clean_replaces)
+            ]
+            if len(matches) > 1:
+                return {
+                    "error": (
+                        f"replaces reference '{clean_replaces}' is ambiguous "
+                        f"({len(matches)} matching hypotheses); provide a longer prefix or full hypothesis_id."
+                    )
+                }
+            if len(matches) == 1:
+                target_to_replace = matches[0]
+
+    stored_id = await hypothesis_ledger.add(hyp, if_absent=True)
+
+    replaced_id: Optional[str] = None
+    if target_to_replace is not None:
+        try:
+            await hypothesis_ledger.update_status(
+                target_to_replace.hypothesis_id,
+                HypothesisStatus.DEPRECATED,
+                notes=f"Replaced by hypothesis {stored_id[:REF_LENGTH]} from execution {clean_exec[:8]}",
+                expected_status=HypothesisStatus.UNTESTED,
+            )
+            replaced_id = target_to_replace.hypothesis_id
+        except HypothesisUpdateConflict:
+            pass
 
     saved = await hypothesis_ledger.get(stored_id)
     return {

@@ -236,13 +236,24 @@ async def _load_console_experiences(
             return [_serialize_experience(d) for d in docs]
         # No project filter: aggregate across known projects (read-only)
         all_docs = []
+        clean_query = (query or "").strip()
         for pid in list(store.projects.keys()):
-            docs = await asyncio.to_thread(
-                experience_store.for_project,
-                pid,
-                include_retired=include_retired,
-                limit=limit,
-            )
+            if clean_query:
+                docs = await asyncio.to_thread(
+                    experience_store.search,
+                    pid,
+                    clean_query,
+                    None,
+                    include_retired=include_retired,
+                    limit=limit,
+                )
+            else:
+                docs = await asyncio.to_thread(
+                    experience_store.for_project,
+                    pid,
+                    include_retired=include_retired,
+                    limit=limit,
+                )
             all_docs.extend(docs)
         all_docs.sort(key=lambda d: d.updated_at, reverse=True)
         return [_serialize_experience(d) for d in all_docs[:limit]]

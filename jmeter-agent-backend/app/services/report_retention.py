@@ -70,6 +70,16 @@ async def _protected() -> set:
     return {item['execution_id'] for item in baselines if item.get('is_active') and item.get('execution_id')}
 
 
+def _has_prunable_jtl(execution) -> bool:
+    try:
+        run_dir = safe_path(execution.report_dir or '', [settings.REPORTS_DIR])
+    except ValueError:
+        return False
+    if not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
+        return False
+    return os.path.isfile(os.path.join(run_dir, 'result.jtl'))
+
+
 def _prune_run(execution, include_jtl: bool) -> int:
     try:
         run_dir = safe_path(execution.report_dir or '', [settings.REPORTS_DIR])
@@ -111,11 +121,15 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
             continue
         effective_include_jtl = include_jtl
         if include_jtl:
-            from app.services.ai.memory.fact_ledger import fact_ledger
-            try:
-                await fact_ledger.mark_pruned(execution.id)
-            except Exception as err:
-                logger.warning('Could not mark fact %s as pruned; keeping JTL: %s', execution.id, err)
+            jtl_eligible = await asyncio.to_thread(_has_prunable_jtl, execution)
+            if jtl_eligible:
+                from app.services.ai.memory.fact_ledger import fact_ledger
+                try:
+                    await fact_ledger.mark_pruned(execution.id, raise_on_error=True)
+                except Exception as err:
+                    logger.warning('Could not mark fact %s as pruned; keeping JTL: %s', execution.id, err)
+                    effective_include_jtl = False
+            else:
                 effective_include_jtl = False
         released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
         if released:

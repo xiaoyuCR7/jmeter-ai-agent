@@ -185,6 +185,9 @@ def _cite_referenced_experiences(analysis: ReportAnalysis, experience_ids: list[
         *(analysis.error_analysis or []),
         *(analysis.recommendations or []),
         *(analysis.risk_areas or []),
+        *(getattr(analysis, 'improvement_plan', None) or []),
+        *(getattr(analysis, 'specific_issues', None) or []),
+        *(getattr(analysis, 'resource_bottlenecks', None) or []),
     ]
     report_text = '\n'.join(str(p) for p in parts).lower()
     if not report_text.strip():
@@ -343,7 +346,10 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
                     rewritten.fact_check['corrected_from'] = len(wrong)
                     analysis = rewritten
         if recalled_exp_ids:
-            await asyncio.to_thread(_cite_referenced_experiences, analysis, recalled_exp_ids)
+            try:
+                await asyncio.to_thread(_cite_referenced_experiences, analysis, recalled_exp_ids)
+            except Exception as cite_err:
+                logger.warning("Failed to record cited experiences for %s: %s", execution.id, cite_err)
         return analysis
     except Exception as error:
         logger.warning("AI analysis failed for %s: %s", execution.id, error)
