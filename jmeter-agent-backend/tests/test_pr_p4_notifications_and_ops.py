@@ -544,17 +544,61 @@ auto_approve_tools:
     assert dec_confirm.action == "require_approval"
     assert dec_confirm.matched_rule == "duration_exceed_budget"
 
+    # With confirm_stop=False and refine_steps=1 (+1 run => 300s > 250s), must require_approval
+    dec_refine = evaluator.evaluate(
+        "start_capacity_search",
+        {
+            "start_threads": 10,
+            "max_threads": 15,
+            "factor": 1.5,
+            "duration_seconds": 100,
+            "confirm_stop": False,
+            "refine_steps": 1,
+            "target_url": "https://staging.example.com/api",
+        },
+    )
+    assert dec_refine.action == "require_approval"
+    assert dec_refine.matched_rule == "duration_exceed_budget"
+
+
+def test_load_policy_does_not_cache_transient_oserror(tmp_path, monkeypatch):
+    from pathlib import Path as _Path
+    from app.services.policy import clear_policy_cache, load_policy
+
+    clear_policy_cache()
+    policy_file = tmp_path / "transient.yaml"
+    policy_file.write_text("auto_approve_tools: ['execute_test']\n", encoding="utf-8")
+
+    orig_read_text = _Path.read_text
+    calls = {"n": 0}
+
+    def _flaky_read_text(self, *args, **kwargs):
+        if self == policy_file and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError("transient read error")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "read_text", _flaky_read_text)
+    ev1 = load_policy(str(policy_file))
+    assert ev1.config is None
+    assert ev1.load_error is not None
+
+    ev2 = load_policy(str(policy_file))
+    assert ev2.config is not None
+    assert ev2.config.auto_approve_tools == ["execute_test"]
+
 
 @pytest.mark.asyncio
 async def test_goal_runtime_fences_stale_lease_owner_before_commit(monkeypatch):
     """If another worker takes the lease during investigate(), stale owner aborts without committing or alerting."""
     from types import SimpleNamespace
     from sqlalchemy import update
-    from app.models.db import WatchGoalModel, get_session_factory
+    from app.models.db import WatchGoalModel, get_session_factory, init_db
     from app.services.goal_runtime import GoalRuntime
     from app.services.ai.agents.watchdog_agent import WatchdogAgent
     from app.services import notifications
 
+    await init_db()
     rt = GoalRuntime()
     goal = await rt.create_goal(
         project_id="proj-fence",

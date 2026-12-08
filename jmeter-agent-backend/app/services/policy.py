@@ -968,7 +968,10 @@ def load_policy(path: str | None) -> PolicyEvaluator:
             evaluator = PolicyEvaluator(None, load_error="Policy file must contain a YAML mapping")
         else:
             evaluator = PolicyEvaluator(PolicyConfig.model_validate(raw))
-    except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
+    except OSError as exc:
+        logger.warning("Failed to read policy file %s: %s", policy_path, exc)
+        return PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
+    except (UnicodeError, yaml.YAMLError, ValidationError) as exc:
         logger.warning("Failed to load policy file %s: %s", policy_path, exc)
         evaluator = PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
     _POLICY_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, evaluator)
