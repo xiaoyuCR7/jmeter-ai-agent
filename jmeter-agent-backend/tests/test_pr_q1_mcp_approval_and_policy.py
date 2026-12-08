@@ -511,3 +511,90 @@ async def test_toolchain_schemas_payload_slimming_and_run_now(tmp_path):
             assert "save_performance_requirements" in out["error"]
     finally:
         store.projects.pop("p-zero-key", None)
+
+
+def test_policy_ipv6_and_fnmatch_char_class_preserved():
+    from app.services.policy import _matches_patterns, _normalize_host
+
+    assert _normalize_host("https://[2001:4860:4860::8888]/v1") == "2001:4860:4860::8888"
+    assert _normalize_host("2001:4860:4860::8888") == "2001:4860:4860::8888"
+    assert _matches_patterns("2001:4860:4860::8888", ["2001:4860:4860::8888"])
+    assert _matches_patterns("https://[2001:4860:4860::8888]/", ["[2001:4860:4860::8888]:443"])
+    assert _matches_patterns("prod.example.com", ["[p]rod.*"])
+    assert not _matches_patterns("p", ["[p]rod.*"])
+
+
+def test_confirmations_canonicalize_int_vs_float_defaults():
+    from app.services.confirmations import compute_request_hash
+
+    h_omitted = compute_request_hash(
+        "run_llm_benchmark",
+        {"target_url": "https://api.example.com/v1/chat/completions", "model": "gpt-4o-mini", "duration_seconds": 10},
+    )
+    h_explicit_int = compute_request_hash(
+        "run_llm_benchmark",
+        {
+            "target_url": "https://api.example.com/v1/chat/completions",
+            "model": "gpt-4o-mini",
+            "duration_seconds": 10,
+            "first_token_timeout_seconds": 15,
+            "request_timeout_seconds": 60,
+        },
+    )
+    assert h_omitted == h_explicit_int
+
+
+def test_get_project_info_masks_auth_config_names():
+    from app.models.schemas import EnvironmentConfig, ProjectEnvironments, ProjectInfo, SECRET_MASK
+    from app.services.ai.agent.tools.project import redact_project_dict
+
+    proj = ProjectInfo(
+        id="proj-authcfg",
+        name="AuthCfg",
+        environments=ProjectEnvironments(
+            active_id="prod",
+            environments=[
+                EnvironmentConfig(
+                    id="prod",
+                    name="Prod",
+                    kind="production",
+                    base_url="https://prod.example.com",
+                    variables={"DOCKER_AUTH_CONFIG": "super-secret-json", "NORMAL_VAR": "ok"},
+                    secret_keys=[],
+                )
+            ],
+        ),
+    )
+    dumped = redact_project_dict(proj)
+    env_vars = dumped["environments"]["environments"][0]["variables"]
+    assert env_vars["DOCKER_AUTH_CONFIG"] == SECRET_MASK
+    assert env_vars["NORMAL_VAR"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_update_watch_goal_status_run_now_surfaces_failed_error(monkeypatch):
+    from app.services.ai.agent.tools.goal import update_watch_goal_status
+    from app.services.goal_runtime import goal_runtime
+
+    async def fake_run_once(goal_id, force=False):
+        return {"goal": {"id": goal_id}, "run": {"status": "failed", "error": "boom"}}
+
+    async def fake_get_goal(goal_id):
+        return {"id": goal_id, "status": "active"}
+
+    monkeypatch.setattr(goal_runtime, "run_goal_once", fake_run_once)
+    monkeypatch.setattr(goal_runtime, "get_goal", fake_get_goal)
+    res = await update_watch_goal_status("goal-1", "run_now")
+    assert res["error"] == "boom"
+    assert res["run"]["run"]["status"] == "failed"
+
+
+def test_prepare_native_spec_rejects_tampered_sha256(tmp_path):
+    from types import SimpleNamespace
+    from app.services.experiments import _prepare_native_spec_and_headers
+
+    spec_file = tmp_path / "snapshot.workload.json"
+    spec_file.write_text('{"workload_kind":"llm_sse","target_url":"http://127.0.0.1:8080/v1/chat/completions","concurrency":1,"duration_seconds":5}', encoding="utf-8")
+    plan = SimpleNamespace(jmx_path=str(spec_file))
+    with pytest.raises(ValueError, match="changed after approval"):
+        _prepare_native_spec_and_headers(plan, approved_by_ticket=True, expected_sha256="0" * 64)

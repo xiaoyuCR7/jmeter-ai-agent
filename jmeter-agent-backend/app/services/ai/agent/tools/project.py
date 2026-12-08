@@ -12,6 +12,7 @@ from app.services.ai.agent.tool_registry import Tool
 from app.services.storage import store
 
 
+
 _LEGACY_SECRET_SEGMENTS = frozenset({
     "authorization", "apikey", "token", "secret", "password",
     "passwd", "cookie", "credential", "credentials", "bearer",
@@ -19,6 +20,7 @@ _LEGACY_SECRET_SEGMENTS = frozenset({
 _LEGACY_SECRET_COMPOUNDS = (
     "api_key", "api-key", "access_key", "access-key",
     "private_key", "private-key", "auth_key", "auth-key",
+    "auth_config", "auth-config",
     "client_secret", "client-secret",
 )
 

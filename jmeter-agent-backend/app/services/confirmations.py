@@ -110,7 +110,19 @@ def normalize_arguments_for_hash(tool_name: str, arguments: dict) -> dict:
                 continue
             if prop_name not in normalized and isinstance(prop_schema, dict) and 'default' in prop_schema:
                 normalized[prop_name] = copy.deepcopy(prop_schema['default'])
-    return normalized
+    return _canonicalize_for_hash(normalized)
+
+
+def _canonicalize_for_hash(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {k: _canonicalize_for_hash(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_canonicalize_for_hash(item) for item in value]
+    return value
 
 
 def compute_request_hash(

@@ -56,6 +56,13 @@ async def update_watch_goal_status(goal_id: str, action: str) -> dict:
     if act == "run_now":
         run_result = await goal_runtime.run_goal_once(goal_id, force=True)
         updated = await goal_runtime.get_goal(goal_id)
+        run_obj = run_result.get("run") if isinstance(run_result, dict) else None
+        if isinstance(run_obj, dict) and run_obj.get("status") == "failed":
+            return {
+                "goal": updated,
+                "run": run_result,
+                "error": run_obj.get("error") or "Watch goal run failed",
+            }
         return {"goal": updated, "run": run_result}
     updated = await goal_runtime.update_status(goal_id, action)
     return {"goal": updated}
