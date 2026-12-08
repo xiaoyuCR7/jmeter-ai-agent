@@ -222,12 +222,14 @@ async def run_llm_benchmark(
         runtime_headers=runtime_headers,
         runtime_target_url=validated_url,
         expected_env_fingerprint=shown.get("env_fingerprint"),
+        approved_by_ticket=bool(shown.get("via_ticket")),
         callback_url=callback_url,
         callback_tag=callback_tag,
         git_context=git_context,
     )
     return {
         "execution_id": execution.id,
+        "test_plan_id": execution.test_plan_id,
         "status": execution.status.value,
         "engine": "async_stream",
         "protocol": proto,
@@ -245,6 +247,8 @@ async def inspect_mcp_server(
     api_key_env: Optional[str] = None,
     headers: Optional[dict[str, str]] = None,
     timeout_seconds: float = 15.0,
+    include_schemas: bool = False,
+    max_tools: int = 50,
 ) -> dict[str, Any]:
     """Read-only discovery of a Streamable-HTTP MCP server (initialize + tools/list); never invokes tools."""
     from app.services.mcp_benchmark import discover_mcp_server
@@ -270,11 +274,37 @@ async def inspect_mcp_server(
         api_key_env=api_key_env,
         headers=headers,
     )
-    return await discover_mcp_server(
+    result = await discover_mcp_server(
         target_url,
         headers=runtime_headers,
         timeout_seconds=max(1.0, float(timeout_seconds or 15.0)),
     )
+    cap = max(1, min(int(max_tools or 50), 200))
+    raw_tools = result.get("tools") or []
+    tools_truncated = len(raw_tools) > cap
+    sliced_tools = raw_tools[:cap]
+    if not include_schemas:
+        slimmed_tools = []
+        for entry in sliced_tools:
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            schema = item.pop("inputSchema", None)
+            if isinstance(schema, dict):
+                props = schema.get("properties")
+                item["param_names"] = list(props.keys())[:30] if isinstance(props, dict) else []
+                req = schema.get("required")
+                item["required_params"] = list(req)[:30] if isinstance(req, list) else []
+            slimmed_tools.append(item)
+        result["tools"] = slimmed_tools
+        result["schemas_omitted"] = True
+    else:
+        result["tools"] = sliced_tools
+        result["schemas_omitted"] = False
+    if tools_truncated:
+        result["tools_truncated"] = True
+        result["safe_skeleton"] = (result.get("safe_skeleton") or [])[:cap]
+    return result
 
 
 async def generate_mcp_test_plan(
@@ -392,8 +422,12 @@ async def run_mcp_benchmark(
     if isinstance(duration_seconds, bool) or float(duration_seconds) <= 0:
         raise ValueError("duration_seconds must be > 0")
 
+    shown = approved_details.get() or {}
+    via_ticket = bool(shown.get("via_ticket"))
     clean_calls = _validate_mcp_tool_calls(tool_calls)
-    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    validated_url, resolved_ips = await asyncio.to_thread(
+        resolve_and_validate_mcp_target_url, target_url, skip_host_allowlist=via_ticket
+    )
     runtime_headers = _resolve_runtime_headers(
         protocol="mcp_streamable_http",
         api_key=api_key,
@@ -408,8 +442,6 @@ async def run_mcp_benchmark(
             "Refusing to transmit MCP credentials, custom headers, or URL query parameters "
             "over plain HTTP to a non-loopback address; use HTTPS"
         )
-
-    shown = approved_details.get() or {}
     pid = project_id or "default"
 
     if eng == "jmeter":
@@ -476,12 +508,14 @@ async def run_mcp_benchmark(
         runtime_headers=runtime_headers,
         runtime_target_url=validated_url,
         expected_env_fingerprint=shown.get("env_fingerprint"),
+        approved_by_ticket=via_ticket,
         callback_url=callback_url,
         callback_tag=callback_tag,
         git_context=git_context,
     )
     return {
         "execution_id": execution.id,
+        "test_plan_id": execution.test_plan_id,
         "status": execution.status.value,
         "engine": "async_stream",
         "session_mode": mode,
@@ -555,6 +589,8 @@ benchmark_tools = [
                 "api_key_env": {"type": "string", "description": "Preferred: BENCH_* environment variable name holding the API key"},
                 "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional extra HTTP headers (kept in memory only)"},
                 "timeout_seconds": {"type": "number", "minimum": 1, "default": 15},
+                "include_schemas": {"type": "boolean", "default": False, "description": "Include full JSON inputSchema per tool (default False to keep payload compact)"},
+                "max_tools": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum number of tools to return"},
             },
             "required": ["target_url"],
         },
