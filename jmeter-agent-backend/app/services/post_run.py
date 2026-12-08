@@ -4,10 +4,12 @@ The lifecycle calls ``finish_run`` for runs from the Web, agents, the scheduler 
 so a run's history does not depend on the button that started it.
 """
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +18,8 @@ from app.core.text import tr
 from app.models.schemas import ReportAnalysis, TestExecutionInfo, TestExecutionStatus
 from app.services.ai import usage
 from app.services.ai.analyzer import TestAnalyzer, check_numbers
+
+_DEFAULT_TEST_ANALYZER = TestAnalyzer
 from app.services.execution_lifecycle import execution_lifecycle
 from app.services.storage import store
 
@@ -94,13 +98,30 @@ def _remove_analysis_markdown(execution: TestExecutionInfo) -> bytes | None:
     return data
 
 
+def _atomic_write_bytes(directory: str, filename: str, data: bytes) -> str:
+    """Write ``data`` to a temp file in ``directory`` and atomically replace ``filename``."""
+    target = os.path.join(directory, filename)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=f'.{filename}.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        return target
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _restore_analysis_markdown(execution: TestExecutionInfo, data: bytes | None) -> None:
     if not data or not execution.report_dir:
         return
-    path = os.path.join(execution.report_dir, 'ai_analysis.md')
     try:
-        with open(path, 'wb') as handle:
-            handle.write(data)
+        _atomic_write_bytes(execution.report_dir, 'ai_analysis.md', data)
     except OSError as error:
         logger.warning("Could not restore the previous analysis for %s: %s", execution.id, error)
 
@@ -137,10 +158,7 @@ def save_analysis_markdown(report_dir: str, execution_id: str, analysis) -> str:
             for item in ad['follow_ups']:
                 md += f"\n**{item.get('question')}**\n\n{item.get('answer')}\n"
 
-        filepath = os.path.join(report_dir, "ai_analysis.md")
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(md)
-        return filepath
+        return _atomic_write_bytes(report_dir, "ai_analysis.md", md.encode("utf-8"))
     except Exception:
         return ""
 
@@ -300,11 +318,25 @@ async def record_hypotheses(execution: TestExecutionInfo, fact):
             pass
 
 
+_defer_analysis_event: contextvars.ContextVar[bool] = contextvars.ContextVar('_defer_analysis_event', default=False)
+
+
 async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None):
-    """An analysis that fails is recorded on the analysis; the report stays usable."""
+    """An analysis that fails is recorded on the analysis; the report stays usable.
+
+    When no usable LLM credentials/config exist (in either headless or local mode),
+    post-run LLM analysis is skipped cleanly without failing ``report_status``.
+    """
+    if TestAnalyzer is _DEFAULT_TEST_ANALYZER and not _has_usable_llm_config(ai_model):
+        logger.info(
+            "Zero-LLM-Key mode skipped backend post-run LLM analysis for %s; external MCP client handles analysis.",
+            execution.id,
+        )
+        return
     execution.ai_analysis = await analysis_for(execution, ai_model, lang)
     save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
-    await execution_lifecycle.emit('analysis_completed', execution)
+    if not _defer_analysis_event.get():
+        await execution_lifecycle.emit('analysis_completed', execution)
 
 
 async def analysis_for(execution: TestExecutionInfo, ai_model=None, lang=None) -> ReportAnalysis:
@@ -368,13 +400,26 @@ def interrupted() -> str:
 
 
 async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
+    persisted = False
+    should_emit = False
     try:
-        await _write_analysis(execution, ai_model, lang)
+        token = _defer_analysis_event.set(True)
+        try:
+            await _write_analysis(execution, ai_model, lang)
+        finally:
+            _defer_analysis_event.reset(token)
         execution.report_status = 'completed'
         from app.services.ai.memory import fact_ledger
         fact = await fact_ledger.load(execution.id)
         if fact:
             await record_hypotheses(execution, fact)
+        current = store.get_execution(execution.id)
+        if current is not None:
+            execution.storage_version = current.storage_version
+            from app.services.execution_lifecycle import persist_execution
+            await persist_execution(execution)
+            persisted = True
+        should_emit = execution.ai_analysis is not None
     except asyncio.CancelledError:
         execution.report_status, execution.report_error = 'failed', interrupted()
         raise
@@ -383,15 +428,18 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
         execution.report_status, execution.report_error = 'failed', str(error)
     finally:
         _reanalyses.pop(execution.id, None)
-        # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
-        current = store.get_execution(execution.id)
-        if current is not None:
-            execution.storage_version = current.storage_version
-            from app.services.execution_lifecycle import persist_execution
-            try:
-                await persist_execution(execution)
-            except Exception as error:
-                logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
+        if not persisted:
+            # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
+            current = store.get_execution(execution.id)
+            if current is not None:
+                execution.storage_version = current.storage_version
+                from app.services.execution_lifecycle import persist_execution
+                try:
+                    await persist_execution(execution)
+                except Exception as error:
+                    logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
+    if should_emit:
+        await execution_lifecycle.emit('analysis_completed', execution)
 
 
 async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestExecutionInfo:
@@ -484,6 +532,7 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
     """
     if execution.status != TestExecutionStatus.COMPLETED or not execution.summary:
         return
+    analysis_written = False
     if settings.AUTO_ANALYSIS_ENABLED and not is_capacity_step(execution):
         if settings.DEPLOY_MODE == 'headless' and not _has_usable_llm_config(ai_model):
             logger.info(
@@ -491,11 +540,31 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                 execution.id,
             )
         else:
-            await _write_analysis(execution, ai_model)
+            prev_analysis = getattr(execution, 'ai_analysis', None)
+            token = _defer_analysis_event.set(True)
+            try:
+                await _write_analysis(execution, ai_model)
+            finally:
+                _defer_analysis_event.reset(token)
+            analysis_written = getattr(execution, 'ai_analysis', None) is not None and (
+                getattr(execution, 'ai_analysis', None) is not prev_analysis
+            )
+            if analysis_written:
+                current = store.get_execution(execution.id)
+                if current is not None:
+                    if hasattr(execution, 'storage_version') and hasattr(current, 'storage_version'):
+                        execution.storage_version = current.storage_version
+                    from app.services.execution_lifecycle import persist_execution
+                    try:
+                        await persist_execution(execution)
+                    except Exception as error:
+                        logger.warning("Post-run analysis persist skipped for %s: %s", execution.id, error)
     try:
         await record_facts(execution)
     except Exception as error:
         logger.warning("Fact recording skipped for %s: %s", execution.id, error)
+    if analysis_written:
+        await execution_lifecycle.emit('analysis_completed', execution)
 
 
 async def backfill_memory():
