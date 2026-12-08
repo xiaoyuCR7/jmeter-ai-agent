@@ -197,10 +197,25 @@ def _parse_openai_sse_chunk(
     if isinstance(choices, list) and choices:
         choice0 = choices[0] if isinstance(choices[0], dict) else {}
         delta = choice0.get("delta") if isinstance(choice0.get("delta"), dict) else {}
-        token_text = delta.get("content") or delta.get("reasoning_content")
-        if isinstance(token_text, str) and len(token_text) > 0:
+        token_text = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
+        has_token_delta = isinstance(token_text, str) and len(token_text) > 0
+        if not has_token_delta:
+            tool_calls = delta.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        if fn.get("arguments") or fn.get("name") or tc.get("id"):
+                            has_token_delta = True
+                            break
+            if not has_token_delta:
+                fn_call = delta.get("function_call")
+                if isinstance(fn_call, dict) and (fn_call.get("arguments") or fn_call.get("name")):
+                    has_token_delta = True
+        if has_token_delta:
             if state["ttft_ms"] is None:
                 state["ttft_ms"] = round((now_mono - req_start_mono) * 1000.0, 3)
+            state["last_token_mono"] = now_mono
             state["chunk_tokens"] += 1
         finish_reason = _bound_finish_reason(choice0.get("finish_reason"))
         if finish_reason:
@@ -228,10 +243,11 @@ def _parse_anthropic_sse_chunk(
     ev_type = (event_name or str(payload.get("type") or "")).strip()
     if ev_type == "content_block_delta":
         delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
-        token_text = delta.get("text") or delta.get("thinking")
+        token_text = delta.get("text") or delta.get("thinking") or delta.get("partial_json")
         if isinstance(token_text, str) and len(token_text) > 0:
             if state["ttft_ms"] is None:
                 state["ttft_ms"] = round((now_mono - req_start_mono) * 1000.0, 3)
+            state["last_token_mono"] = now_mono
             state["chunk_tokens"] += 1
     elif ev_type == "message_delta":
         delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
@@ -496,27 +512,78 @@ class AsyncStreamEngine:
             "active_vus": 0,
         }
         self._running[execution_id] = entry
-        write_lock = asyncio.Lock()
         start_mono = time.monotonic()
         deadline = start_mono + duration_seconds
 
         jtl_file = None
         stream_file = None
+        log_file = None
         progress_task: Optional[asyncio.Task] = None
+        writer_task: Optional[asyncio.Task] = None
+        sample_queue: asyncio.Queue[Optional[tuple[Optional[dict[str, Any]], dict[str, Any]]]] = asyncio.Queue(maxsize=2048)
+        sample_counter = {"count": 0}
+
+        def _append_log(msg: str) -> None:
+            if log_file is None:
+                return
+            try:
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                log_file.write(f"[{ts}] {msg}\n")
+                log_file.flush()
+            except OSError:
+                pass
+
         try:
+            log_file = log_path.open("w", encoding="utf-8")
+            _append_log(
+                f"START execution_id={execution_id} kind={workload_kind} "
+                f"concurrency={concurrency} duration={duration_seconds}s target={sanitized_url}"
+            )
             jtl_file = jtl_path.open("w", encoding="utf-8", newline="")
             stream_file = stream_path.open("w", encoding="utf-8")
             jtl_writer = csv.DictWriter(jtl_file, fieldnames=JTL_FIELDNAMES)
             jtl_writer.writeheader()
             jtl_file.flush()
 
-            async def _record_sample(jtl_row: Optional[dict[str, Any]], stream_rec: dict[str, Any]) -> None:
-                async with write_lock:
+            def _flush_batch(batch: list[tuple[Optional[dict[str, Any]], dict[str, Any]]]) -> None:
+                for jtl_row, stream_rec in batch:
                     if jtl_row is not None:
                         jtl_writer.writerow(jtl_row)
-                        jtl_file.flush()
                     stream_file.write(json.dumps(stream_rec, ensure_ascii=False) + "\n")
-                    stream_file.flush()
+                jtl_file.flush()
+                stream_file.flush()
+
+            async def _writer_loop() -> None:
+                while True:
+                    item = await sample_queue.get()
+                    if item is None:
+                        sample_queue.task_done()
+                        return
+                    batch = [item]
+                    eof = False
+                    while len(batch) < 64:
+                        try:
+                            nxt = sample_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if nxt is None:
+                            sample_queue.task_done()
+                            eof = True
+                            break
+                        batch.append(nxt)
+                    try:
+                        await asyncio.to_thread(_flush_batch, batch)
+                    finally:
+                        for _ in batch:
+                            sample_queue.task_done()
+                    if eof:
+                        return
+
+            writer_task = asyncio.create_task(_writer_loop())
+
+            async def _record_sample(jtl_row: Optional[dict[str, Any]], stream_rec: dict[str, Any]) -> None:
+                sample_counter["count"] += 1
+                await sample_queue.put((jtl_row, stream_rec))
 
             async def _progress_loop() -> None:
                 if progress_callback is None:
@@ -626,12 +693,21 @@ class AsyncStreamEngine:
                     task.cancel()
             if entry["tasks"]:
                 await asyncio.gather(*entry["tasks"], return_exceptions=True)
+            if writer_task is not None:
+                await sample_queue.put(None)
+                await asyncio.gather(writer_task, return_exceptions=True)
             if not client.is_closed:
                 await client.aclose()
             if jtl_file is not None:
                 jtl_file.close()
             if stream_file is not None:
                 stream_file.close()
+            _append_log(
+                f"END execution_id={execution_id} status={info.status.value} "
+                f"samples={sample_counter['count']} error={info.error_message or 'none'}"
+            )
+            if log_file is not None:
+                log_file.close()
             info.end_time = datetime.now()
             self._running.pop(execution_id, None)
 
@@ -673,6 +749,7 @@ class AsyncStreamEngine:
         max_tokens = int(spec.get("max_tokens") or 128)
         include_usage = bool(spec.get("include_usage", True))
         ft_timeout = max(0.2, float(spec.get("first_token_timeout_seconds") or 15.0))
+        req_timeout = max(ft_timeout, float(spec.get("request_timeout_seconds") or 60.0))
         extra_body = spec.get("extra_body") if isinstance(spec.get("extra_body"), dict) else {}
         label = str(spec.get("label") or model)
         thread_name = f"async-vu-{vu_idx + 1}"
@@ -702,9 +779,12 @@ class AsyncStreamEngine:
                 body_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 start_ts_ms = int(time.time() * 1000)
                 req_start = time.monotonic()
-                ft_deadline = min(req_start + ft_timeout, deadline)
+                req_deadline = min(req_start + req_timeout, deadline)
+                ft_deadline = min(req_start + ft_timeout, req_deadline)
+                stream_end_mono: Optional[float] = None
                 state: dict[str, Any] = {
                     "ttft_ms": None,
+                    "last_token_mono": None,
                     "chunk_tokens": 0,
                     "usage_tokens": None,
                     "stream_completed": False,
@@ -765,8 +845,8 @@ class AsyncStreamEngine:
                         def _next_timeout() -> float:
                             now_t = time.monotonic()
                             if state["ttft_ms"] is None:
-                                return min(ft_deadline, deadline) - now_t
-                            return deadline - now_t
+                                return min(ft_deadline, req_deadline) - now_t
+                            return req_deadline - now_t
 
                         async for line in _iter_bounded_sse_lines(
                             resp, get_timeout=_next_timeout, stop_event=stop_event
@@ -800,13 +880,15 @@ class AsyncStreamEngine:
                                     if done:
                                         break
 
+                        stream_end_mono = time.monotonic()
                         # Per SSE spec, discard any trailing unterminated frame at EOF without dispatching.
-                        if stop_event.is_set() and not state["stream_completed"]:
+                        if stop_event.is_set() and not (state["stream_completed"] or state["has_finish_reason"]):
                             state["interrupted"] = True
                             state["protocol_error_code"] = "cancelled"
                             failure_msg = "cancelled"
                         elif not state["interrupted"]:
-                            if state["stream_completed"]:
+                            if state["stream_completed"] or state["has_finish_reason"]:
+                                state["stream_completed"] = True
                                 success = True
                             else:
                                 state["interrupted"] = True
@@ -840,9 +922,14 @@ class AsyncStreamEngine:
                         }
                         await record_sample(None, cutoff_row)
                         break
+                    stream_end_mono = time.monotonic()
                     state["interrupted"] = True
-                    state["protocol_error_code"] = "ttft_timeout"
-                    failure_msg = "ttft_timeout"
+                    if state["ttft_ms"] is None:
+                        state["protocol_error_code"] = "ttft_timeout"
+                        failure_msg = "ttft_timeout"
+                    else:
+                        state["protocol_error_code"] = "request_timeout"
+                        failure_msg = "request_timeout"
                 except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.StreamError) as exc:
                     if status_code == 200:
                         state["interrupted"] = True
@@ -857,21 +944,30 @@ class AsyncStreamEngine:
                     state["protocol_error_code"] = type(exc).__name__.lower()
                     failure_msg = type(exc).__name__
                 finally:
+                    if stream_end_mono is None:
+                        stream_end_mono = time.monotonic()
                     if stream_ctx is not None and resp is not None:
                         try:
                             await stream_ctx.__aexit__(None, None, None)
                         except Exception:
                             pass
 
-                total_ms = round((time.monotonic() - req_start) * 1000.0, 3)
+                total_ms = round((stream_end_mono - req_start) * 1000.0, 3)
                 end_ts_ms = start_ts_ms + max(0, int(round(total_ms)))
+                token_count_source = "usage" if state["usage_tokens"] is not None else "chunk_estimate"
                 output_tokens = (
                     state["usage_tokens"] if state["usage_tokens"] is not None else state["chunk_tokens"]
                 )
                 ttft_ms = state["ttft_ms"]
                 tpot_ms: Optional[float] = None
-                if output_tokens >= 2 and ttft_ms is not None and total_ms >= ttft_ms:
-                    tpot_ms = round((total_ms - ttft_ms) / (output_tokens - 1), 3)
+                if not state["interrupted"] and output_tokens >= 2 and ttft_ms is not None:
+                    last_tok_ms = (
+                        round((state["last_token_mono"] - req_start) * 1000.0, 3)
+                        if state["last_token_mono"] is not None
+                        else total_ms
+                    )
+                    if last_tok_ms >= ttft_ms:
+                        tpot_ms = round((last_tok_ms - ttft_ms) / (output_tokens - 1), 3)
                 per_stream_tps = (
                     round(output_tokens / (total_ms / 1000.0), 3)
                     if output_tokens > 0 and total_ms > 0
@@ -908,6 +1004,7 @@ class AsyncStreamEngine:
                     "ttft_ms": ttft_ms,
                     "tpot_ms": tpot_ms,
                     "output_tokens": output_tokens,
+                    "token_count_source": token_count_source,
                     "tokens_per_sec": per_stream_tps,
                     "stream_completed": bool(state["stream_completed"]),
                     "interrupted": bool(state["interrupted"]),
@@ -1189,7 +1286,55 @@ class AsyncStreamEngine:
 
                 try:
                     if session_mode == "new_session_per_request" or not session_ready:
+                        init_start_ts_ms = int(time.time() * 1000)
+                        init_start_mono = time.monotonic()
                         active_session_id, active_protocol_version, init_err, init_status = await _establish_session()
+                        init_end_mono = time.monotonic()
+                        if session_mode == "new_session_per_request":
+                            init_ms = round((init_end_mono - init_start_mono) * 1000.0, 3)
+                            init_ok = init_err is None
+                            init_label = "mcp-lifecycle:initialize"
+                            init_active = max(1, entry["active_vus"])
+                            await record_sample(
+                                {
+                                    "timeStamp": init_start_ts_ms,
+                                    "elapsed": max(0, int(round(init_ms))),
+                                    "label": init_label,
+                                    "responseCode": str(init_status) if init_status else "0",
+                                    "responseMessage": _safe_http_reason(init_status) if init_status else ("OK" if init_ok else str(init_err)),
+                                    "threadName": thread_name,
+                                    "dataType": "text",
+                                    "success": "true" if init_ok else "false",
+                                    "failureMessage": "" if init_ok else f"mcp_init_failed:{init_err}",
+                                    "bytes": 0,
+                                    "sentBytes": 0,
+                                    "grpThreads": init_active,
+                                    "allThreads": init_active,
+                                    "URL": sanitized_url,
+                                    "Latency": max(0, int(round(init_ms))),
+                                    "IdleTime": 0,
+                                    "Connect": 0,
+                                },
+                                {
+                                    "kind": "mcp",
+                                    "label": init_label,
+                                    "protocol": "mcp_streamable_http",
+                                    "start_ts_ms": init_start_ts_ms,
+                                    "end_ts_ms": init_start_ts_ms + max(0, int(round(init_ms))),
+                                    "total_ms": init_ms,
+                                    "ttft_ms": None,
+                                    "tpot_ms": None,
+                                    "output_tokens": 0,
+                                    "tokens_per_sec": 0.0,
+                                    "stream_completed": init_ok,
+                                    "interrupted": not init_ok,
+                                    "finish_reason": None,
+                                    "protocol_error_code": init_err,
+                                },
+                            )
+                            # Reset clock so tools/call latency excludes handshake overhead
+                            start_ts_ms = int(time.time() * 1000)
+                            req_start = time.monotonic()
                         if init_err is not None:
                             req_end = time.monotonic()
                             status_code = init_status
