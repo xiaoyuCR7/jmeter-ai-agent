@@ -640,6 +640,7 @@ class ExecutionLifecycle:
                 'protocol': str(safe_spec.get('protocol') or ''),
                 'target_url': str(safe_spec.get('target_url') or ''),
                 'model': str(safe_spec.get('model') or ''),
+                'api_key_env': str(safe_spec.get('api_key_env') or ''),
                 'tools': sorted(
                     str(tc.get('name') or '')
                     for tc in (safe_spec.get('tool_calls') or [])
@@ -655,35 +656,6 @@ class ExecutionLifecycle:
             if project_id == 'default'
             else f"native-{kind_slug}-{project_id}-{workload_sig}"
         )
-        created_plan_id: str | None = None
-        async with self._registration_lock:
-            if not await db_store.get_test_plan(plan_id):
-                native_plan = TestPlanInfo(
-                    id=plan_id,
-                    project_id=project_id,
-                    name=f"Native {kind_slug} workload",
-                    jmx_path=str(snapshot),
-                    created_at=datetime.now(),
-                    test_config=TestConfig(
-                        test_type='custom',
-                        concurrent_users=req_concurrency,
-                        duration_seconds=max(1, int(float(safe_spec.get('duration_seconds') or 1))),
-                        ramp_up_seconds=max(0, int(float(safe_spec.get('ramp_up_seconds') or 0))),
-                    ),
-                    endpoints_count=1,
-                )
-                plan_data = native_plan.model_dump()
-                plan_data['test_type'] = native_plan.test_config.test_type.value
-                plan_data['storage_version'] = native_plan.storage_version
-                try:
-                    persisted_plan = await db_store.create_test_plan(plan_data)
-                    if persisted_plan is not None:
-                        native_plan.storage_version = persisted_plan['storage_version']
-                        store.set_test_plan(native_plan.id, native_plan.model_copy(deep=True))
-                        created_plan_id = native_plan.id
-                except Exception:
-                    if not await db_store.get_test_plan(plan_id):
-                        raise
         context_snapshot: dict = {
             'project_id': project_id,
             'test_plan_id': plan_id,
@@ -722,37 +694,73 @@ class ExecutionLifecycle:
             log_path=str(run_dir / f'{engine}.log'),
         )
         if self._closed:
+            shutil.rmtree(run_dir, ignore_errors=True)
             raise RuntimeError('Execution lifecycle is shutting down')
         from app.services import notifications
-        if validated_callback_url:
-            notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
-        else:
-            notifications.unregister_execution_callback(execution.id)
-        if runtime_headers:
-            self._runtime_headers[execution.id] = {str(k): str(v) for k, v in runtime_headers.items()}
-        if full_runtime_url:
-            self._runtime_target_urls[execution.id] = full_runtime_url
-        try:
-            await persist_execution(execution, create=True)
-        except BaseException:
-            self._runtime_headers.pop(execution.id, None)
-            self._runtime_target_urls.pop(execution.id, None)
-            if validated_callback_url:
-                notifications.unregister_execution_callback(execution.id)
-            if created_plan_id:
-                store.test_plans.pop(created_plan_id, None)
+        created_plan_id: str | None = None
+        async with self._registration_lock:
+            if not await db_store.get_test_plan(plan_id):
+                native_plan = TestPlanInfo(
+                    id=plan_id,
+                    project_id=project_id,
+                    name=f"Native {kind_slug} workload",
+                    jmx_path=str(snapshot),
+                    created_at=datetime.now(),
+                    test_config=TestConfig(
+                        test_type='custom',
+                        concurrent_users=req_concurrency,
+                        duration_seconds=max(1, int(float(safe_spec.get('duration_seconds') or 1))),
+                        ramp_up_seconds=max(0, int(float(safe_spec.get('ramp_up_seconds') or 0))),
+                    ),
+                    endpoints_count=1,
+                )
+                plan_data = native_plan.model_dump()
+                plan_data['test_type'] = native_plan.test_config.test_type.value
+                plan_data['storage_version'] = native_plan.storage_version
                 try:
-                    await db_store.delete_test_plan(created_plan_id)
+                    persisted_plan = await db_store.create_test_plan(plan_data)
+                    if persisted_plan is not None:
+                        native_plan.storage_version = persisted_plan['storage_version']
+                        store.set_test_plan(native_plan.id, native_plan.model_copy(deep=True))
+                        created_plan_id = native_plan.id
                 except Exception:
-                    logger.warning('Failed to roll back native plan %s after persist error', created_plan_id)
-            # Only remove run_dir if no registered plan still references a file inside it.
-            plan_refs_dir = any(
-                getattr(p, 'jmx_path', '') and Path(p.jmx_path).resolve().parent == run_dir.resolve()
-                for p in store.test_plans.values()
-            )
-            if not plan_refs_dir:
-                shutil.rmtree(run_dir, ignore_errors=True)
-            raise
+                    if not await db_store.get_test_plan(plan_id):
+                        shutil.rmtree(run_dir, ignore_errors=True)
+                        raise
+            if validated_callback_url:
+                notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
+            else:
+                notifications.unregister_execution_callback(execution.id)
+            if runtime_headers:
+                self._runtime_headers[execution.id] = {str(k): str(v) for k, v in runtime_headers.items()}
+            if full_runtime_url:
+                self._runtime_target_urls[execution.id] = full_runtime_url
+            try:
+                await persist_execution(execution, create=True)
+            except BaseException:
+                self._runtime_headers.pop(execution.id, None)
+                self._runtime_target_urls.pop(execution.id, None)
+                if validated_callback_url:
+                    notifications.unregister_execution_callback(execution.id)
+                if created_plan_id:
+                    other_refs = any(
+                        getattr(ex, 'test_plan_id', None) == created_plan_id and getattr(ex, 'id', None) != execution.id
+                        for ex in store.executions.values()
+                    )
+                    if not other_refs:
+                        store.test_plans.pop(created_plan_id, None)
+                        try:
+                            await db_store.delete_test_plan(created_plan_id)
+                        except Exception:
+                            logger.warning('Failed to roll back native plan %s after persist error', created_plan_id)
+                # Only remove run_dir if no registered plan still references a file inside it.
+                plan_refs_dir = any(
+                    getattr(p, 'jmx_path', '') and Path(p.jmx_path).resolve().parent == run_dir.resolve()
+                    for p in store.test_plans.values()
+                )
+                if not plan_refs_dir:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                raise
         if self._closed:
             self._runtime_headers.pop(execution.id, None)
             self._runtime_target_urls.pop(execution.id, None)

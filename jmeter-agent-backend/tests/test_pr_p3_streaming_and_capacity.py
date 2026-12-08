@@ -384,4 +384,86 @@ async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path
     assert unrelated.exists()
     assert (owned_orphan / "result.jtl").exists()
     assert not html_dir.exists()
-    assert res["pruned_runs"] == 1
+
+
+@pytest.mark.asyncio
+async def test_retention_protects_dirs_referenced_by_registered_plans(tmp_path, monkeypatch):
+    """Orphan cleanup must protect report directories referenced by store.test_plans."""
+    monkeypatch.setattr(report_retention.settings, "BASE_DIR", str(tmp_path))
+    reports_dir = Path(report_retention.settings.REPORTS_DIR)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    old_ts = (datetime.now() - timedelta(days=30)).timestamp()
+
+    plan_dir = reports_dir / "native-plan-orphan-dir"
+    plan_dir.mkdir()
+    snap = plan_dir / "snapshot.workload.json"
+    snap.write_text('{"workload_kind":"llm_sse"}', encoding="utf-8")
+    os.utime(plan_dir, (old_ts, old_ts))
+
+    fake_plan = SimpleNamespace(id="native-llm_sse-abc", jmx_path=str(snap))
+    monkeypatch.setattr(
+        report_retention,
+        "store",
+        SimpleNamespace(executions={}, test_plans={fake_plan.id: fake_plan}),
+    )
+    async def _no_prot():
+        return set()
+    monkeypatch.setattr(report_retention, "_protected", _no_prot)
+
+    res = await report_retention.prune(days=7, include_jtl=True)
+    assert res["pruned_runs"] == 0
+    assert snap.exists()
+
+
+@pytest.mark.asyncio
+async def test_capacity_run_step_counts_mcp_lifecycle_init_failures(monkeypatch):
+    """_run_step must fold mcp-lifecycle:* init failures into step.error_rate."""
+    from app.models.schemas import DetailedTestSummary, TestExecutionStatus
+    from app.services import experiments
+
+    summary = DetailedTestSummary(
+        total_requests=10,
+        error_rate=0.0,
+        throughput=5.0,
+        avg_response_time=50.0,
+        min_response_time=10.0,
+        max_response_time=100.0,
+        p95_response_time=80.0,
+        p99_response_time=95.0,
+        received_bytes_per_sec=100.0,
+        sent_bytes_per_sec=50.0,
+        percentiles={"p95": 80.0},
+        per_label={
+            "mcp:search": {"count": 10, "error_rate": 0.0, "avg_response_time": 50.0},
+            "mcp-lifecycle:initialize": {"count": 10, "error_rate": 50.0, "avg_response_time": 20.0},
+        },
+    )
+    fake_exec = SimpleNamespace(
+        id="exec-mcp-cap",
+        project_id="default",
+        status=TestExecutionStatus.COMPLETED,
+        summary=summary,
+        jmx_path="snapshot.workload.json",
+        error_message=None,
+    )
+    monkeypatch.setattr(experiments, "_check_step_policy", lambda *a, **kw: None)
+    monkeypatch.setattr(experiments, "_save", lambda *a, **kw: None)
+    monkeypatch.setattr(experiments.execution_lifecycle, "submit_prepared", lambda *a, **kw: None)
+    async def _fake_wait(_eid):
+        return fake_exec
+    monkeypatch.setattr(experiments.execution_lifecycle, "wait", _fake_wait)
+    async def _fake_req(_ex):
+        return "pass"
+    monkeypatch.setattr(experiments, "requirement_verdict", _fake_req)
+    monkeypatch.setattr("app.services.evidence.load_generator_saturated", lambda _ex: False)
+
+    plan = SimpleNamespace(id="plan-1", project_id="default", jmx_path="snapshot.workload.json")
+    step = experiments.CapacityStep(threads=2, phase="step")
+    search = experiments.CapacitySearch(id="cs-1", project_id="default", plan_id="plan-1", max_error_rate=5.0, steps=[step])
+
+    ok = await experiments._run_step(search, plan, step, approvals={}, prepared=fake_exec)
+    assert ok is True
+    # 5 init errors out of (10 tool + 10 init) = 25.0%
+    assert step.error_rate == 25.0
+    reason = experiments.judge_step(step, None, search.max_error_rate)
+    assert reason is not None

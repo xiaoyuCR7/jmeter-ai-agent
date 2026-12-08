@@ -469,7 +469,33 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         step.note = err_msg
         return False
     summary = execution.summary
-    step.throughput, step.error_rate = summary.throughput, summary.error_rate
+    effective_error_rate = summary.error_rate
+    # Include MCP lifecycle initialization failures (e.g. mcp-lifecycle:initialize)
+    # in capacity admission error-rate even when tool samples exist, while keeping
+    # handshake latency out of tool-call latency metrics.
+    init_total = 0
+    init_errors = 0.0
+    per_label = getattr(summary, 'per_label', None) or {}
+    if isinstance(per_label, dict):
+        for lbl, stats in per_label.items():
+            if not isinstance(lbl, str) or not lbl.startswith('mcp-lifecycle:') or not isinstance(stats, dict):
+                continue
+            lbl_count = int(stats.get('count') or 0)
+            if lbl_count <= 0:
+                continue
+            lbl_err_rate = float(stats.get('error_rate') or 0.0)
+            init_total += lbl_count
+            init_errors += lbl_count * (lbl_err_rate / 100.0)
+    if init_errors > 0 and init_total > 0:
+        base_total = int(getattr(summary, 'total_requests', 0) or 0)
+        base_errors = base_total * (float(summary.error_rate or 0.0) / 100.0)
+        combined_total = base_total + init_total
+        if combined_total > 0:
+            effective_error_rate = max(
+                float(effective_error_rate or 0.0),
+                round(((base_errors + init_errors) / combined_total) * 100.0, 2),
+            )
+    step.throughput, step.error_rate = summary.throughput, effective_error_rate
     step.p95 = (summary.percentiles or {}).get('p95')
     sm = getattr(summary, 'streaming_metrics', None)
     if sm is not None:

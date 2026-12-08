@@ -11,6 +11,7 @@ import logging
 import os
 import shutil
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional
 
 from app.core.config import safe_path, settings
@@ -214,9 +215,23 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
         released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
         if released:
             pruned, freed = pruned + 1, freed + released
+    reports_root_resolved = Path(settings.REPORTS_DIR).resolve()
+    plan_protected_dirs: set[str] = set()
+    for plan in list((getattr(store, 'test_plans', None) or {}).values()):
+        jmx_path = getattr(plan, 'jmx_path', None)
+        if not jmx_path:
+            continue
+        try:
+            resolved_plan_path = Path(jmx_path).resolve()
+            if resolved_plan_path.is_relative_to(reports_root_resolved):
+                rel_parts = resolved_plan_path.relative_to(reports_root_resolved).parts
+                if rel_parts:
+                    plan_protected_dirs.add(rel_parts[0])
+        except (OSError, ValueError):
+            continue
     orphan_pruned, orphan_freed = await asyncio.to_thread(
         _prune_orphan_dirs,
-        set(store.executions.keys()) | protected,
+        set(store.executions.keys()) | protected | plan_protected_dirs,
         cutoff,
         include_jtl=include_jtl,
     )
