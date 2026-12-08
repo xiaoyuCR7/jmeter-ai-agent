@@ -156,6 +156,19 @@ async def update_paths_config(request: dict):
     
     if not os.path.isabs(reports_dir):
         raise HTTPException(status_code=400, detail=tr("reports_dir 必须是绝对路径", "reports_dir must be an absolute path"))
+    try:
+        real_plans = os.path.realpath(test_plans_dir)
+        real_reports = os.path.realpath(reports_dir)
+        if os.path.commonpath([real_plans, real_reports]) in (real_plans, real_reports):
+            raise HTTPException(
+                status_code=400,
+                detail=tr(
+                    "reports_dir 与 test_plans_dir 不能相同或互相嵌套",
+                    "reports_dir and test_plans_dir must not overlap or nest inside each other",
+                ),
+            )
+    except ValueError:
+        pass
     
     try:
         os.makedirs(test_plans_dir, exist_ok=True)

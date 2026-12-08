@@ -7,6 +7,7 @@ load step by step and stops at the first step that fails a requirement, errors t
 gaining throughput; it runs that step again before believing it, then tries the loads in between. The gate turns a run's evidence into pass, fail or error for a CI job.
 """
 import asyncio
+import json
 import logging
 import math
 import os
@@ -22,6 +23,63 @@ from app.services.execution_lifecycle import TERMINAL, execution_lifecycle, vali
 from app.services.storage import store
 
 logger = logging.getLogger(__name__)
+
+
+def _is_native_plan(plan) -> bool:
+    jmx_path = getattr(plan, 'jmx_path', None) or ''
+    return str(jmx_path).lower().endswith('.json')
+
+
+def _prepare_native_spec_and_headers(plan, threads: Optional[int] = None) -> tuple[dict, dict[str, str]]:
+    """Load a native workload JSON spec, validate concurrency & credential/destination policy, and re-inject api_key_env."""
+    from app.services.ai.agent.tools.benchmark import _API_KEY_ENV_PREFIX
+    from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+    from app.services.policy import _matches_patterns, _normalize_host, load_policy
+
+    with open(plan.jmx_path, 'r', encoding='utf-8') as f:
+        spec = json.load(f)
+    if not isinstance(spec, dict):
+        raise ValueError('Native workload specification must be a JSON object')
+    effective_concurrency = int(threads) if (threads is not None and threads >= 1) else int(spec.get('concurrency') or 1)
+    if effective_concurrency > MAX_WORKLOAD_CONCURRENCY:
+        raise ValueError(
+            f'Requested concurrency ({effective_concurrency}) exceeds native engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+        )
+    if threads is not None and threads >= 1:
+        spec['concurrency'] = effective_concurrency
+    runtime_headers: dict[str, str] = {}
+    api_key_env = str(spec.get('api_key_env') or '').strip()
+    if api_key_env:
+        if not api_key_env.startswith(_API_KEY_ENV_PREFIX) or not api_key_env.replace('_', '').isalnum():
+            raise ValueError(
+                f"api_key_env must start with '{_API_KEY_ENV_PREFIX}' and contain only alphanumeric/underscore characters"
+            )
+        policy_active = settings.DEPLOY_MODE == 'headless' or bool((settings.POLICY_FILE or '').strip())
+        if policy_active:
+            evaluator = load_policy(settings.POLICY_FILE)
+            if evaluator.config is None:
+                raise ValueError(
+                    evaluator.load_error or 'Policy unavailable; refusing to resolve process credential for native replay'
+                )
+            if api_key_env not in evaluator.config.allowed_api_key_envs:
+                raise ValueError(
+                    f"Environment credential '{api_key_env}' is not in policy allowed_api_key_envs"
+                )
+            target_host = _normalize_host(str(spec.get('target_url') or ''))
+            if not target_host:
+                raise ValueError('Native workload target_url host could not be verified against policy')
+            if _matches_patterns(target_host, evaluator.config.denied_hosts):
+                raise ValueError(f"Target host '{target_host}' matches policy denied_hosts")
+            if evaluator.config.allowed_hosts and not _matches_patterns(target_host, evaluator.config.allowed_hosts):
+                raise ValueError(f"Target host '{target_host}' is not in policy allowed_hosts")
+        token_val = os.environ.get(api_key_env, '').strip()
+        if token_val:
+            protocol = str(spec.get('protocol') or 'openai_sse').strip().lower()
+            if protocol == 'anthropic_sse':
+                runtime_headers['x-api-key'] = token_val
+            else:
+                runtime_headers['Authorization'] = f'Bearer {token_val}'
+    return spec, runtime_headers
 
 
 # ── Verification runs ─────────────────────────────────────
@@ -59,6 +117,21 @@ async def start_verification(
         if threads is None and expected_env_fingerprint is not None:
             raise ValueError('Could not determine verification thread load from prediction or source execution')
     purpose = {'kind': 'verification', 'hypothesis_id': hypothesis_id, 'prediction': prediction.describe(expected)}
+    if _is_native_plan(plan):
+        spec, runtime_headers = await asyncio.to_thread(
+            _prepare_native_spec_and_headers, plan, int(threads) if threads else None
+        )
+        return await execution_lifecycle.submit_native_workload(
+            spec,
+            engine='async_stream',
+            project_id=plan.project_id,
+            test_plan_id=plan.id,
+            runtime_headers=runtime_headers or None,
+            expected_env_fingerprint=expected_env_fingerprint,
+            confirm_production=confirm_production,
+            purpose=purpose,
+            wait_for_resources=True,
+        )
     return await execution_lifecycle.submit(
         plan.jmx_path, test_plan_id=plan.id, approved_sha256=approved_sha256, confirm_production=confirm_production,
         threads=int(threads) if threads else None, purpose=purpose, wait_for_resources=True,
@@ -84,6 +157,10 @@ class CapacityStep(BaseModel):
     throughput: Optional[float] = None
     p95: Optional[float] = None
     error_rate: Optional[float] = None
+    ttft_p95: Optional[float] = None
+    tpot_avg: Optional[float] = None
+    tokens_per_sec: Optional[float] = None
+    stream_interruption_rate: Optional[float] = None
     requirements: Optional[str] = None  # pass, fail, incomplete, none
     generator_saturated: bool = False  # The machine running JMeter was at its limit: the numbers are its own.
     note: str = ''
@@ -139,6 +216,16 @@ def judge_step(step: CapacityStep, previous: Optional[CapacityStep], max_error_r
     if step.error_rate is not None and step.error_rate > max_error_rate:
         return tr(f'错误率 {step.error_rate:g}% 超过 {max_error_rate:g}%',
                   f'Error rate {step.error_rate:g}% is above {max_error_rate:g}%')
+    if step.stream_interruption_rate is not None and step.stream_interruption_rate > max_error_rate:
+        return tr(f'流式断流率 {step.stream_interruption_rate:g}% 超过 {max_error_rate:g}%',
+                  f'Stream interruption rate {step.stream_interruption_rate:g}% is above {max_error_rate:g}%')
+    if previous is not None and previous.tokens_per_sec and step.tokens_per_sec is not None:
+        added = (step.threads - previous.threads) / previous.threads
+        gained_tok = (step.tokens_per_sec - previous.tokens_per_sec) / previous.tokens_per_sec
+        if added > 0 and gained_tok < PLATEAU_SHARE * added:
+            return tr(f'Token 吞吐不再随并发增长（并发 +{added * 100:.0f}%，Tokens/s {gained_tok * 100:+.1f}%）',
+                      f'Token throughput no longer grows with concurrency (concurrency +{added * 100:.0f}%, '
+                      f'tokens/s {gained_tok * 100:+.1f}%)')
     if previous is not None and previous.throughput and step.throughput is not None:
         added = (step.threads - previous.threads) / previous.threads
         gained = (step.throughput - previous.throughput) / previous.throughput
@@ -278,6 +365,13 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         validated_callback_url = await asyncio.to_thread(
             notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
         )
+    if _is_native_plan(plan):
+        from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+        if max_threads > MAX_WORKLOAD_CONCURRENCY or start_threads > MAX_WORKLOAD_CONCURRENCY:
+            raise ValueError(
+                f'Native capacity search load ({max(start_threads, max_threads)}) exceeds '
+                f'engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+            )
     steps = capacity_steps(start_threads, max_threads, factor)
     step0_violation = _check_step_policy(
         plan,
@@ -291,10 +385,23 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
                             max_error_rate=max_error_rate, confirm_stop=confirm_stop, refine_steps=refine_steps,
                             callback_tag=str(callback_tag) if callback_tag else None,
                             steps=[CapacityStep(threads=n) for n in steps])
-    first = await execution_lifecycle.prepare(
-        plan.jmx_path, test_plan_id=plan_id, approved_sha256=approved_sha256, confirm_production=confirm_production,
-        threads=steps[0], purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
-        expected_env_fingerprint=expected_env_fingerprint)
+    if _is_native_plan(plan):
+        spec0, hdrs0 = await asyncio.to_thread(_prepare_native_spec_and_headers, plan, steps[0])
+        first = await execution_lifecycle.prepare_native_workload(
+            spec0,
+            engine='async_stream',
+            project_id=plan.project_id,
+            test_plan_id=plan_id,
+            runtime_headers=hdrs0 or None,
+            expected_env_fingerprint=expected_env_fingerprint,
+            confirm_production=confirm_production,
+            purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
+        )
+    else:
+        first = await execution_lifecycle.prepare(
+            plan.jmx_path, test_plan_id=plan_id, approved_sha256=approved_sha256, confirm_production=confirm_production,
+            threads=steps[0], purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
+            expected_env_fingerprint=expected_env_fingerprint)
     search.steps[0].execution_id = first.id
     _save(search)
     _running[search.id] = asyncio.create_task(_search(
@@ -333,9 +440,23 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         _save(search)
         return False
     if prepared is None:
-        prepared = await execution_lifecycle.prepare(
-            plan.jmx_path, test_plan_id=plan.id, threads=step.threads, **approvals,
-            purpose={'kind': 'capacity', 'search_id': search.id, 'step': search.steps.index(step)})
+        step_purpose = {'kind': 'capacity', 'search_id': search.id, 'step': search.steps.index(step)}
+        if _is_native_plan(plan):
+            spec_n, hdrs_n = await asyncio.to_thread(_prepare_native_spec_and_headers, plan, step.threads)
+            prepared = await execution_lifecycle.prepare_native_workload(
+                spec_n,
+                engine='async_stream',
+                project_id=plan.project_id,
+                test_plan_id=plan.id,
+                runtime_headers=hdrs_n or None,
+                expected_env_fingerprint=approvals.get('expected_env_fingerprint'),
+                confirm_production=bool(approvals.get('confirm_production')),
+                purpose=step_purpose,
+            )
+        else:
+            prepared = await execution_lifecycle.prepare(
+                plan.jmx_path, test_plan_id=plan.id, threads=step.threads, **approvals,
+                purpose=step_purpose)
     step.execution_id, step.status = prepared.id, 'running'
     _save(search)
     # Its own task: a guard stop or a cancel of the run must not cancel the search with it. Held until
@@ -348,8 +469,40 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         step.note = err_msg
         return False
     summary = execution.summary
-    step.throughput, step.error_rate = summary.throughput, summary.error_rate
+    effective_error_rate = summary.error_rate
+    # Include MCP lifecycle initialization failures (e.g. mcp-lifecycle:initialize)
+    # in capacity admission error-rate even when tool samples exist, while keeping
+    # handshake latency out of tool-call latency metrics.
+    init_total = 0
+    init_errors = 0.0
+    per_label = getattr(summary, 'per_label', None) or {}
+    if isinstance(per_label, dict):
+        for lbl, stats in per_label.items():
+            if not isinstance(lbl, str) or not lbl.startswith('mcp-lifecycle:') or not isinstance(stats, dict):
+                continue
+            lbl_count = int(stats.get('count') or 0)
+            if lbl_count <= 0:
+                continue
+            lbl_err_rate = float(stats.get('error_rate') or 0.0)
+            init_total += lbl_count
+            init_errors += lbl_count * (lbl_err_rate / 100.0)
+    if init_errors > 0 and init_total > 0:
+        base_total = int(getattr(summary, 'total_requests', 0) or 0)
+        base_errors = base_total * (float(summary.error_rate or 0.0) / 100.0)
+        combined_total = base_total + init_total
+        if combined_total > 0:
+            effective_error_rate = max(
+                float(effective_error_rate or 0.0),
+                round(((base_errors + init_errors) / combined_total) * 100.0, 2),
+            )
+    step.throughput, step.error_rate = summary.throughput, effective_error_rate
     step.p95 = (summary.percentiles or {}).get('p95')
+    sm = getattr(summary, 'streaming_metrics', None)
+    if sm is not None:
+        step.ttft_p95 = (sm.ttft_percentiles or {}).get('p95')
+        step.tpot_avg = sm.tpot_avg_ms
+        step.tokens_per_sec = sm.tokens_per_sec
+        step.stream_interruption_rate = sm.stream_interruption_rate
     step.requirements = await requirement_verdict(execution)
     step.generator_saturated = load_generator_saturated(execution)
     return True
@@ -534,7 +687,14 @@ def recover_searches() -> None:
         search = load_search(name[:-5])
         if search is not None and search.status == 'running':
             search.status, search.finished_at = 'failed', datetime.now()
-            search.stop_reason = tr('后端重启，探索中断', 'The backend restarted and the search was cut off')
+            reason_msg = tr('后端重启，探索中断', 'The backend restarted and the search was cut off')
+            search.stop_reason = reason_msg
+            for step in search.steps:
+                if step.status == 'running':
+                    step.status = 'failed'
+                    if not step.note:
+                        step.note = reason_msg
+            _mark_unrun(search)
             _save(search)
 
 

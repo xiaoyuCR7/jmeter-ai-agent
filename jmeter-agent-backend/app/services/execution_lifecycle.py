@@ -11,8 +11,9 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from app.core.errors import ServiceError
@@ -33,7 +34,8 @@ from app.services.jmeter import live_stats, load_generator, load_variants, run_g
 from app.services.jmeter.test_scheduler import get_scheduler
 
 logger = logging.getLogger(__name__)
-ENVIRONMENT_FILE = 'environment.json'  # Which environment a run used, next to its results.
+ENVIRONMENT_FILE = 'environment.json'
+RUN_PROVENANCE_FILE = '.jmeter_agent_run'  # Which environment a run used, next to its results.
 
 
 def _policy_source_hosts(content: bytes) -> tuple[list[str], bool]:
@@ -170,6 +172,19 @@ async def persist_execution(execution: TestExecutionInfo, *, create=False):
     store.set_execution(execution.id, execution.model_copy(deep=True), persisted=True)
 
 
+_native_slots: asyncio.Semaphore | None = None
+
+
+@asynccontextmanager
+async def _native_queued_slot():
+    global _native_slots
+    cap = max(4, int(settings.RESOURCE_MAX_CONCURRENT_TESTS or 1) * 4)
+    if _native_slots is None:
+        _native_slots = asyncio.Semaphore(cap)
+    async with _native_slots:
+        yield
+
+
 class ExecutionLifecycle:
     def __init__(self):
         self._tasks = {}
@@ -236,8 +251,15 @@ class ExecutionLifecycle:
         for light in list(store.executions.values()):
             if light.status in TERMINAL or light.id in self._tasks:
                 continue
-            execution = (store.get_execution(light.id) or light).model_copy(deep=True)
-            stopped = await asyncio.to_thread(stop_recorded_process, execution.report_dir)
+            full = await store.get_execution_full(light.id)
+            execution = (full or light).model_copy(deep=True)
+            if not execution.detail_loaded:
+                execution.detail_loaded = True
+            stopped = (
+                await asyncio.to_thread(stop_recorded_process, execution.report_dir)
+                if execution.report_dir
+                else False
+            )
             # The run never masked the secrets its copy of the plan carried (JMeter XML only).
             if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
                 await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
@@ -435,6 +457,9 @@ class ExecutionLifecycle:
             run_content, applied = content, None
         # Never reuse an existing output directory, even when it has no DB row.
         run_dir.mkdir(exist_ok=False)
+        (run_dir / RUN_PROVENANCE_FILE).write_text(
+            json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+        )
         snapshot = run_dir / 'snapshot.jmx'
         with snapshot.open('xb') as output:
             output.write(run_content)
@@ -506,6 +531,7 @@ class ExecutionLifecycle:
         except Exception:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
+            shutil.rmtree(run_dir, ignore_errors=True)
             raise
         self._prepared.add(execution.id)
         return execution
@@ -541,6 +567,7 @@ class ExecutionLifecycle:
         callback_tag: str | None = None,
         git_context: dict | None = None,
         confirm_production: bool = False,
+        purpose: dict | None = None,
     ) -> TestExecutionInfo:
         """Prepare a zero-Java native workload snapshot; runtime credentials stay strictly in memory."""
         if self._closed:
@@ -601,6 +628,9 @@ class ExecutionLifecycle:
         root.mkdir(parents=True, exist_ok=True)
         run_dir = root / execution_id
         run_dir.mkdir(exist_ok=False)
+        (run_dir / RUN_PROVENANCE_FILE).write_text(
+            json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+        )
         snapshot = run_dir / 'snapshot.workload.json'
         with snapshot.open('xb') as output:
             output.write(normalized_bytes)
@@ -617,14 +647,20 @@ class ExecutionLifecycle:
                 'protocol': str(safe_spec.get('protocol') or ''),
                 'target_url': str(safe_spec.get('target_url') or ''),
                 'model': str(safe_spec.get('model') or ''),
-                'tools': sorted(
-                    str(tc.get('name') or '')
-                    for tc in (safe_spec.get('tool_calls') or [])
-                    if isinstance(tc, dict)
-                ),
+                'api_key_env': str(safe_spec.get('api_key_env') or ''),
+                'prompt': safe_spec.get('prompt'),
+                'prompts': safe_spec.get('prompts'),
+                'system_prompt': safe_spec.get('system_prompt'),
+                'messages': safe_spec.get('messages'),
+                'max_tokens': safe_spec.get('max_tokens'),
+                'temperature': safe_spec.get('temperature'),
+                'tool_calls': safe_spec.get('tool_calls'),
+                'session_mode': safe_spec.get('session_mode'),
+                'mcp_session_mode': safe_spec.get('mcp_session_mode'),
             },
             sort_keys=True,
             separators=(',', ':'),
+            ensure_ascii=False,
         )
         workload_sig = hashlib.sha256(workload_identity.encode('utf-8')).hexdigest()[:12]
         plan_id = test_plan_id or (
@@ -632,6 +668,48 @@ class ExecutionLifecycle:
             if project_id == 'default'
             else f"native-{kind_slug}-{project_id}-{workload_sig}"
         )
+        context_snapshot: dict = {
+            'project_id': project_id,
+            'test_plan_id': plan_id,
+            'environment_id': environment_id,
+            'environment_fingerprint': fingerprint,
+            'engine': engine,
+            'workload_kind': str(safe_spec.get('workload_kind') or 'llm_sse'),
+            'test_config': {
+                'test_type': 'custom',
+                'concurrent_users': int(safe_spec.get('concurrency') or 1),
+                'duration_seconds': int(float(safe_spec.get('duration_seconds') or 0)),
+                'ramp_up_seconds': int(float(safe_spec.get('ramp_up_seconds') or 0)),
+            },
+        }
+        if validated_callback_url:
+            from app.services import notifications
+            cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
+            if callback_tag:
+                cb_entry['tag'] = str(callback_tag)
+            context_snapshot['callback'] = cb_entry
+        if sanitized_git:
+            context_snapshot['git'] = sanitized_git
+        if purpose:
+            context_snapshot['purpose'] = purpose
+
+        execution = TestExecutionInfo(
+            id=execution_id,
+            project_id=project_id,
+            test_plan_id=plan_id,
+            status=TestExecutionStatus.PENDING,
+            jmx_path=str(snapshot),
+            source_jmx_path=str(snapshot),
+            source_sha256=hashlib.sha256(normalized_bytes).hexdigest(),
+            context_snapshot=context_snapshot,
+            report_dir=str(run_dir),
+            log_path=str(run_dir / f'{engine}.log'),
+        )
+        if self._closed:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise RuntimeError('Execution lifecycle is shutting down')
+        from app.services import notifications
+        created_plan_id: str | None = None
         async with self._registration_lock:
             if not await db_store.get_test_plan(plan_id):
                 native_plan = TestPlanInfo(
@@ -656,63 +734,46 @@ class ExecutionLifecycle:
                     if persisted_plan is not None:
                         native_plan.storage_version = persisted_plan['storage_version']
                         store.set_test_plan(native_plan.id, native_plan.model_copy(deep=True))
+                        created_plan_id = native_plan.id
                 except Exception:
                     if not await db_store.get_test_plan(plan_id):
+                        shutil.rmtree(run_dir, ignore_errors=True)
                         raise
-        context_snapshot: dict = {
-            'project_id': project_id,
-            'test_plan_id': plan_id,
-            'environment_id': environment_id,
-            'environment_fingerprint': fingerprint,
-            'engine': engine,
-            'workload_kind': str(safe_spec.get('workload_kind') or 'llm_sse'),
-            'test_config': {
-                'test_type': 'custom',
-                'concurrent_users': int(safe_spec.get('concurrency') or 1),
-                'duration_seconds': int(float(safe_spec.get('duration_seconds') or 0)),
-                'ramp_up_seconds': int(float(safe_spec.get('ramp_up_seconds') or 0)),
-            },
-        }
-        if validated_callback_url:
-            from app.services import notifications
-            cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
-            if callback_tag:
-                cb_entry['tag'] = str(callback_tag)
-            context_snapshot['callback'] = cb_entry
-        if sanitized_git:
-            context_snapshot['git'] = sanitized_git
-
-        execution = TestExecutionInfo(
-            id=execution_id,
-            project_id=project_id,
-            test_plan_id=plan_id,
-            status=TestExecutionStatus.PENDING,
-            jmx_path=str(snapshot),
-            source_jmx_path=str(snapshot),
-            source_sha256=hashlib.sha256(normalized_bytes).hexdigest(),
-            context_snapshot=context_snapshot,
-            report_dir=str(run_dir),
-            log_path=str(run_dir / f'{engine}.log'),
-        )
-        if self._closed:
-            raise RuntimeError('Execution lifecycle is shutting down')
-        from app.services import notifications
-        if validated_callback_url:
-            notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
-        else:
-            notifications.unregister_execution_callback(execution.id)
-        if runtime_headers:
-            self._runtime_headers[execution.id] = {str(k): str(v) for k, v in runtime_headers.items()}
-        if full_runtime_url:
-            self._runtime_target_urls[execution.id] = full_runtime_url
-        try:
-            await persist_execution(execution, create=True)
-        except BaseException:
-            self._runtime_headers.pop(execution.id, None)
-            self._runtime_target_urls.pop(execution.id, None)
             if validated_callback_url:
+                notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
+            else:
                 notifications.unregister_execution_callback(execution.id)
-            raise
+            if runtime_headers:
+                self._runtime_headers[execution.id] = {str(k): str(v) for k, v in runtime_headers.items()}
+            if full_runtime_url:
+                self._runtime_target_urls[execution.id] = full_runtime_url
+            try:
+                await persist_execution(execution, create=True)
+            except BaseException:
+                self._runtime_headers.pop(execution.id, None)
+                self._runtime_target_urls.pop(execution.id, None)
+                if validated_callback_url:
+                    notifications.unregister_execution_callback(execution.id)
+                if created_plan_id:
+                    other_refs = any(
+                        getattr(ex, 'test_plan_id', None) == created_plan_id and getattr(ex, 'id', None) != execution.id
+                        for ex in store.executions.values()
+                    )
+                    if not other_refs:
+                        try:
+                            await db_store.delete_test_plan(created_plan_id)
+                        except Exception:
+                            logger.warning('Failed to roll back native plan %s after persist error', created_plan_id)
+                        else:
+                            store.test_plans.pop(created_plan_id, None)
+                # Only remove run_dir if no registered plan still references a file inside it.
+                plan_refs_dir = any(
+                    getattr(p, 'jmx_path', '') and Path(p.jmx_path).resolve().parent == run_dir.resolve()
+                    for p in store.test_plans.values()
+                )
+                if not plan_refs_dir:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                raise
         if self._closed:
             self._runtime_headers.pop(execution.id, None)
             self._runtime_target_urls.pop(execution.id, None)
@@ -742,6 +803,7 @@ class ExecutionLifecycle:
         callback_tag: str | None = None,
         git_context: dict | None = None,
         confirm_production: bool = False,
+        purpose: dict | None = None,
         **kwargs,
     ) -> TestExecutionInfo:
         execution = await self.prepare_native_workload(
@@ -757,6 +819,7 @@ class ExecutionLifecycle:
             callback_tag=callback_tag,
             git_context=git_context,
             confirm_production=confirm_production,
+            purpose=purpose,
         )
         self.submit_prepared(execution, **kwargs)
         return execution
@@ -781,10 +844,13 @@ class ExecutionLifecycle:
         try:
             if before_execute:
                 await before_execute(execution)
+            engine_name_pre = str(((execution.context_snapshot or {}).get('engine') or 'jmeter')).strip().lower()
             if execution.status != TestExecutionStatus.CANCELLED:
-                # In line behind the runs already going, still "pending": the clock starts with JMeter.
-                # Before the machine check below, which the run ahead would otherwise fail.
-                await slot.enter_async_context(queued_slot())
+                # Native zero-Java engines use an independent slot pool so JVM JMeter runs do not block them.
+                if engine_name_pre != 'jmeter':
+                    await slot.enter_async_context(_native_queued_slot())
+                else:
+                    await slot.enter_async_context(queued_slot())
             if wait_for_resources and execution.status != TestExecutionStatus.CANCELLED:
                 refused = await get_scheduler().hold_until_ready()
                 if refused:
@@ -812,12 +878,17 @@ class ExecutionLifecycle:
                 elif is_native_engine and isinstance(workload_data, dict):
                     raw_target = str(self._runtime_target_urls.get(execution_id) or workload_data.get('target_url') or '')
                     host = _normalize_host(raw_target)
+                    staged_api_key_env = str(workload_data.get('api_key_env') or '').strip()
                     if not host:
                         policy_denial = 'Native workload target_url host could not be resolved'
                     elif _matches_patterns(host, evaluator.config.denied_hosts):
                         policy_denial = f"Target host '{host}' matches denied_hosts policy"
                     elif evaluator.config.allowed_hosts and not _matches_patterns(host, evaluator.config.allowed_hosts):
                         policy_denial = f"Target host '{host}' is not in allowed_hosts policy"
+                    elif staged_api_key_env and staged_api_key_env not in evaluator.config.allowed_api_key_envs:
+                        policy_denial = (
+                            f"Environment credential '{staged_api_key_env}' is not in policy allowed_api_key_envs"
+                        )
                 else:
                     try:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
@@ -1107,7 +1178,15 @@ class ExecutionLifecycle:
             return False
         executor = self._executors.get(execution_id)
         if executor is None and execution.status == TestExecutionStatus.RUNNING:
-            executor = get_executor()
+            eng_name = str(((execution.context_snapshot or {}).get('engine') or 'jmeter')).strip().lower()
+            if eng_name != 'jmeter':
+                from app.services.engines import get_engine
+                try:
+                    executor = get_engine(eng_name)
+                except ValueError:
+                    executor = None
+            else:
+                executor = get_executor()
         if _owns(executor, execution_id):
             stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
             if stopper is not None and not await stopper(execution_id):

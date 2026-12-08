@@ -143,7 +143,14 @@ class ReportParser:
                 b["elapsed_sum_ms"] += elapsed_ms
 
             tpot = _num(rec.get("tpot_ms"))
-            if tpot is None and out_tokens >= 2 and elapsed_ms is not None and ttft is not None and elapsed_ms >= ttft:
+            if (
+                tpot is None
+                and not interrupted
+                and out_tokens >= 2
+                and elapsed_ms is not None
+                and ttft is not None
+                and elapsed_ms >= ttft
+            ):
                 tpot = (elapsed_ms - ttft) / (out_tokens - 1)
             if tpot is not None and tpot >= 0 and (out_tokens >= 2 or rec.get("tpot_ms") is not None):
                 b["tpot_hist"][max(0, int(round(tpot * 10)))] += 1
@@ -240,6 +247,7 @@ class ReportParser:
             }
 
         overall = _new_bucket()
+        maintenance_overall = _new_bucket()
         by_label: dict[str, dict[str, Any]] = {}
         detected_kind: Optional[str] = None
         hasher = hashlib.sha256()
@@ -260,14 +268,21 @@ class ReportParser:
                     continue
                 if detected_kind is None and rec.get("kind") in ("llm_sse", "mcp"):
                     detected_kind = str(rec["kind"])
-                _record_bucket(overall, rec)
                 label = str(rec.get("label") or "").strip() or "Unnamed"
+                is_maintenance = label in _MCP_MAINTENANCE_LABELS or label.startswith("mcp-lifecycle:")
+                if is_maintenance:
+                    _record_bucket(maintenance_overall, rec)
+                else:
+                    _record_bucket(overall, rec)
                 if label not in by_label:
                     by_label[label] = _new_bucket()
                 _record_bucket(by_label[label], rec)
 
         if overall["total"] == 0 and overall["deadline_cutoffs"] == 0:
-            return None
+            if maintenance_overall["total"] > 0 or maintenance_overall["deadline_cutoffs"] > 0:
+                overall = maintenance_overall
+            else:
+                return None
 
         agg = _finalize_bucket(overall)
         per_label_summary: dict[str, dict[str, Any]] = {}
