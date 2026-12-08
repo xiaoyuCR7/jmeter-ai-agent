@@ -54,4 +54,5 @@ Use this skill when driving a self-hosted `jmeter-ai-agent` instance from an ext
   - When forming a new bottleneck or root-cause insight, call `propose_hypothesis(execution_id=..., category=..., statement=..., prediction=...)` — hypotheses are strictly stored as `untested` and automatically evaluated against comparable future runs.
   - Before running a verification test, call `list_hypotheses(project_id=..., status="untested")` to obtain the exact `hypothesis_id`, then pass it to `start_verification_run(hypothesis_id=...)`.
   - Use `list_experiences`, `get_memory_overview`, `decide_hypothesis`, and `save_experience` (under policy/approval guardrails) to keep team knowledge auditable and current.
+  - Use `list_approval_tickets`, `get_approval_ticket_status`, `list_executions`, `list_capacity_searches`, and `cancel_capacity_search` for headless operational visibility and capacity-search control.
 - `GoalRuntime` is strictly **read-only**: it runs `WatchdogAgent` against newly completed executions, deduplicates by execution watermark, resumes cleanly after process restarts, and emits signed `goal.alert` webhooks—it **never** auto-triggers load tests.

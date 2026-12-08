@@ -58,6 +58,7 @@ async def mcp_status():
         "transports": ["streamable-http", "sse"],
         "tools_count": len(mcp_server._tools),
         "resources_count": len(mcp_server._resources),
+        "resource_templates_count": len(mcp_server._resource_templates),
         "prompts_count": len(mcp_server._prompts),
         "tools": [
             {"name": t.name, "description": t.description, "risk": t.risk}
@@ -66,6 +67,10 @@ async def mcp_status():
         "resources": [
             {"uri": r.uri, "name": r.name, "description": r.description}
             for r in mcp_server._resources.values()
+        ],
+        "resource_templates": [
+            {"uriTemplate": rt.uriTemplate, "name": rt.name, "description": rt.description}
+            for rt in mcp_server._resource_templates.values()
         ],
         "prompts": [
             {"name": p.name, "description": p.description}
@@ -91,6 +96,9 @@ async def mcp_streamable_http(request: Request):
     version = request.headers.get("mcp-protocol-version")
     if version and version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise HTTPException(400, f"Unsupported MCP protocol version: {version}")
+    session_id = request.headers.get("mcp-session-id", "").strip()
+    if session_id and mcp_server.is_http_session_closed(session_id):
+        raise HTTPException(404, "MCP session has been terminated")
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
@@ -120,7 +128,16 @@ async def mcp_streamable_http(request: Request):
 @router.get("/mcp")
 async def mcp_streamable_http_stream():
     # No server-initiated messages: the spec lets servers decline the GET stream.
-    return Response(status_code=405, headers={"Allow": "POST"})
+    return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+
+@router.delete("/mcp")
+async def mcp_streamable_http_delete(request: Request):
+    """Terminate a Streamable HTTP session and cancel any in-flight requests for it."""
+    session_id = request.headers.get("mcp-session-id", "").strip()
+    if session_id:
+        await mcp_server.close_http_session(session_id)
+    return Response(status_code=204)
 
 
 @router.post("/mcp/messages")

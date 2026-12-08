@@ -7,13 +7,14 @@ from app.services.ai.agent.tools.goal import goal_tools
 from app.services.ai.agent.tools.jmeter import jmeter_tools
 from app.services.ai.agent.tools.jmx import jmx_tools
 from app.services.ai.agent.tools.memory import memory_tools
+from app.services.ai.agent.tools.operations import operations_tools
 from app.services.ai.agent.tools.project import project_tools
 from app.services.ai.agent.tools.resource import resource_tools
 
 
 def get_all_builtin_tools() -> list[Tool]:
     """Get all built-in tools as a flat list."""
-    return jmeter_tools + jmx_tools + project_tools + resource_tools + evidence_tools + benchmark_tools + goal_tools + memory_tools
+    return jmeter_tools + jmx_tools + project_tools + resource_tools + evidence_tools + benchmark_tools + goal_tools + memory_tools + operations_tools
 
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "evidence_tools",
     "goal_tools",
     "memory_tools",
+    "operations_tools",
 ]

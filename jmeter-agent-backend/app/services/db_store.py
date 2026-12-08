@@ -270,8 +270,20 @@ class DBStore:
             e = await s.get(ExecutionModel, exec_id)
             return self._exec_to_dict(e) if e else None
 
-    async def list_executions(self, project_id: str = None, offset: int = 0, limit: int = 50) -> dict:
-        conditions = _project_conditions(ExecutionModel.project_id, project_id)
+    async def list_executions(
+        self,
+        project_id: str = None,
+        offset: int = 0,
+        limit: int = 50,
+        *,
+        test_plan_id: str = None,
+        status: str = None,
+    ) -> dict:
+        conditions = list(_project_conditions(ExecutionModel.project_id, project_id))
+        if test_plan_id:
+            conditions.append(ExecutionModel.test_plan_id == test_plan_id)
+        if status:
+            conditions.append(ExecutionModel.status == status)
         async with await self._session() as s:
             stmt = select(ExecutionModel).where(*conditions).offset(offset).limit(limit).order_by(ExecutionModel.created_at.desc())
             result = await s.execute(stmt)

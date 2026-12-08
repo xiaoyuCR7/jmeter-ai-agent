@@ -46,6 +46,14 @@ import httpx
 
 from app.core.config import settings
 from app.core.time import utc_now_naive
+from app.services.http_safety import (
+    CLOUD_METADATA_IPS,
+    LOOPBACK_HOSTS,
+    _PinnedNetworkBackend,
+    _build_pinned_transport,
+    _ip_is_blocked,
+    sanitize_url,
+)
 from app.services.storage import store
 
 logger = logging.getLogger(__name__)
@@ -64,12 +72,6 @@ MAX_CALLBACK_URL_LEN = 2048
 MAX_EXECUTION_CALLBACKS = 2000
 # Windows drive paths and POSIX absolute paths, so receivers do not learn the host's layout.
 _LOCAL_PATH = re.compile(r'(?<!\w)[A-Za-z]:[\\/][^\s\'"<>|]*|(?<![\w.:/])/(?:[^\s/\'"<>|]+/)+[^\s/\'"<>|]*')
-LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
-CLOUD_METADATA_IPS = {
-    ipaddress.ip_address('169.254.169.254'),
-    ipaddress.ip_address('169.254.170.2'),
-    ipaddress.ip_address('fd00:ec2::254'),
-}
 
 _pending: set[asyncio.Task] = set()
 # In-memory map of execution_id -> (validated callback_url, project_id) so tokenized URLs are not persisted to DB/API.
@@ -105,26 +107,6 @@ def register_execution_callback(execution_id: str, callback_url: str, *, project
 def unregister_execution_callback(execution_id: str) -> None:
     """Remove any stale callback registration for an execution ID."""
     _execution_callbacks.pop(execution_id, None)
-
-
-def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
-    candidates = [ip_obj]
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        candidates.append(ip_obj.ipv4_mapped)
-    for candidate in candidates:
-        if candidate in CLOUD_METADATA_IPS:
-            return True
-        if not allow_private and (
-            candidate.is_private
-            or candidate.is_loopback
-            or candidate.is_link_local
-            or candidate.is_multicast
-            or candidate.is_reserved
-            or candidate.is_unspecified
-            or not candidate.is_global
-        ):
-            return True
-    return False
 
 
 def resolve_and_validate_callback_url(url: str, *, require_whitelist: bool = True) -> tuple[str, tuple[str, ...]]:
@@ -383,51 +365,6 @@ async def _post_bounded(client, url: str, body: bytes, headers: dict, *, max_byt
                 del chunks[max_bytes:]
                 break
         return response.status_code, bytes(chunks).decode('utf-8', errors='replace'), truncated
-
-
-class _PinnedNetworkBackend:
-    """Wrap an httpcore AsyncNetworkBackend so connect_tcp dials only a pre-validated IP.
-
-    The original hostname stays on the HTTP request and TLS ``server_hostname`` so Host
-    headers, TLS SNI, and certificate verification continue to validate the real hostname
-    while eliminating any second DNS lookup (defending against DNS rebinding).
-    """
-
-    def __init__(self, inner, expected_host: str, pinned_ips: tuple[str, ...]):
-        self._inner = inner
-        self._expected_host = expected_host.strip().lower().rstrip('.')
-        self._pinned_ips = pinned_ips
-
-    async def connect_tcp(self, host: str, port: int, timeout=None, local_address=None, **kwargs):
-        normalized = (host or '').strip().lower().rstrip('.')
-        if normalized != self._expected_host:
-            raise httpx.ConnectError(f'Unexpected callback host during connect: {host}')
-        last_error: Exception | None = None
-        for ip_str in self._pinned_ips:
-            try:
-                return await self._inner.connect_tcp(
-                    ip_str, port, timeout=timeout, local_address=local_address, **kwargs
-                )
-            except Exception as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
-        raise httpx.ConnectError('No validated callback IP addresses available')
-
-    def __getattr__(self, name: str):
-        return getattr(self._inner, name)
-
-
-def _build_pinned_transport(expected_host: str, pinned_ips: tuple[str, ...]) -> httpx.AsyncHTTPTransport:
-    transport = httpx.AsyncHTTPTransport()
-    pool = getattr(transport, '_pool', None)
-    backend = getattr(pool, '_network_backend', None) if pool is not None else None
-    if backend is None:
-        raise RuntimeError(
-            'SSRF DNS pinning unavailable: httpx AsyncHTTPTransport does not expose _pool._network_backend'
-        )
-    pool._network_backend = _PinnedNetworkBackend(backend, expected_host, pinned_ips)
-    return transport
 
 
 async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: str, validate_ssrf: bool = False):

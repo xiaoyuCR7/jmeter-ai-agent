@@ -439,6 +439,22 @@ class ConfirmationManager:
             rows = (await session.execute(stmt)).scalars().all()
             return [_serialize_ticket(row) for row in rows]
 
+    async def get_ticket(self, ticket_id: str) -> dict | None:
+        """Fetch a single approval ticket by ID, reconciling expiration if needed."""
+        if not ticket_id or not ticket_id.strip():
+            return None
+        from app.models.db import ApprovalTicketRow, get_session_factory
+        now = _utc_now_naive()
+        async with get_session_factory()() as session:
+            row = await session.get(ApprovalTicketRow, ticket_id.strip())
+            if row is None:
+                return None
+            if row.status in ("pending", "approved") and row.expires_at <= now:
+                row.status = "expired"
+                await session.commit()
+                await session.refresh(row)
+            return _serialize_ticket(row)
+
     async def cleanup_expired_tickets(self, *, older_than_days: int = 30) -> int:
         """Delete terminal/expired approval tickets older than ``older_than_days``."""
         from app.models.db import ApprovalTicketRow, get_session_factory
