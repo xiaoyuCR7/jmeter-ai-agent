@@ -258,6 +258,9 @@ async def test_retention_prunes_stream_metrics_and_orphan_dirs(tmp_path, monkeyp
     # Old orphan directory with no execution record
     orphan_dir = reports_dir / "orphan-run-dir"
     orphan_dir.mkdir()
+    (orphan_dir / ".jmeter_agent_run").write_text(
+        json.dumps({"owner": "jmeter-ai-agent", "execution_id": orphan_dir.name}), encoding="utf-8"
+    )
     (orphan_dir / "snapshot.jmx").write_text("x", encoding="utf-8")
     old_ts = (datetime.now() - timedelta(days=30)).timestamp()
     os.utime(orphan_dir, (old_ts, old_ts))
@@ -368,9 +371,19 @@ async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path
     (unrelated / "notes.txt").write_text("keep me", encoding="utf-8")
     os.utime(unrelated, (old_ts, old_ts))
 
-    # Owned orphan dir: include_jtl=False should only prune html/ and keep result.jtl
+    # Generic JMeter dir without .jmeter_agent_run provenance marker must never be pruned
+    generic_jmeter = reports_dir / "manual-jmeter-run"
+    generic_jmeter.mkdir()
+    (generic_jmeter / "result.jtl").write_text("h\n", encoding="utf-8")
+    (generic_jmeter / "jmeter.log").write_text("log", encoding="utf-8")
+    os.utime(generic_jmeter, (old_ts, old_ts))
+
+    # Owned orphan dir with valid provenance marker: include_jtl=False prunes html/ and keeps result.jtl
     owned_orphan = reports_dir / "orphan-owned"
     owned_orphan.mkdir()
+    (owned_orphan / ".jmeter_agent_run").write_text(
+        json.dumps({"owner": "jmeter-ai-agent", "execution_id": owned_orphan.name}), encoding="utf-8"
+    )
     (owned_orphan / "result.jtl").write_text("h\n", encoding="utf-8")
     html_dir = owned_orphan / "html"
     html_dir.mkdir()
@@ -384,6 +397,8 @@ async def test_retention_orphan_cleanup_ownership_and_include_jtl_guard(tmp_path
 
     res = await report_retention.prune(days=7, include_jtl=False)
     assert unrelated.exists()
+    assert generic_jmeter.exists()
+    assert (generic_jmeter / "result.jtl").exists()
     assert (owned_orphan / "result.jtl").exists()
     assert not html_dir.exists()
 

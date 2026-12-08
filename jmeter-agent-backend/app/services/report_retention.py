@@ -112,16 +112,6 @@ def _prune_run(execution, include_jtl: bool) -> int:
 
 RUN_PROVENANCE_FILE = '.jmeter_agent_run'
 # Strictly backend-unique run artifacts (never generic names like environment.json or html/index.html).
-_OWNED_RUN_ARTIFACTS = (
-    'result.jtl',
-    'stream_metrics.jsonl',
-    'jmeter.log',
-    'async_stream.log',
-    'snapshot.jmx',
-    'snapshot.workload.json',
-)
-
-
 def _paths_overlap(a: str, b: str) -> bool:
     try:
         pa = os.path.realpath(a)
@@ -139,22 +129,18 @@ def _has_valid_provenance_marker(run_dir: str) -> bool:
         import json
         with open(marker_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        return isinstance(data, dict) and data.get('owner') == 'jmeter-ai-agent'
+        if not isinstance(data, dict) or data.get('owner') != 'jmeter-ai-agent':
+            return False
+        return data.get('execution_id') == os.path.basename(os.path.normpath(run_dir))
     except Exception:
         return False
 
 
 def _is_owned_report_dir(run_dir: str) -> bool:
-    """Return True only when ``run_dir`` has positive backend provenance or engine-unique artifacts."""
+    """Return True only when ``run_dir`` carries a validated backend provenance marker."""
     if os.path.islink(run_dir) or not os.path.isdir(run_dir):
         return False
-    if _has_valid_provenance_marker(run_dir):
-        return True
-    for fname in _OWNED_RUN_ARTIFACTS:
-        candidate = os.path.join(run_dir, fname)
-        if not os.path.islink(candidate) and os.path.isfile(candidate):
-            return True
-    return False
+    return _has_valid_provenance_marker(run_dir)
 
 
 def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bool = False, reports_root: Optional[str] = None) -> tuple[int, int]:
