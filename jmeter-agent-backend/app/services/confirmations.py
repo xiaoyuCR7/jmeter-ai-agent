@@ -409,12 +409,11 @@ class ConfirmationManager:
         self,
         status: str | None = 'pending',
         *,
-        limit: int = 50,
+        limit: int | None = 50,
         offset: int = 0,
     ) -> list[dict]:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
-        capped_limit = max(1, min(int(limit or 50), 200))
         safe_offset = max(0, int(offset or 0))
         async with get_session_factory()() as session:
             # Expire stale pending AND approved tickets past expires_at before querying.
@@ -432,8 +431,9 @@ class ConfirmationManager:
                 select(ApprovalTicketRow)
                 .order_by(ApprovalTicketRow.created_at.desc())
                 .offset(safe_offset)
-                .limit(capped_limit)
             )
+            if limit is not None:
+                stmt = stmt.limit(max(1, min(int(limit), 200)))
             if status:
                 stmt = stmt.where(ApprovalTicketRow.status == status)
             rows = (await session.execute(stmt)).scalars().all()

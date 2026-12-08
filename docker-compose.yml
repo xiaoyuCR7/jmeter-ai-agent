@@ -29,7 +29,7 @@ services:
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:-}
       FEISHU_WEBHOOK_SECRET: ${FEISHU_WEBHOOK_SECRET:-}
-      IM_NOTIFY_EVENTS: ${IM_NOTIFY_EVENTS:-["test.completed","test.failed","test.cancelled","capacity.completed","capacity.failed","goal.alert"]}
+      IM_NOTIFY_EVENTS: ${IM_NOTIFY_EVENTS:-["test.completed","test.failed","test.cancelled","capacity.completed","capacity.failed","goal.alert","goal.recovered","approval.required","approval.decided"]}
     volumes:
       - jmeter_data:/app/data
       - jmeter_reports:/app/reports

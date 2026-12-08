@@ -181,7 +181,7 @@ async def get_execution_pr_comment(
     exec_project_id = (exe.project_id or '').strip()
     if exec_project_id:
         try:
-            all_pending = await confirmations.list_tickets(status="pending")
+            all_pending = await confirmations.list_tickets(status="pending", limit=None)
             for tk in all_pending:
                 args = tk.get("arguments") if isinstance(tk.get("arguments"), dict) else {}
                 tk_pid = str(args.get("project_id") or "").strip()

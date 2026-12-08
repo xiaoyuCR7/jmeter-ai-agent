@@ -307,14 +307,14 @@ def test_policy_xml_disabled_propagation_unknown_tg_and_non_http_sampler(tmp_pat
     unknown_tg2, non_http2 = policy._inspect_nonstandard_elements(jdbc_root)
     assert unknown_tg2 is False and non_http2 is True
 
-    # Capacity search cumulative duration exceeds max_duration_seconds (5 steps * 100s = 500s > 300s)
+    # Capacity search cumulative duration uses experiments.capacity_steps(10, 30, 1.5) -> [10, 15, 23, 30] (4 steps * 100s = 400s > 300s)
     dec = evaluator.evaluate(
         "start_capacity_search",
         {
             "target_url": "https://staging.example.com/api",
             "start_threads": 10,
-            "step_threads": 10,
-            "max_threads": 50,
+            "max_threads": 30,
+            "factor": 1.5,
             "step_duration_seconds": 100,
         },
     )
@@ -322,7 +322,7 @@ def test_policy_xml_disabled_propagation_unknown_tg_and_non_http_sampler(tmp_pat
     assert dec.matched_rule == "duration_exceed_budget"
 
 
-def test_policy_deny_windows_and_mtime_cache(tmp_path):
+def test_policy_deny_windows_and_mtime_cache(tmp_path, monkeypatch):
     now_utc = datetime(2026, 12, 7, 14, 30, tzinfo=timezone.utc)  # Monday 14:30 UTC
     assert policy._matches_deny_window(["Mon-Fri 09:00-18:00 UTC"], now_utc) == "Mon-Fri 09:00-18:00 UTC"
     assert policy._matches_deny_window(["Sat-Sun 09:00-18:00 UTC"], now_utc) is None
@@ -330,13 +330,15 @@ def test_policy_deny_windows_and_mtime_cache(tmp_path):
 
     policy_file = tmp_path / "policy.yaml"
     policy_file.write_text(
-        "allowed_hosts:\n  - staging.example.com\ndeny_windows:\n  - '00:00-23:59 UTC'\n",
+        "allowed_hosts:\n  - staging.example.com\ndeny_windows:\n  - 'Mon-Fri 09:00-18:00 UTC'\n",
         encoding="utf-8",
     )
     policy.clear_policy_cache()
     ev1 = policy.load_policy(str(policy_file))
     ev2 = policy.load_policy(str(policy_file))
     assert ev1 is ev2  # served from mtime_ns cache
+    orig_match = policy._matches_deny_window
+    monkeypatch.setattr(policy, "_matches_deny_window", lambda windows, _now=None: orig_match(windows, now_utc))
     dec = ev1.evaluate("run_test_plan", {"target_url": "https://staging.example.com"})
     assert dec.action == "deny" and dec.matched_rule == "deny_window"
 
@@ -432,6 +434,7 @@ async def test_goal_runtime_lease_outbox_recovered_and_lock_guard(monkeypatch):
     res2 = await rt.run_goal_once(gid, force=True)
     assert res2["run"]["summary"]["recovered"] is True
     assert [ev for ev, _ in emitted] == ["goal.alert", "goal.recovered"]
+    await rt.update_status(gid, "cancel")
 
 
 # ── 5. local_guard K8s/ALB /health Probe, X-Forwarded-Proto & local_access mtime Cache ──
