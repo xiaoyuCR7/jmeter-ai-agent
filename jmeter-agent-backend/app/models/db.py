@@ -232,6 +232,10 @@ ADDED_COLUMNS = {
     },
     "projects": {"environments_data": "JSON", "version": "INTEGER NOT NULL DEFAULT 1"},
     "test_plans": {"version": "INTEGER NOT NULL DEFAULT 1"},
+    "watch_goals": {
+        "lease_owner": "VARCHAR(128)",
+        "lease_until": "DATETIME",
+    },
 }
 
 
@@ -287,8 +291,8 @@ class ApprovalTicketRow(Base):
     project = Column(String(256), nullable=True)
     status = Column(String(32), nullable=False, default="pending", index=True)
     reason = Column(Text, nullable=True)
-    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
-    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
     decided_at = Column(DateTime, nullable=True)
 
 
@@ -313,6 +317,8 @@ class WatchGoalModel(Base):
     checkpoint_json = Column(JSON, nullable=False, default=dict)
     next_run_at = Column(DateTime, nullable=True, index=True)
     last_run_at = Column(DateTime, nullable=True)
+    lease_owner = Column(String(128), nullable=True)
+    lease_until = Column(DateTime, nullable=True, index=True)
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utc_now_naive)
     updated_at = Column(DateTime, nullable=False, default=utc_now_naive)

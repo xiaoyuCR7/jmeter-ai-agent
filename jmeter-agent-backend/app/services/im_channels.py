@@ -29,9 +29,12 @@ KNOWN_IM_EVENTS = frozenset(
         "capacity.failed",
         "capacity.cancelled",
         "goal.alert",
+        "goal.recovered",
         "goal.heartbeat",
         "goal.completed",
         "goal.failed",
+        "approval.required",
+        "approval.decided",
     }
 )
 
@@ -103,6 +106,14 @@ def compute_feishu_signature(timestamp: str, secret: str) -> str:
 
 def _status_meta(event: str, payload: dict[str, Any]) -> tuple[str, str, str]:
     """Return ``(badge, label, feishu_template_color)`` for an event payload."""
+    if event == "approval.required":
+        return "🔐 APPROVAL REQUIRED", "Manual Approval Needed", "orange"
+    if event == "approval.decided":
+        if str(payload.get("status") or "").lower() == "approved":
+            return "✅ APPROVED", "Approval Granted", "green"
+        return "⛔ REJECTED", "Approval Rejected", "red"
+    if event == "goal.recovered":
+        return "✅ RECOVERED", "Performance Recovered", "green"
     if event == "goal.alert":
         return "⚠️ ALERT", "Read-Only Watchdog Alert", "orange"
     if event in ("test.cancelled", "capacity.cancelled"):
@@ -120,6 +131,23 @@ def _status_meta(event: str, payload: dict[str, Any]) -> tuple[str, str, str]:
 def _extract_metrics_pairs(event: str, payload: dict[str, Any]) -> list[tuple[str, str]]:
     """Build compact key-value metric pairs shared by Slack and Feishu cards."""
     pairs: list[tuple[str, str]] = []
+    if event.startswith("approval."):
+        if payload.get("ticket_id"):
+            pairs.append(("Ticket ID", sanitize_im_text(payload["ticket_id"], limit=64)))
+        if payload.get("tool_name"):
+            pairs.append(("Tool", sanitize_im_text(payload["tool_name"], limit=80)))
+        if payload.get("status"):
+            pairs.append(("Status", sanitize_im_text(payload["status"], limit=40).upper()))
+        if payload.get("project"):
+            pairs.append(("Project", sanitize_im_text(payload["project"], limit=80)))
+        if payload.get("source"):
+            pairs.append(("Source", sanitize_im_text(payload["source"], limit=40)))
+        if payload.get("reason"):
+            pairs.append(("Reason", sanitize_im_text(payload["reason"], limit=160)))
+        if payload.get("expires_at"):
+            pairs.append(("Expires At", sanitize_im_text(payload["expires_at"], limit=40)))
+        return pairs
+
     if event.startswith("capacity."):
         pairs.append(("Status", sanitize_im_text(payload.get("status") or event, limit=40)))
         if payload.get("capacity_threads") is not None:
@@ -205,7 +233,12 @@ def _extract_suspect_commits(payload: dict[str, Any]) -> list[str]:
 
 def _card_title(event: str, payload: dict[str, Any], badge: str) -> str:
     plan_name = sanitize_im_text(
-        payload.get("test_plan_name") or payload.get("goal_name") or payload.get("project_id") or "jmeter-ai-agent",
+        payload.get("test_plan_name")
+        or payload.get("goal_name")
+        or payload.get("tool_name")
+        or payload.get("project_id")
+        or payload.get("project")
+        or "jmeter-ai-agent",
         limit=70,
     )
     return sanitize_im_text(f"{badge} | {event} — {plan_name}", limit=140)
@@ -221,6 +254,8 @@ def _footer_text(payload: dict[str, Any]) -> str:
         parts.append(f"goal={sanitize_im_text(payload['goal_id'], limit=40)}")
     if payload.get("search_id"):
         parts.append(f"search={sanitize_im_text(payload['search_id'], limit=40)}")
+    if payload.get("ticket_id"):
+        parts.append(f"ticket={sanitize_im_text(payload['ticket_id'], limit=40)}")
     if payload.get("delivery_id"):
         parts.append(f"delivery={sanitize_im_text(payload['delivery_id'], limit=32)}")
     return " | ".join(parts) or "jmeter-ai-agent"
@@ -274,6 +309,25 @@ class SlackWebhookAdapter:
                 for k, v in pairs[:10]
             ]
             blocks.append({"type": "section", "fields": fields})
+
+        if event == "approval.required":
+            tid = sanitize_im_text(payload.get("ticket_id") or "", limit=64)
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": (
+                            "_One-way read-only notification: decide this ticket via "
+                            f"`POST /api/v1/approvals/{tid}/decide` or the Read-Only Console._"
+                        ),
+                    },
+                }
+            )
+        elif event == "goal.recovered":
+            narrative = sanitize_im_text(payload.get("narrative") or "", limit=280)
+            rec_text = f"*Recovery Summary:* {narrative}" if narrative else "*Performance gate recovered to PASS.*"
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": rec_text}})
 
         if event == "goal.alert":
             narrative = sanitize_im_text(payload.get("narrative") or "", limit=280)
@@ -362,6 +416,23 @@ class FeishuWebhookAdapter:
         if pairs:
             md_lines = [f"**{k}**: {v}" for k, v in pairs[:10]]
             elements.append({"tag": "markdown", "content": "\n".join(md_lines)})
+
+        if event == "approval.required":
+            tid = sanitize_im_text(payload.get("ticket_id") or "", limit=64)
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": (
+                        "单向只读审批通知：请通过审批接口 "
+                        f"`POST /api/v1/approvals/{tid}/decide` 或只读控制台完成人工审批，"
+                        "IM 端不支持聊天直接触发压测。"
+                    ),
+                }
+            )
+        elif event == "goal.recovered":
+            narrative = sanitize_im_text(payload.get("narrative") or "", limit=280)
+            rec_text = f"**恢复摘要**: {narrative}" if narrative else "**性能门禁已恢复为 PASS。**"
+            elements.append({"tag": "markdown", "content": rec_text})
 
         if event == "goal.alert":
             narrative = sanitize_im_text(payload.get("narrative") or "", limit=280)

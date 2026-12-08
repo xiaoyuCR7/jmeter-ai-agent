@@ -19,7 +19,7 @@ import secrets
 import time
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.config import settings
 from app.services.policy import load_policy, resolve_active_environment_fingerprint, resolve_jmx_path
@@ -299,11 +299,12 @@ class ConfirmationManager:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
         ticket_id = secrets.token_hex(16)
+        redacted_details = _redact_value(details) if details is not None else None
         row = ApprovalTicketRow(
             ticket_id=ticket_id,
             tool_name=tool_name,
             arguments_json=json.dumps(_redact_arguments_for_storage(arguments), ensure_ascii=False, default=str),
-            details_json=json.dumps(details, ensure_ascii=False, default=str) if details is not None else None,
+            details_json=json.dumps(redacted_details, ensure_ascii=False, default=str) if redacted_details is not None else None,
             request_hash=compute_request_hash(tool_name, arguments, details),
             source=confirmation_source.get(),
             project=_project_of(arguments),
@@ -315,6 +316,12 @@ class ConfirmationManager:
         async with get_session_factory()() as session:
             session.add(row)
             await session.commit()
+            serialized = _serialize_ticket(row)
+        try:
+            from app.services import notifications
+            notifications.notify_approval_event('approval.required', serialized)
+        except Exception:
+            pass
         return ticket_id
 
     async def _consume_ticket(
@@ -398,22 +405,62 @@ class ConfirmationManager:
                 reason='Approval ticket was already consumed by a concurrent request',
             )
 
-    async def list_tickets(self, status: str | None = 'pending') -> list[dict]:
+    async def list_tickets(
+        self,
+        status: str | None = 'pending',
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict]:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
+        capped_limit = max(1, min(int(limit or 50), 200))
+        safe_offset = max(0, int(offset or 0))
         async with get_session_factory()() as session:
-            stmt = select(ApprovalTicketRow).order_by(ApprovalTicketRow.created_at.desc())
+            # Expire stale pending AND approved tickets past expires_at before querying.
+            await session.execute(
+                update(ApprovalTicketRow)
+                .where(
+                    ApprovalTicketRow.status.in_(('pending', 'approved')),
+                    ApprovalTicketRow.expires_at <= now,
+                )
+                .values(status='expired')
+            )
+            await session.commit()
+
+            stmt = (
+                select(ApprovalTicketRow)
+                .order_by(ApprovalTicketRow.created_at.desc())
+                .offset(safe_offset)
+                .limit(capped_limit)
+            )
             if status:
                 stmt = stmt.where(ApprovalTicketRow.status == status)
             rows = (await session.execute(stmt)).scalars().all()
-            result = []
-            for row in rows:
-                if row.status == 'pending' and row.expires_at <= now:
-                    row.status = 'expired'
-                    continue
-                result.append(_serialize_ticket(row))
+            return [_serialize_ticket(row) for row in rows]
+
+    async def cleanup_expired_tickets(self, *, older_than_days: int = 30) -> int:
+        """Delete terminal/expired approval tickets older than ``older_than_days``."""
+        from app.models.db import ApprovalTicketRow, get_session_factory
+        now = _utc_now_naive()
+        cutoff = now - timedelta(days=max(1, int(older_than_days)))
+        async with get_session_factory()() as session:
+            await session.execute(
+                update(ApprovalTicketRow)
+                .where(
+                    ApprovalTicketRow.status.in_(('pending', 'approved')),
+                    ApprovalTicketRow.expires_at <= now,
+                )
+                .values(status='expired')
+            )
+            res = await session.execute(
+                delete(ApprovalTicketRow).where(
+                    ApprovalTicketRow.status.in_(('expired', 'denied', 'consumed')),
+                    ApprovalTicketRow.expires_at <= cutoff,
+                )
+            )
             await session.commit()
-            return result
+            return int(res.rowcount or 0)
 
     async def decide_ticket(self, ticket_id: str, approved: bool) -> dict:
         from app.models.db import ApprovalTicketRow, get_session_factory
@@ -433,7 +480,13 @@ class ConfirmationManager:
             await session.commit()
             if result.rowcount == 1:
                 row = await session.get(ApprovalTicketRow, ticket_id)
-                return _serialize_ticket(row)
+                serialized = _serialize_ticket(row)
+                try:
+                    from app.services import notifications
+                    notifications.notify_approval_event('approval.decided', serialized)
+                except Exception:
+                    pass
+                return serialized
 
             row = await session.get(ApprovalTicketRow, ticket_id)
             if row is None:
