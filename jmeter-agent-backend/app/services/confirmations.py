@@ -11,6 +11,7 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import hmac
 import json
 import os
@@ -48,6 +49,7 @@ class ConfirmationOutcome:
     plan_sha256: str | None = None
     allow_scripts_without_approval: bool = False
     env_fingerprint: dict | None = None
+    expires_at: str | None = None
 
 
 def _utc_now_naive() -> datetime:
@@ -70,6 +72,45 @@ def resolve_plan_sha256(arguments: dict, details: dict | None = None) -> str | N
 
 
 _UNSET = object()
+_BUILTIN_TOOLS_CACHE: dict | None = None
+
+
+def _get_builtin_tool(tool_name: str):
+    global _BUILTIN_TOOLS_CACHE
+    if _BUILTIN_TOOLS_CACHE is None:
+        try:
+            from app.services.ai.agent.tools import get_all_builtin_tools
+            _BUILTIN_TOOLS_CACHE = {t.name: t for t in get_all_builtin_tools()}
+        except Exception:
+            return None
+    return _BUILTIN_TOOLS_CACHE.get(tool_name)
+
+
+def normalize_arguments_for_hash(tool_name: str, arguments: dict) -> dict:
+    """Normalize tool arguments by stripping approval_ticket_id and filling signature/schema defaults."""
+    if not isinstance(arguments, dict):
+        return arguments
+    normalized = {k: v for k, v in arguments.items() if k != 'approval_ticket_id'}
+    tool = _get_builtin_tool(tool_name)
+    if tool is None:
+        return normalized
+    try:
+        sig = inspect.signature(tool.handler)
+        for param_name, param in sig.parameters.items():
+            if param_name == 'approval_ticket_id':
+                continue
+            if param_name not in normalized and param.default is not inspect.Parameter.empty:
+                normalized[param_name] = copy.deepcopy(param.default)
+    except (TypeError, ValueError):
+        pass
+    props = (tool.parameters or {}).get('properties') if isinstance(tool.parameters, dict) else None
+    if isinstance(props, dict):
+        for prop_name, prop_schema in props.items():
+            if prop_name == 'approval_ticket_id':
+                continue
+            if prop_name not in normalized and isinstance(prop_schema, dict) and 'default' in prop_schema:
+                normalized[prop_name] = copy.deepcopy(prop_schema['default'])
+    return normalized
 
 
 def compute_request_hash(
@@ -81,16 +122,17 @@ def compute_request_hash(
     env_fingerprint: dict | None | object = _UNSET,
 ) -> str:
     """Canonical SHA-256 fingerprint binding an approval ticket to exact arguments, scripts, and JMX bytes."""
+    normalized_args = normalize_arguments_for_hash(tool_name, arguments)
     scripts = None
     if isinstance(details, dict):
         scripts = details.get('runs_scripts_on_this_machine') or details.get('scripts')
     if plan_sha256 is None:
-        plan_sha256 = resolve_plan_sha256(arguments, details)
+        plan_sha256 = resolve_plan_sha256(normalized_args, details)
     if env_fingerprint is _UNSET:
-        env_fingerprint = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
+        env_fingerprint = resolve_active_environment_fingerprint(normalized_args, details, tool_name=tool_name)
     payload = {
         'tool': tool_name,
-        'arguments': arguments,
+        'arguments': normalized_args,
         'scripts': scripts,
         'plan_sha256': plan_sha256,
         'environment': env_fingerprint,
@@ -274,7 +316,7 @@ class ConfirmationManager:
         if policy_decision.action == 'deny':
             return ConfirmationOutcome(status='denied', reason=policy_decision.reason)
 
-        ticket_id = await self._create_ticket(
+        ticket_id, expires_at = await self._create_ticket_with_expiry(
             tool_name=tool_name,
             arguments=arguments,
             details=details,
@@ -285,6 +327,7 @@ class ConfirmationManager:
             status='approval_required',
             ticket_id=ticket_id,
             reason=policy_decision.reason,
+            expires_at=expires_at,
         )
 
     async def _create_ticket(
@@ -296,6 +339,24 @@ class ConfirmationManager:
         reason: str,
         ttl_seconds: int,
     ) -> str:
+        ticket_id, _ = await self._create_ticket_with_expiry(
+            tool_name=tool_name,
+            arguments=arguments,
+            details=details,
+            reason=reason,
+            ttl_seconds=ttl_seconds,
+        )
+        return ticket_id
+
+    async def _create_ticket_with_expiry(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict,
+        details: dict | None,
+        reason: str,
+        ttl_seconds: int,
+    ) -> tuple[str, str | None]:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
         ticket_id = secrets.token_hex(16)
@@ -322,7 +383,7 @@ class ConfirmationManager:
             notifications.notify_approval_event('approval.required', serialized)
         except Exception:
             pass
-        return ticket_id
+        return ticket_id, serialized.get('expires_at')
 
     async def _consume_ticket(
         self,
