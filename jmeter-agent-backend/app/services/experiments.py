@@ -311,6 +311,9 @@ def _check_step_policy(
     schedule_start: Optional[int] = None,
     schedule_max: Optional[int] = None,
     schedule_factor: Optional[float] = None,
+    confirm_stop: bool = True,
+    refine_steps: int = 2,
+    executed_runs: int = 0,
 ) -> Optional[str]:
     """Re-evaluate policy.yaml before every capacity step when headless or policy mode is active."""
     if not (settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())):
@@ -322,6 +325,9 @@ def _check_step_policy(
         'start_threads': schedule_start if schedule_start is not None else step_threads,
         'max_threads': max(step_threads, schedule_max) if schedule_max is not None else step_threads,
         'threads': step_threads,
+        'confirm_stop': bool(confirm_stop),
+        'refine_steps': int(refine_steps),
+        'executed_runs': max(0, int(executed_runs)),
     }
     if schedule_factor is not None:
         eval_args['factor'] = schedule_factor
@@ -384,6 +390,9 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         schedule_start=start_threads,
         schedule_max=max_threads,
         schedule_factor=factor,
+        confirm_stop=confirm_stop,
+        refine_steps=refine_steps,
+        executed_runs=0,
     )
     if step0_violation:
         raise ValueError(step0_violation)
@@ -428,6 +437,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     """Run one load and fill the step with what it measured; False when stopped by policy or failed."""
     from app.services.evidence import load_generator_saturated
     pctx = policy_ctx or {}
+    executed_so_far = sum(1 for s in search.steps if s is not step and s.execution_id)
     policy_violation = _check_step_policy(
         plan,
         step.threads,
@@ -436,6 +446,9 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         schedule_start=pctx.get('schedule_start'),
         schedule_max=pctx.get('schedule_max'),
         schedule_factor=pctx.get('schedule_factor'),
+        confirm_stop=search.confirm_stop,
+        refine_steps=search.refine_steps,
+        executed_runs=executed_so_far,
     )
     if policy_violation:
         if prepared is not None:

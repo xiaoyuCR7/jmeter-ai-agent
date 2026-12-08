@@ -209,7 +209,7 @@ class GoalRuntime:
             )
             return existing is not None
 
-    async def _acquire_lease(self, goal_id: str, now: datetime) -> bool:
+    async def _acquire_lease(self, goal_id: str, now: datetime, lease_token: str) -> bool:
         lease_seconds = max(30, int(getattr(settings, "GOAL_LEASE_SECONDS", 300) or 300))
         lease_until = now + timedelta(seconds=lease_seconds)
         factory = get_session_factory()
@@ -219,15 +219,47 @@ class GoalRuntime:
                 .where(
                     WatchGoalModel.id == goal_id,
                     (WatchGoalModel.lease_until.is_(None))
-                    | (WatchGoalModel.lease_until <= now)
-                    | (WatchGoalModel.lease_owner == self._owner_id),
+                    | (WatchGoalModel.lease_until <= now),
                 )
-                .values(lease_owner=self._owner_id, lease_until=lease_until)
+                .values(lease_owner=lease_token, lease_until=lease_until)
             )
             await session.commit()
             return int(res.rowcount or 0) == 1
 
-    async def _release_lease(self, goal_id: str) -> None:
+    async def _renew_lease(self, goal_id: str, lease_token: str) -> bool:
+        now = utc_now_naive()
+        lease_seconds = max(30, int(getattr(settings, "GOAL_LEASE_SECONDS", 300) or 300))
+        lease_until = now + timedelta(seconds=lease_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            res = await session.execute(
+                update(WatchGoalModel)
+                .where(
+                    WatchGoalModel.id == goal_id,
+                    WatchGoalModel.lease_owner == lease_token,
+                )
+                .values(lease_until=lease_until)
+            )
+            await session.commit()
+            return int(res.rowcount or 0) == 1
+
+    async def _lease_heartbeat(self, goal_id: str, lease_token: str, stop_evt: asyncio.Event) -> None:
+        lease_seconds = max(30, int(getattr(settings, "GOAL_LEASE_SECONDS", 300) or 300))
+        interval = max(5.0, lease_seconds / 3.0)
+        while not stop_evt.is_set():
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                try:
+                    renewed = await self._renew_lease(goal_id, lease_token)
+                    if not renewed:
+                        logger.warning("Lost lease ownership during watch goal %s execution", goal_id)
+                        break
+                except Exception as exc:
+                    logger.warning("Failed to renew lease for watch goal %s: %s", goal_id, exc)
+
+    async def _release_lease(self, goal_id: str, lease_token: str) -> None:
         factory = get_session_factory()
         try:
             async with factory() as session:
@@ -235,7 +267,7 @@ class GoalRuntime:
                     update(WatchGoalModel)
                     .where(
                         WatchGoalModel.id == goal_id,
-                        WatchGoalModel.lease_owner == self._owner_id,
+                        WatchGoalModel.lease_owner == lease_token,
                     )
                     .values(lease_owner=None, lease_until=None)
                 )
@@ -614,19 +646,27 @@ class GoalRuntime:
         async with self._hold_lock(goal_id):
             factory = get_session_factory()
             now = utc_now_naive()
-            lease_acquired = await self._acquire_lease(goal_id, now)
+            lease_token = f"{self._owner_id}:{uuid.uuid4().hex[:8]}"
+            lease_acquired = await self._acquire_lease(goal_id, now, lease_token)
             if not lease_acquired:
                 async with factory() as session:
                     goal = await session.get(WatchGoalModel, goal_id)
                     if goal is None:
                         raise LookupError(f"Watch goal not found: {goal_id}")
                     return {"goal": serialize_goal(goal), "run": None, "skipped": True, "reason": "lease_held"}
+            hb_stop = asyncio.Event()
+            hb_task = asyncio.create_task(self._lease_heartbeat(goal_id, lease_token, hb_stop))
             try:
-                return await self._run_goal_once_leased(goal_id, now=now, force=force)
+                return await self._run_goal_once_leased(goal_id, now=now, lease_token=lease_token, force=force)
             finally:
-                await self._release_lease(goal_id)
+                hb_stop.set()
+                hb_task.cancel()
+                await asyncio.gather(hb_task, return_exceptions=True)
+                await self._release_lease(goal_id, lease_token)
 
-    async def _run_goal_once_leased(self, goal_id: str, *, now: datetime, force: bool = False) -> dict[str, Any]:
+    async def _run_goal_once_leased(
+        self, goal_id: str, *, now: datetime, lease_token: str, force: bool = False
+    ) -> dict[str, Any]:
             factory = get_session_factory()
             run_id = f"grun-{uuid.uuid4().hex[:12]}"
 
@@ -895,26 +935,39 @@ class GoalRuntime:
                     _store_pending_alerts(checkpoint, pending_list)
                     async with factory() as outbox_session:
                         outbox_goal = await outbox_session.get(WatchGoalModel, goal_id)
-                        if outbox_goal is not None:
-                            # Commit watermark + outbox alert + runs_completed accounting atomically so a
-                            # mid-delivery crash never loses cycle accounting or exceeds max_runs on restart.
-                            outbox_goal.runs_completed = int(outbox_goal.runs_completed or 0) + 1
-                            completed_runs = outbox_goal.runs_completed
-                            max_runs_limit = outbox_goal.max_runs
-                            outbox_goal.consecutive_failures = 0
-                            outbox_goal.last_error = None
-                            outbox_goal.checkpoint_json = dict(checkpoint)
-                            outbox_goal.last_run_at = finished
-                            outbox_goal.updated_at = finished
-                            if outbox_goal.max_runs is not None and outbox_goal.runs_completed >= int(outbox_goal.max_runs):
-                                if outbox_goal.status != "completed":
-                                    became_completed = True
-                                outbox_goal.status = "completed"
-                                outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
-                            elif outbox_goal.status == "active":
-                                outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
-                            await outbox_session.commit()
-                            cycle_accounted = True
+                        if outbox_goal is None or outbox_goal.lease_owner != lease_token:
+                            logger.warning("Aborting stale-owner alert outbox write for watch goal %s", goal_id)
+                            stale_log = await outbox_session.get(GoalRunLogModel, run_id)
+                            if stale_log is not None:
+                                stale_log.status = "interrupted"
+                                stale_log.error = "Lease ownership lost before alert outbox commit"
+                                stale_log.finished_at = finished
+                                await outbox_session.commit()
+                            return {
+                                "goal": serialize_goal(outbox_goal) if outbox_goal is not None else None,
+                                "run": None,
+                                "skipped": True,
+                                "reason": "lease_lost",
+                            }
+                        # Commit watermark + outbox alert + runs_completed accounting atomically so a
+                        # mid-delivery crash never loses cycle accounting or exceeds max_runs on restart.
+                        outbox_goal.runs_completed = int(outbox_goal.runs_completed or 0) + 1
+                        completed_runs = outbox_goal.runs_completed
+                        max_runs_limit = outbox_goal.max_runs
+                        outbox_goal.consecutive_failures = 0
+                        outbox_goal.last_error = None
+                        outbox_goal.checkpoint_json = dict(checkpoint)
+                        outbox_goal.last_run_at = finished
+                        outbox_goal.updated_at = finished
+                        if outbox_goal.max_runs is not None and outbox_goal.runs_completed >= int(outbox_goal.max_runs):
+                            if outbox_goal.status != "completed":
+                                became_completed = True
+                            outbox_goal.status = "completed"
+                            outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                        elif outbox_goal.status == "active":
+                            outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                        await outbox_session.commit()
+                        cycle_accounted = True
 
                     send_res = await notifications.send_goal_event(
                         "goal.alert",
@@ -968,6 +1021,19 @@ class GoalRuntime:
                 async with factory() as session:
                     goal = await session.get(WatchGoalModel, goal_id)
                     run_log = await session.get(GoalRunLogModel, run_id)
+                    if goal is None or goal.lease_owner != lease_token:
+                        logger.warning("Aborting stale-owner final commit for watch goal %s", goal_id)
+                        if run_log is not None:
+                            run_log.status = "interrupted"
+                            run_log.error = "Lease ownership lost before cycle commit"
+                            run_log.finished_at = finished
+                            await session.commit()
+                        return {
+                            "goal": serialize_goal(goal) if goal is not None else None,
+                            "run": None,
+                            "skipped": True,
+                            "reason": "lease_lost",
+                        }
                     if run_log is not None:
                         run_log.execution_id = latest_exec_id
                         run_log.status = run_status
@@ -1055,7 +1121,7 @@ class GoalRuntime:
                         run_log.status = "failed"
                         run_log.error = safe_err
                         run_log.finished_at = finished
-                    if goal is not None:
+                    if goal is not None and goal.lease_owner == lease_token:
                         goal.last_error = safe_err
                         goal.last_run_at = finished
                         goal.updated_at = finished
@@ -1149,6 +1215,7 @@ class GoalRuntime:
                 .where(
                     (WatchGoalModel.lease_until <= now)
                     | (WatchGoalModel.lease_owner == self._owner_id)
+                    | (WatchGoalModel.lease_owner.like(f"{self._owner_id}:%"))
                 )
                 .values(lease_owner=None, lease_until=None)
             )
