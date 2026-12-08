@@ -7,6 +7,7 @@ load step by step and stops at the first step that fails a requirement, errors t
 gaining throughput; it runs that step again before believing it, then tries the loads in between. The gate turns a run's evidence into pass, fail or error for a CI job.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -35,14 +36,21 @@ def _prepare_native_spec_and_headers(
     threads: Optional[int] = None,
     *,
     approved_by_ticket: bool = False,
+    expected_sha256: Optional[str] = None,
 ) -> tuple[dict, dict[str, str]]:
     """Load a native workload JSON spec, validate concurrency & credential/destination policy, and re-inject api_key_env."""
     from app.services.ai.agent.tools.benchmark import _API_KEY_ENV_PREFIX
     from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
     from app.services.policy import _matches_patterns, _normalize_host, load_policy
 
-    with open(plan.jmx_path, 'r', encoding='utf-8') as f:
-        spec = json.load(f)
+    with open(plan.jmx_path, 'rb') as f:
+        raw_bytes = f.read()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 and actual_sha256 != expected_sha256:
+        raise ValueError(
+            'Native workload specification changed after approval; re-approval is required.'
+        )
+    spec = json.loads(raw_bytes.decode('utf-8'))
     if not isinstance(spec, dict):
         raise ValueError('Native workload specification must be a JSON object')
     effective_concurrency = int(threads) if (threads is not None and threads >= 1) else int(spec.get('concurrency') or 1)
@@ -131,6 +139,7 @@ async def start_verification(
             plan,
             int(threads) if threads else None,
             approved_by_ticket=bool(via_ticket),
+            expected_sha256=approved_sha256,
         )
         return await execution_lifecycle.submit_native_workload(
             spec,
@@ -305,12 +314,10 @@ _running: dict[str, asyncio.Task] = {}
 
 
 async def requirement_verdict(execution) -> Optional[str]:
-    from app.services import requirements
+    from app.services import requirements as requirement_service
     try:
-        stored = await requirements.get_requirements(execution.project_id)
-        if not stored or not stored.items:
-            return 'none'
-        return requirements.evaluate(stored, execution.summary).overall
+        stored = await requirement_service.get_requirements(execution.project_id)
+        return requirement_service.evaluate_run(stored, execution.summary, execution.jmx_path).verdict
     except Exception as error:
         logger.warning('Requirements not evaluated for %s: %s', execution.id, error)
         return None
@@ -415,11 +422,15 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
                             callback_tag=str(callback_tag) if callback_tag else None,
                             steps=[CapacityStep(threads=n) for n in steps])
     if _is_native_plan(plan):
+        if via_ticket and not approved_sha256:
+            with open(plan.jmx_path, 'rb') as _f:
+                approved_sha256 = hashlib.sha256(_f.read()).hexdigest()
         spec0, hdrs0 = await asyncio.to_thread(
             _prepare_native_spec_and_headers,
             plan,
             steps[0],
             approved_by_ticket=bool(via_ticket),
+            expected_sha256=approved_sha256,
         )
         first = await execution_lifecycle.prepare_native_workload(
             spec0,
@@ -493,6 +504,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
                 plan,
                 step.threads,
                 approved_by_ticket=step_via_ticket,
+                expected_sha256=approvals.get('approved_sha256'),
             )
             prepared = await execution_lifecycle.prepare_native_workload(
                 spec_n,
