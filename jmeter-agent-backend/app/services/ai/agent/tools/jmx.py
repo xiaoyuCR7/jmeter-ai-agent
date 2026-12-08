@@ -152,11 +152,50 @@ async def create_jmx(
     }
 
 
-async def parse_jmx_tree(jmx_path: str) -> dict:
-    """Parse a JMX file and return its tree structure.
+def _prune_jmx_tree(node, *, max_depth: int, max_nodes: int) -> tuple[dict | list, int, bool]:
+    state = {"count": 0, "truncated": False}
+
+    def _walk(item, depth: int):
+        if isinstance(item, list):
+            out = []
+            for child in item:
+                if state["count"] >= max_nodes:
+                    state["truncated"] = True
+                    break
+                out.append(_walk(child, depth))
+            return out
+        if isinstance(item, dict):
+            state["count"] += 1
+            copied = {k: v for k, v in item.items() if k != "children"}
+            children = item.get("children")
+            if isinstance(children, list):
+                if depth >= max_depth:
+                    if children:
+                        state["truncated"] = True
+                        copied["children_omitted"] = len(children)
+                    copied["children"] = []
+                else:
+                    pruned_children = []
+                    for child in children:
+                        if state["count"] >= max_nodes:
+                            state["truncated"] = True
+                            break
+                        pruned_children.append(_walk(child, depth + 1))
+                    copied["children"] = pruned_children
+            return copied
+        return item
+
+    pruned = _walk(node, 0)
+    return pruned, state["count"], state["truncated"]
+
+
+async def parse_jmx_tree(jmx_path: str, max_depth: int = 6, max_nodes: int = 200) -> dict:
+    """Parse a JMX file and return its tree structure (bounded by max_depth and max_nodes).
 
     Args:
         jmx_path: Path to the .jmx file.
+        max_depth: Maximum tree depth to return (default 6).
+        max_nodes: Maximum total nodes to return (default 200).
     """
     try:
         from app.core.config import safe_path
@@ -168,17 +207,22 @@ async def parse_jmx_tree(jmx_path: str) -> dict:
         return {"error": f"JMX file not found: {jmx_path}"}
 
     try:
-        tree = strip_source(parse_jmx(jmx_path))
-        return {"tree": tree}
+        raw_tree = strip_source(parse_jmx(jmx_path))
+        depth_cap = max(1, min(int(max_depth or 6), 32))
+        nodes_cap = max(1, min(int(max_nodes or 200), 2000))
+        tree, node_count, truncated = _prune_jmx_tree(raw_tree, max_depth=depth_cap, max_nodes=nodes_cap)
+        return {"tree": tree, "node_count": node_count, "truncated": truncated}
     except Exception as e:
         return {"error": str(e)}
 
 
-async def get_jmx_content(jmx_path: str) -> dict:
-    """Read the raw XML content of a JMX file.
+async def get_jmx_content(jmx_path: str, offset: int = 0, limit: int = 20000) -> dict:
+    """Read the raw XML content of a JMX file (with pagination to protect LLM context).
 
     Args:
         jmx_path: Path to the .jmx file.
+        offset: Character offset to start reading from (default 0).
+        limit: Maximum characters to return (default 20000, max 100000).
     """
     try:
         from app.core.config import safe_path
@@ -192,10 +236,18 @@ async def get_jmx_content(jmx_path: str) -> dict:
     with open(jmx_path, "r", encoding="utf-8") as f:
         content = f.read()
 
+    start = max(0, int(offset or 0))
+    cap = max(1, min(int(limit or 20000), 100000))
+    chunk = content[start:start + cap]
+    truncated = (start + len(chunk)) < len(content)
     return {
         "jmx_path": jmx_path,
-        "content": content,
-        "size_bytes": len(content),
+        "content": chunk,
+        "offset": start,
+        "limit": cap,
+        "total_chars": len(content),
+        "truncated": truncated,
+        "size_bytes": len(content.encode("utf-8")),
     }
 
 
@@ -650,6 +702,8 @@ jmx_tools = [
             "type": "object",
             "properties": {
                 "jmx_path": {"type": "string", "description": "Path to the .jmx file"},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 32, "default": 6},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
             },
             "required": ["jmx_path"],
         },
@@ -657,11 +711,13 @@ jmx_tools = [
     ),
     Tool(
         name="get_jmx_content",
-        description="Read the raw XML content of a JMX file.",
+        description="Read the raw XML content of a JMX file with character offset/limit pagination.",
         parameters={
             "type": "object",
             "properties": {
                 "jmx_path": {"type": "string", "description": "Path to the .jmx file"},
+                "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Start character offset"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 20000, "description": "Max characters to return"},
             },
             "required": ["jmx_path"],
         },
