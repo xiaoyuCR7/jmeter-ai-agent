@@ -495,3 +495,112 @@ def test_console_pr_p4_project_filter_experiences_and_zero_xss():
     assert "needs_review" in js
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "localStorage", "sessionStorage", "document.cookie"):
         assert forbidden not in js
+
+
+def test_capacity_search_duration_accounts_for_confirm_and_refine(tmp_path):
+    """Cumulative capacity search duration includes confirm_stop and refine_steps runs."""
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        """
+max_threads: 100
+max_duration_seconds: 250
+allowed_hosts:
+  - "staging.example.com"
+auto_approve_tools:
+  - start_capacity_search
+""".strip(),
+        encoding="utf-8",
+    )
+    from app.services.policy import load_policy
+    evaluator = load_policy(str(policy_file))
+    # 2 ramp steps (10 -> 15 at factor=1.5) * 100s = 200s <= 250s when confirm_stop=False, refine_steps=0
+    dec_bare = evaluator.evaluate(
+        "start_capacity_search",
+        {
+            "start_threads": 10,
+            "max_threads": 15,
+            "factor": 1.5,
+            "duration_seconds": 100,
+            "confirm_stop": False,
+            "refine_steps": 0,
+            "target_url": "https://staging.example.com/api",
+        },
+    )
+    assert dec_bare.action == "auto_approve"
+
+    # With confirm_stop=True (+1 run => 300s > 250s), must require_approval
+    dec_confirm = evaluator.evaluate(
+        "start_capacity_search",
+        {
+            "start_threads": 10,
+            "max_threads": 15,
+            "factor": 1.5,
+            "duration_seconds": 100,
+            "confirm_stop": True,
+            "refine_steps": 0,
+            "target_url": "https://staging.example.com/api",
+        },
+    )
+    assert dec_confirm.action == "require_approval"
+    assert dec_confirm.matched_rule == "duration_exceed_budget"
+
+
+@pytest.mark.asyncio
+async def test_goal_runtime_fences_stale_lease_owner_before_commit(monkeypatch):
+    """If another worker takes the lease during investigate(), stale owner aborts without committing or alerting."""
+    from types import SimpleNamespace
+    from sqlalchemy import update
+    from app.models.db import WatchGoalModel, get_session_factory
+    from app.services.goal_runtime import GoalRuntime
+    from app.services.ai.agents.watchdog_agent import WatchdogAgent
+    from app.services import notifications
+
+    rt = GoalRuntime()
+    goal = await rt.create_goal(
+        project_id="proj-fence",
+        name="fence-test",
+        goal_type="watch_project",
+        interval_seconds=60,
+        max_runs=1,
+    )
+    gid = goal["id"]
+
+    async def _fake_latest(self, project_id, test_plan_id):
+        return "exec-fence-1"
+
+    sent_events = []
+
+    async def _fake_send(event, payload, **kwargs):
+        sent_events.append((event, payload))
+        return {"attempted": 1, "delivered": True, "failed_destinations": []}
+
+    async def _steal_lease_and_investigate(self, execution_id, **kwargs):
+        factory = get_session_factory()
+        async with factory() as session:
+            await session.execute(
+                update(WatchGoalModel)
+                .where(WatchGoalModel.id == gid)
+                .values(lease_owner="other-worker:deadbeef")
+            )
+            await session.commit()
+        return SimpleNamespace(
+            gate_status="fail",
+            gate_reasons=["regression"],
+            summary_metrics={},
+            regression_findings=[{"kind": "p95", "metric": "p95", "label": "api"}],
+            suspect_commits=[],
+            recommended_verification=None,
+            narrative="regressed",
+        )
+
+    monkeypatch.setattr(GoalRuntime, "_find_latest_completed_execution_id", _fake_latest)
+    monkeypatch.setattr(WatchdogAgent, "investigate", _steal_lease_and_investigate)
+    monkeypatch.setattr(notifications, "send_goal_event", _fake_send)
+
+    res = await rt.run_goal_once(gid, force=True)
+    assert res["skipped"] is True
+    assert res["reason"] == "lease_lost"
+    assert sent_events == []
+    after = await rt.get_goal(gid)
+    assert after["runs_completed"] == 0
+    await rt.update_status(gid, "cancel")

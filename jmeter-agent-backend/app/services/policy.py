@@ -657,7 +657,16 @@ def _inspect_plan_context(
     # Re-inspect the scaled JMX when available so total effective threads include all groups.
     scaled_threads: int | None = None
     if tool_name == "start_capacity_search":
-        scaled_threads = _extract_int(arguments, ("start_threads", "step_threads", "max_threads", "threads"))
+        cand_threads = [
+            v for v in (
+                _extract_int(arguments, ("threads",)),
+                _extract_int(arguments, ("max_threads",)),
+                _extract_int(arguments, ("start_threads",)),
+                _extract_int(arguments, ("step_threads",)),
+            )
+            if v is not None and v > 0
+        ]
+        scaled_threads = max(cand_threads) if cand_threads else None
         start_t = _extract_int(arguments, ("start_threads",)) or (scaled_threads or 10)
         max_t = _extract_int(arguments, ("max_threads",)) or max(start_t, scaled_threads or start_t)
         per_step_dur = (
@@ -683,7 +692,16 @@ def _inspect_plan_context(
             else:
                 num_steps = 1 if max_t <= start_t else (math.floor((max_t - start_t) / step_t) + 1)
         if num_steps > 0:
-            cumulative_duration = int(num_steps) * int(per_step_dur)
+            raw_confirm = arguments.get("confirm_stop", True)
+            confirm_runs = 1 if bool(raw_confirm) else 0
+            raw_refine = arguments.get("refine_steps", 2)
+            if isinstance(raw_refine, bool) or not isinstance(raw_refine, int) or raw_refine < 0:
+                refine_runs = 2
+            else:
+                refine_runs = raw_refine
+            executed_runs = _extract_int(arguments, ("executed_runs",)) or 0
+            planned_total_runs = max(int(num_steps) + confirm_runs + refine_runs, executed_runs + 1)
+            cumulative_duration = int(planned_total_runs) * int(per_step_dur)
             ctx.duration_seconds = max(ctx.duration_seconds or 0, cumulative_duration)
     elif tool_name == "start_verification_run" and isinstance(details, dict):
         scaled_threads = _extract_int(details, ("threads",))
