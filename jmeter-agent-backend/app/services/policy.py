@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fnmatch
+import ipaddress
 import json
 import logging
 import math
@@ -78,10 +79,25 @@ class _PlanContext:
     has_non_http_sampler: bool = False
 
 
+def _try_parse_ipv6(text: str) -> str | None:
+    try:
+        ip_obj = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        return str(ip_obj).lower()
+    return None
+
+
 def _normalize_host(raw: str) -> str | None:
     text = raw.strip()
     if not text or "${" in text:
         return None
+    # Preserve bare IPv6 literals before urlsplit, which would otherwise misparse colons as ports.
+    if "://" not in text and "/" not in text:
+        bare_v6 = _try_parse_ipv6(text)
+        if bare_v6 is not None:
+            return bare_v6
     candidate = text if "://" in text else f"//{text}"
     try:
         parsed = urlsplit(candidate)
@@ -90,6 +106,9 @@ def _normalize_host(raw: str) -> str | None:
     if not parsed.hostname:
         return None
     host = parsed.hostname.lower().rstrip(".")
+    v6 = _try_parse_ipv6(host)
+    if v6 is not None:
+        return v6
     return host or None
 
 
@@ -813,11 +832,23 @@ def _normalize_pattern(pattern: str) -> str:
         pat = pat.split("://", 1)[1]
     pat = pat.split("/", 1)[0].strip()
     if pat.startswith("[") and "]" in pat:
-        pat = pat[1:pat.index("]")]
-    elif pat.count(":") == 1:
-        head, tail = pat.rsplit(":", 1)
-        if tail.isdigit() or tail == "*":
-            pat = head
+        close_idx = pat.index("]")
+        inner = pat[1:close_idx]
+        rest = pat[close_idx + 1:]
+        v6 = _try_parse_ipv6(inner)
+        if v6 is not None and (
+            not rest
+            or (rest.startswith(":") and (rest[1:].isdigit() or rest[1:] == "*"))
+        ):
+            return v6
+    else:
+        bare_v6 = _try_parse_ipv6(pat)
+        if bare_v6 is not None:
+            return bare_v6
+        if pat.count(":") == 1:
+            head, tail = pat.rsplit(":", 1)
+            if tail.isdigit() or tail == "*":
+                pat = head
     return pat.strip().lower().rstrip(".")
 
 
