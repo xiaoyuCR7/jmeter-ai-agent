@@ -53,7 +53,8 @@ logger = logging.getLogger(__name__)
 FINISHED_EVENTS = {'completed': 'test.completed', 'failed': 'test.failed', 'cancelled': 'test.cancelled'}
 CAPACITY_EVENTS = {'finished': 'capacity.completed', 'failed': 'capacity.failed', 'cancelled': 'capacity.cancelled'}
 CALLBACK_EXECUTION_EVENTS = {'test.completed', 'test.failed', 'test.cancelled', 'analysis.completed'}
-GOAL_EVENTS = {'goal.alert', 'goal.heartbeat', 'goal.completed', 'goal.failed'}
+GOAL_EVENTS = {'goal.alert', 'goal.recovered', 'goal.heartbeat', 'goal.completed', 'goal.failed'}
+APPROVAL_EVENTS = {'approval.required', 'approval.decided'}
 # Seconds to wait before each retry; network errors, 408, 429 and 5xx are retried.
 RETRY_DELAYS = (1.0, 5.0, 15.0)
 
@@ -681,6 +682,80 @@ async def send_goal_event(
         'succeeded_destinations': succeeded_destinations,
         'failed_destinations': failed_destinations,
     }
+
+
+def build_approval_payload(event: str, ticket: dict) -> dict:
+    """Build a sanitized one-way notification payload for an approval ticket event."""
+    return {
+        'event': event,
+        'delivery_id': uuid.uuid4().hex,
+        'timestamp': utc_now_naive().isoformat(),
+        'ticket_id': ticket.get('ticket_id'),
+        'tool_name': ticket.get('tool_name'),
+        'project': ticket.get('project'),
+        'source': ticket.get('source'),
+        'status': ticket.get('status'),
+        'reason': safe_error(ticket.get('reason') or '') if ticket.get('reason') else '',
+        'created_at': ticket.get('created_at'),
+        'expires_at': ticket.get('expires_at'),
+        'decided_at': ticket.get('decided_at'),
+    }
+
+
+async def send_approval_event(event: str, ticket: dict) -> dict:
+    """Deliver a one-way approval.required / approval.decided notification to webhook + IM adapters."""
+    from app.services.im_channels import get_configured_adapters, is_im_event_enabled
+
+    if event not in APPROVAL_EVENTS:
+        raise ValueError(f'Unsupported approval event: {event}')
+    targets: list[tuple[str, bool]] = []
+    if settings.WEBHOOK_URL:
+        targets.append((settings.WEBHOOK_URL, False))
+    im_adapters = get_configured_adapters() if is_im_event_enabled(event) else []
+    total_attempted = len(targets) + len(im_adapters)
+    payload = build_approval_payload(event, ticket)
+    subject_id = str(payload.get('ticket_id') or 'ticket')
+    if total_attempted == 0:
+        return {'delivered': False, 'attempted': 0, 'succeeded': 0, 'delivery_id': payload['delivery_id']}
+
+    succeeded = 0
+    for url, validate_ssrf in targets:
+        try:
+            ok = await _deliver_payload(url, event, payload, subject_id=subject_id, validate_ssrf=validate_ssrf)
+            if ok:
+                succeeded += 1
+        except Exception as err:
+            logger.error('Approval webhook %s for %s to %s failed unexpectedly: %s', event, subject_id, _host(url), type(err).__name__)
+    for adapter in im_adapters:
+        try:
+            ok = await _deliver_im_adapter(adapter, event, payload, subject_id=subject_id)
+            if ok:
+                succeeded += 1
+        except Exception as err:
+            logger.error('Approval IM %s notification %s for %s failed unexpectedly: %s', adapter.name, event, subject_id, type(err).__name__)
+    return {
+        'delivered': succeeded == total_attempted and total_attempted > 0,
+        'attempted': total_attempted,
+        'succeeded': succeeded,
+        'delivery_id': payload['delivery_id'],
+    }
+
+
+def notify_approval_event(event: str, ticket: dict) -> None:
+    """Schedule a background one-way notification for approval.required / approval.decided."""
+    from app.services.im_channels import get_configured_adapters, is_im_event_enabled
+
+    if event not in APPROVAL_EVENTS:
+        return
+    has_webhook = bool(settings.WEBHOOK_URL)
+    has_im = bool(is_im_event_enabled(event) and get_configured_adapters())
+    if not has_webhook and not has_im:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _schedule(send_approval_event(event, dict(ticket)))
 
 
 def notify_capacity_finished(search, *, callback_url: Optional[str] = None) -> None:

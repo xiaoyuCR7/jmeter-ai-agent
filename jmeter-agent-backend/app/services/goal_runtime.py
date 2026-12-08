@@ -11,11 +11,12 @@ Hard architectural invariant:
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 import hashlib
 import json
 import logging
+import os
 from typing import Any, Optional
 from urllib.parse import urlsplit
 import uuid
@@ -160,14 +161,119 @@ class GoalRuntime:
         self._task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._locks: dict[str, asyncio.Lock] = {}
+        self._lock_refs: dict[str, int] = {}
         self._admission_lock = asyncio.Lock()
+        self._owner_id = f"grt-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+    def _prune_locks(self) -> None:
+        if len(self._locks) <= 256:
+            return
+        idle = [gid for gid, lk in self._locks.items() if self._lock_refs.get(gid, 0) == 0 and not lk.locked()]
+        for gid in idle[: max(0, len(self._locks) - 128)]:
+            self._locks.pop(gid, None)
+            self._lock_refs.pop(gid, None)
+
+    def _drop_lock_if_idle(self, goal_id: str) -> None:
+        lk = self._locks.get(goal_id)
+        if lk is not None and self._lock_refs.get(goal_id, 0) == 0 and not lk.locked():
+            self._locks.pop(goal_id, None)
+            self._lock_refs.pop(goal_id, None)
 
     def _lock_for(self, goal_id: str) -> asyncio.Lock:
         lock = self._locks.get(goal_id)
         if lock is None:
+            self._prune_locks()
             lock = asyncio.Lock()
             self._locks[goal_id] = lock
         return lock
+
+    @asynccontextmanager
+    async def _hold_lock(self, goal_id: str):
+        lock = self._lock_for(goal_id)
+        self._lock_refs[goal_id] = self._lock_refs.get(goal_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._lock_refs.get(goal_id, 1) - 1
+            if remaining <= 0:
+                self._lock_refs.pop(goal_id, None)
+            else:
+                self._lock_refs[goal_id] = remaining
+
+    async def _goal_exists(self, goal_id: str) -> bool:
+        factory = get_session_factory()
+        async with factory() as session:
+            existing = await session.scalar(
+                select(WatchGoalModel.id).where(WatchGoalModel.id == goal_id)
+            )
+            return existing is not None
+
+    async def _acquire_lease(self, goal_id: str, now: datetime, lease_token: str) -> bool:
+        lease_seconds = max(30, int(getattr(settings, "GOAL_LEASE_SECONDS", 300) or 300))
+        lease_until = now + timedelta(seconds=lease_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            res = await session.execute(
+                update(WatchGoalModel)
+                .where(
+                    WatchGoalModel.id == goal_id,
+                    (WatchGoalModel.lease_until.is_(None))
+                    | (WatchGoalModel.lease_until <= now),
+                )
+                .values(lease_owner=lease_token, lease_until=lease_until)
+            )
+            await session.commit()
+            return int(res.rowcount or 0) == 1
+
+    async def _renew_lease(self, goal_id: str, lease_token: str) -> bool:
+        now = utc_now_naive()
+        lease_seconds = max(30, int(getattr(settings, "GOAL_LEASE_SECONDS", 300) or 300))
+        lease_until = now + timedelta(seconds=lease_seconds)
+        factory = get_session_factory()
+        async with factory() as session:
+            res = await session.execute(
+                update(WatchGoalModel)
+                .where(
+                    WatchGoalModel.id == goal_id,
+                    WatchGoalModel.lease_owner == lease_token,
+                )
+                .values(lease_until=lease_until)
+            )
+            await session.commit()
+            return int(res.rowcount or 0) == 1
+
+    async def _lease_heartbeat(self, goal_id: str, lease_token: str, stop_evt: asyncio.Event) -> None:
+        lease_seconds = max(30, int(getattr(settings, "GOAL_LEASE_SECONDS", 300) or 300))
+        interval = max(5.0, lease_seconds / 3.0)
+        while not stop_evt.is_set():
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                try:
+                    renewed = await self._renew_lease(goal_id, lease_token)
+                    if not renewed:
+                        logger.warning("Lost lease ownership during watch goal %s execution", goal_id)
+                        break
+                except Exception as exc:
+                    logger.warning("Failed to renew lease for watch goal %s: %s", goal_id, exc)
+
+    async def _release_lease(self, goal_id: str, lease_token: str) -> None:
+        factory = get_session_factory()
+        try:
+            async with factory() as session:
+                await session.execute(
+                    update(WatchGoalModel)
+                    .where(
+                        WatchGoalModel.id == goal_id,
+                        WatchGoalModel.lease_owner == lease_token,
+                    )
+                    .values(lease_owner=None, lease_until=None)
+                )
+                await session.commit()
+        except Exception as exc:
+            logger.warning("Failed to release lease for watch goal %s: %s", goal_id, exc)
 
     @staticmethod
     async def _prune_old_run_logs(session, goal_id: str, keep: int = 200) -> None:
@@ -330,7 +436,10 @@ class GoalRuntime:
         if act not in ("pause", "resume", "cancel"):
             raise ValueError("action must be one of: pause, resume, cancel")
 
-        async with self._lock_for(goal_id), AsyncExitStack() as stack:
+        if goal_id not in self._locks and not await self._goal_exists(goal_id):
+            raise LookupError(f"Watch goal not found: {goal_id}")
+
+        async with self._hold_lock(goal_id), AsyncExitStack() as stack:
             if act == "resume":
                 await stack.enter_async_context(self._admission_lock)
             factory = get_session_factory()
@@ -363,7 +472,10 @@ class GoalRuntime:
                 row.updated_at = now
                 await session.commit()
                 await session.refresh(row)
-                return serialize_goal(row)
+                serialized = serialize_goal(row)
+        if act == "cancel":
+            self._drop_lock_if_idle(goal_id)
+        return serialized
 
     async def _find_latest_completed_execution_id(
         self,
@@ -529,9 +641,33 @@ class GoalRuntime:
     async def run_goal_once(self, goal_id: str, *, force: bool = False) -> dict[str, Any]:
         """Execute one strictly read-only watch cycle for ``goal_id``."""
         validate_id(goal_id)
-        async with self._lock_for(goal_id):
+        if goal_id not in self._locks and not await self._goal_exists(goal_id):
+            raise LookupError(f"Watch goal not found: {goal_id}")
+        async with self._hold_lock(goal_id):
             factory = get_session_factory()
             now = utc_now_naive()
+            lease_token = f"{self._owner_id}:{uuid.uuid4().hex[:8]}"
+            lease_acquired = await self._acquire_lease(goal_id, now, lease_token)
+            if not lease_acquired:
+                async with factory() as session:
+                    goal = await session.get(WatchGoalModel, goal_id)
+                    if goal is None:
+                        raise LookupError(f"Watch goal not found: {goal_id}")
+                    return {"goal": serialize_goal(goal), "run": None, "skipped": True, "reason": "lease_held"}
+            hb_stop = asyncio.Event()
+            hb_task = asyncio.create_task(self._lease_heartbeat(goal_id, lease_token, hb_stop))
+            try:
+                return await self._run_goal_once_leased(goal_id, now=now, lease_token=lease_token, force=force)
+            finally:
+                hb_stop.set()
+                hb_task.cancel()
+                await asyncio.gather(hb_task, return_exceptions=True)
+                await self._release_lease(goal_id, lease_token)
+
+    async def _run_goal_once_leased(
+        self, goal_id: str, *, now: datetime, lease_token: str, force: bool = False
+    ) -> dict[str, Any]:
+            factory = get_session_factory()
             run_id = f"grun-{uuid.uuid4().hex[:12]}"
 
             async with factory() as session:
@@ -713,10 +849,12 @@ class GoalRuntime:
                 )
                 finished = utc_now_naive()
 
+                prev_gate_status = checkpoint.get("last_gate_status")
                 checkpoint["last_seen_execution_id"] = latest_exec_id
                 checkpoint["last_gate_status"] = report.gate_status
 
                 is_regression = report.gate_status in ("fail", "error")
+                became_recovered = prev_gate_status in ("fail", "error") and report.gate_status == "pass"
                 regression_fp: Optional[str] = None
                 if is_regression:
                     fp_items = sorted(
@@ -758,6 +896,10 @@ class GoalRuntime:
 
                 alert_delivered = False
                 alert_pending = False
+                cycle_accounted = False
+                became_completed = False
+                completed_runs = 0
+                max_runs_limit: Optional[int] = None
                 if should_alert:
                     alert_payload = {
                         "goal_id": goal_id,
@@ -774,6 +916,59 @@ class GoalRuntime:
                         "narrative": notifications._clip(report.narrative or "", notifications.CONCLUSION_LIMIT),
                     }
                     delivery_id = uuid.uuid4().hex
+                    alert_seq = int(checkpoint.get("alert_seq") or 0) + 1
+                    checkpoint["alert_seq"] = alert_seq
+
+                    # Outbox pattern: persist the delivery_id + payload in SQLite BEFORE external delivery
+                    # so a crash mid-delivery retries with the exact same delivery_id (idempotent receivers).
+                    outbox_entry = {
+                        "execution_id": latest_exec_id,
+                        "gate_status": report.gate_status,
+                        "delivery_id": delivery_id,
+                        "failed_destinations": [],
+                        "fingerprint": regression_fp,
+                        "alert_seq": alert_seq,
+                        "payload": alert_payload,
+                    }
+                    pending_list = _extract_pending_alerts(checkpoint)
+                    pending_list.append(outbox_entry)
+                    _store_pending_alerts(checkpoint, pending_list)
+                    async with factory() as outbox_session:
+                        outbox_goal = await outbox_session.get(WatchGoalModel, goal_id)
+                        if outbox_goal is None or outbox_goal.lease_owner != lease_token:
+                            logger.warning("Aborting stale-owner alert outbox write for watch goal %s", goal_id)
+                            stale_log = await outbox_session.get(GoalRunLogModel, run_id)
+                            if stale_log is not None:
+                                stale_log.status = "interrupted"
+                                stale_log.error = "Lease ownership lost before alert outbox commit"
+                                stale_log.finished_at = finished
+                                await outbox_session.commit()
+                            return {
+                                "goal": serialize_goal(outbox_goal) if outbox_goal is not None else None,
+                                "run": None,
+                                "skipped": True,
+                                "reason": "lease_lost",
+                            }
+                        # Commit watermark + outbox alert + runs_completed accounting atomically so a
+                        # mid-delivery crash never loses cycle accounting or exceeds max_runs on restart.
+                        outbox_goal.runs_completed = int(outbox_goal.runs_completed or 0) + 1
+                        completed_runs = outbox_goal.runs_completed
+                        max_runs_limit = outbox_goal.max_runs
+                        outbox_goal.consecutive_failures = 0
+                        outbox_goal.last_error = None
+                        outbox_goal.checkpoint_json = dict(checkpoint)
+                        outbox_goal.last_run_at = finished
+                        outbox_goal.updated_at = finished
+                        if outbox_goal.max_runs is not None and outbox_goal.runs_completed >= int(outbox_goal.max_runs):
+                            if outbox_goal.status != "completed":
+                                became_completed = True
+                            outbox_goal.status = "completed"
+                            outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                        elif outbox_goal.status == "active":
+                            outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                        await outbox_session.commit()
+                        cycle_accounted = True
+
                     send_res = await notifications.send_goal_event(
                         "goal.alert",
                         alert_payload,
@@ -785,9 +980,10 @@ class GoalRuntime:
                     failed_dests = _failed_destinations_from_result(send_res)
                     alert_delivered = attempted > 0 and len(failed_dests) == 0
 
-                    alert_seq = int(checkpoint.get("alert_seq") or 0) + 1
-                    checkpoint["alert_seq"] = alert_seq
+                    current_pending = _extract_pending_alerts(checkpoint)
                     if alert_delivered or attempted == 0:
+                        current_pending = [item for item in current_pending if item.get("delivery_id") != delivery_id]
+                        _store_pending_alerts(checkpoint, current_pending)
                         checkpoint["last_alerted_execution_id"] = latest_exec_id
                         checkpoint["last_alert_at"] = finished.isoformat()
                         checkpoint["last_alert_seq"] = alert_seq
@@ -795,19 +991,15 @@ class GoalRuntime:
                             checkpoint["last_alert_fingerprint"] = regression_fp
                     else:
                         alert_pending = True
-                        pending_list = _extract_pending_alerts(checkpoint)
-                        pending_list.append(
-                            {
-                                "execution_id": latest_exec_id,
-                                "gate_status": report.gate_status,
-                                "delivery_id": send_res.get("delivery_id") or delivery_id,
-                                "failed_destinations": failed_dests,
-                                "fingerprint": regression_fp,
-                                "alert_seq": alert_seq,
-                                "payload": alert_payload,
-                            }
-                        )
-                        _store_pending_alerts(checkpoint, pending_list)
+                        resolved_did = send_res.get("delivery_id") or delivery_id
+                        updated_pending = []
+                        for item in current_pending:
+                            if item.get("delivery_id") == delivery_id:
+                                item = dict(item)
+                                item["delivery_id"] = resolved_did
+                                item["failed_destinations"] = failed_dests
+                            updated_pending.append(item)
+                        _store_pending_alerts(checkpoint, updated_pending)
 
                 has_any_pending = bool(_extract_pending_alerts(checkpoint))
                 if should_alert:
@@ -823,14 +1015,25 @@ class GoalRuntime:
                     "alert_delivered": alert_delivered,
                     "alert_pending": alert_pending,
                     "cooldown_suppressed": bool(is_regression and not should_alert),
+                    "recovered": became_recovered,
                 }
 
-                became_completed = False
-                completed_runs = 0
-                max_runs_limit: Optional[int] = None
                 async with factory() as session:
                     goal = await session.get(WatchGoalModel, goal_id)
                     run_log = await session.get(GoalRunLogModel, run_id)
+                    if goal is None or goal.lease_owner != lease_token:
+                        logger.warning("Aborting stale-owner final commit for watch goal %s", goal_id)
+                        if run_log is not None:
+                            run_log.status = "interrupted"
+                            run_log.error = "Lease ownership lost before cycle commit"
+                            run_log.finished_at = finished
+                            await session.commit()
+                        return {
+                            "goal": serialize_goal(goal) if goal is not None else None,
+                            "run": None,
+                            "skipped": True,
+                            "reason": "lease_lost",
+                        }
                     if run_log is not None:
                         run_log.execution_id = latest_exec_id
                         run_log.status = run_status
@@ -838,8 +1041,9 @@ class GoalRuntime:
                         run_log.summary_json = run_summary
                         run_log.finished_at = finished
                     if goal is not None:
-                        goal.runs_completed = int(goal.runs_completed or 0) + 1
-                        completed_runs = goal.runs_completed
+                        if not cycle_accounted:
+                            goal.runs_completed = int(goal.runs_completed or 0) + 1
+                        completed_runs = int(goal.runs_completed or 0)
                         max_runs_limit = goal.max_runs
                         goal.consecutive_failures = 0
                         goal.last_error = None
@@ -864,6 +1068,24 @@ class GoalRuntime:
                         await session.refresh(run_log)
                     serialized_goal = serialize_goal(goal) if goal is not None else None
                     serialized_run = serialize_run_log(run_log) if run_log is not None else None
+
+                if became_recovered:
+                    await notifications.send_goal_event(
+                        "goal.recovered",
+                        {
+                            "goal_id": goal_id,
+                            "goal_name": goal_name,
+                            "project_id": goal_project_id,
+                            "test_plan_id": goal_plan_id,
+                            "execution_id": latest_exec_id,
+                            "previous_gate_status": prev_gate_status,
+                            "gate_status": report.gate_status,
+                            "summary_metrics": dict(report.summary_metrics or {}),
+                            "narrative": notifications._clip(report.narrative or "", notifications.CONCLUSION_LIMIT),
+                        },
+                        callback_url=goal_callback,
+                        subject_id=goal_id,
+                    )
 
                 if became_completed:
                     await notifications.send_goal_event(
@@ -899,7 +1121,7 @@ class GoalRuntime:
                         run_log.status = "failed"
                         run_log.error = safe_err
                         run_log.finished_at = finished
-                    if goal is not None:
+                    if goal is not None and goal.lease_owner == lease_token:
                         goal.last_error = safe_err
                         goal.last_run_at = finished
                         goal.updated_at = finished
@@ -988,6 +1210,15 @@ class GoalRuntime:
                     goal.next_run_at = now
                     goal.updated_at = now
 
+            await session.execute(
+                update(WatchGoalModel)
+                .where(
+                    (WatchGoalModel.lease_until <= now)
+                    | (WatchGoalModel.lease_owner == self._owner_id)
+                    | (WatchGoalModel.lease_owner.like(f"{self._owner_id}:%"))
+                )
+                .values(lease_owner=None, lease_until=None)
+            )
             await session.commit()
             if interrupted_count:
                 logger.info(
@@ -1020,16 +1251,24 @@ class GoalRuntime:
                 if row.status == "active" or bool(_extract_pending_alerts(dict(row.checkpoint_json or {})))
             ]
 
-        processed = 0
-        for gid in due_ids:
-            try:
-                await self.run_goal_once(gid, force=False)
-                processed += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:
-                logger.warning("GoalRuntime tick skipped %s: %s", gid, notifications.safe_error(str(err)))
-        return processed
+        if not due_ids:
+            return 0
+        max_conc = max(1, int(getattr(settings, "GOAL_MAX_CONCURRENCY", 4) or 4))
+        sem = asyncio.Semaphore(max_conc)
+
+        async def _run_one(gid: str) -> int:
+            async with sem:
+                try:
+                    await self.run_goal_once(gid, force=False)
+                    return 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    logger.warning("GoalRuntime tick skipped %s: %s", gid, notifications.safe_error(str(err)))
+                    return 0
+
+        results = await asyncio.gather(*(_run_one(gid) for gid in due_ids))
+        return sum(results)
 
     async def _loop(self) -> None:
         stop_event = self._stop_event

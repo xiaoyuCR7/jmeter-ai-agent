@@ -43,8 +43,10 @@ class ApprovalTicketOut(BaseModel):
 @router.get("")
 async def list_approval_tickets(
     status: Annotated[Literal["pending", "approved", "denied", "consumed", "expired"] | None, Query()] = "pending",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ApprovalTicketOut]:
-    rows = await confirmations.list_tickets(status=status)
+    rows = await confirmations.list_tickets(status=status, limit=limit, offset=offset)
     return [ApprovalTicketOut.model_validate(row) for row in rows]
 
 

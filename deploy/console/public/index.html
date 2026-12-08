@@ -13,6 +13,10 @@
         <span class="subtitle">Read-Only Evidence &amp; Approval Console · 只读证据与审批台</span>
       </div>
       <div class="token-bar">
+        <label class="sr-only" for="projectFilterSelect">Project Filter</label>
+        <select id="projectFilterSelect" aria-label="Filter by project">
+          <option value="">All Projects</option>
+        </select>
         <label class="sr-only" for="mcpTokenInput">Read-Only MCP API Token</label>
         <input
           id="mcpTokenInput"
@@ -87,6 +91,17 @@
             <span id="goalsCount" class="pill">0</span>
           </div>
           <div id="goalsList" class="card-list"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="expHeading">
+          <div class="panel-head">
+            <h2 id="expHeading">Team Experiences &amp; 90-Day Review · 团队经验库</h2>
+            <div>
+              <span id="expReviewBadge" class="pill warn hidden">0 needs review</span>
+              <span id="expCount" class="pill">0</span>
+            </div>
+          </div>
+          <div id="expList" class="card-list"></div>
         </section>
       </div>
     </main>

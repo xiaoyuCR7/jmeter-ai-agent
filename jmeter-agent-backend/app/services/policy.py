@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import fnmatch
 import logging
+import math
 import os
 from pathlib import Path
-from typing import Any, Literal
+import re
+from typing import Any, Iterator, Literal
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
@@ -34,6 +37,18 @@ class PolicyConfig(BaseModel):
     allowed_api_key_envs: list[str] = Field(default_factory=list)
     require_script_approval: bool = True
     ticket_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
+    deny_windows: list[str] = Field(default_factory=list)
+
+    @field_validator("deny_windows")
+    @classmethod
+    def _validate_deny_windows(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("deny_windows entries must be non-empty strings")
+            _parse_deny_window(item.strip())
+            cleaned.append(item.strip())
+        return cleaned
 
     @field_validator("auto_approve_tools", mode="before")
     @classmethod
@@ -58,6 +73,8 @@ class _PlanContext:
     # Hosts named in the plan file before the active environment rewrites them.
     source_hosts: list[str] = field(default_factory=list)
     distributed_engine_count: int = 0
+    has_unknown_thread_group: bool = False
+    has_non_http_sampler: bool = False
 
 
 def _normalize_host(raw: str) -> str | None:
@@ -150,12 +167,169 @@ def _prop_text(element: ET.Element, name: str) -> str:
     return ""
 
 
+_WEEKDAY_MAP = {
+    "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
+}
+_DENY_WINDOW_RE = re.compile(
+    r"^(?:(?P<days>[A-Za-z,\-]+)\s+)?"
+    r"(?P<sh>\d{2}):(?P<sm>\d{2})-(?P<eh>\d{2}):(?P<em>\d{2})"
+    r"(?:\s+(?P<tz>UTC|Z|[+-]\d{2}:\d{2}))?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_deny_window(spec: str) -> tuple[set[int] | None, int, int, timezone]:
+    """Parse a deny_window string like ``09:00-18:00`` or ``Mon-Fri 09:00-18:00 +08:00``."""
+    match = _DENY_WINDOW_RE.match(spec.strip())
+    if not match:
+        raise ValueError(
+            f"Invalid deny_window '{spec}': expected '[Days ]HH:MM-HH:MM[ UTC|+HH:MM]'"
+        )
+    days_raw = match.group("days")
+    days: set[int] | None = None
+    if days_raw:
+        days = set()
+        for part in days_raw.split(","):
+            part = part.strip().lower()
+            if "-" in part:
+                start_d, end_d = part.split("-", 1)
+                if start_d not in _WEEKDAY_MAP or end_d not in _WEEKDAY_MAP:
+                    raise ValueError(f"Invalid weekday range '{part}' in deny_window '{spec}'")
+                s_idx, e_idx = _WEEKDAY_MAP[start_d], _WEEKDAY_MAP[end_d]
+                idx = s_idx
+                while True:
+                    days.add(idx)
+                    if idx == e_idx:
+                        break
+                    idx = (idx + 1) % 7
+            else:
+                if part not in _WEEKDAY_MAP:
+                    raise ValueError(f"Invalid weekday '{part}' in deny_window '{spec}'")
+                days.add(_WEEKDAY_MAP[part])
+
+    sh, sm = int(match.group("sh")), int(match.group("sm"))
+    eh, em = int(match.group("eh")), int(match.group("em"))
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        raise ValueError(f"Invalid time bounds in deny_window '{spec}'")
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if start_min == end_min:
+        raise ValueError(f"Empty deny_window '{spec}': start and end times are equal")
+
+    tz_raw = (match.group("tz") or "UTC").strip().upper()
+    if tz_raw in ("UTC", "Z"):
+        tz = timezone.utc
+    else:
+        sign = 1 if tz_raw[0] == "+" else -1
+        tz_h, tz_m = int(tz_raw[1:3]), int(tz_raw[4:6])
+        if tz_h > 14 or tz_m > 59:
+            raise ValueError(f"Invalid timezone offset '{tz_raw}' in deny_window '{spec}'")
+        tz = timezone(timedelta(minutes=sign * (tz_h * 60 + tz_m)))
+    return days, start_min, end_min, tz
+
+
+def _matches_deny_window(windows: list[str], now_utc: datetime | None = None) -> str | None:
+    """Return the first deny_window specification matching ``now_utc``, or None."""
+    if not windows:
+        return None
+    current_utc = now_utc or datetime.now(timezone.utc)
+    if current_utc.tzinfo is None:
+        current_utc = current_utc.replace(tzinfo=timezone.utc)
+    for spec in windows:
+        days, start_min, end_min, tz = _parse_deny_window(spec)
+        local_dt = current_utc.astimezone(tz)
+        minute_of_day = local_dt.hour * 60 + local_dt.minute
+        weekday = local_dt.weekday()
+        if start_min < end_min:
+            in_time = start_min <= minute_of_day < end_min
+            in_day = days is None or weekday in days
+            if in_time and in_day:
+                return spec
+        else:
+            # Overnight wrap-around window (e.g., 22:00-06:00).
+            if minute_of_day >= start_min:
+                if days is None or weekday in days:
+                    return spec
+            elif minute_of_day < end_min:
+                prev_day = (weekday - 1) % 7
+                if days is None or prev_day in days:
+                    return spec
+    return None
+
+
+_STANDARD_THREAD_GROUPS = frozenset({"ThreadGroup", "SetupThreadGroup", "PostThreadGroup"})
+_HTTP_SAMPLER_TAGS = frozenset({"HTTPSamplerProxy", "HTTPSampler", "HTTPSampler2", "AjpSampler"})
+_KNOWN_NON_HTTP_SAMPLERS = frozenset(
+    {
+        "JDBCSampler",
+        "TCPSampler",
+        "FTPSampler",
+        "JMSSampler",
+        "SMTPSampler",
+        "LDAPSampler",
+        "LDAPExtSampler",
+        "JavaSampler",
+        "JUnitSampler",
+        "SystemSampler",
+        "MailReaderSampler",
+        "BoltSampler",
+        "GraphQLHTTPSampler",
+    }
+)
+
+
+def _local_tag(tag: str) -> str:
+    """Strip XML namespace prefix and package prefix for element classification."""
+    if "}" in tag:
+        tag = tag.rsplit("}", 1)[-1]
+    return tag.rsplit(".", 1)[-1]
+
+
+def _iter_enabled_elements(element: ET.Element) -> Iterator[ET.Element]:
+    """Yield enabled XML elements, propagating ``enabled="false"`` to descendants AND JMeter sibling ``<hashTree>``."""
+    if (element.get("enabled") or "").strip().lower() == "false":
+        return
+    yield element
+    children = list(element)
+    idx = 0
+    while idx < len(children):
+        child = children[idx]
+        if (child.get("enabled") or "").strip().lower() == "false":
+            # In JMX XML, a disabled test element's children live in its immediately following <hashTree> sibling.
+            if idx + 1 < len(children) and _local_tag(children[idx + 1].tag) == "hashTree":
+                idx += 2
+            else:
+                idx += 1
+            continue
+        yield from _iter_enabled_elements(child)
+        idx += 1
+
+
+def _inspect_nonstandard_elements(root: ET.Element) -> tuple[bool, bool]:
+    """Return ``(has_unknown_thread_group, has_non_http_sampler)`` across enabled JMX elements."""
+    has_unknown_tg = False
+    has_non_http = False
+    for element in _iter_enabled_elements(root):
+        short = _local_tag(element.tag)
+        low = short.lower()
+        if low.endswith("threadgroup") and short not in _STANDARD_THREAD_GROUPS:
+            has_unknown_tg = True
+        if short in _KNOWN_NON_HTTP_SAMPLERS:
+            has_non_http = True
+        elif low.endswith("sampler") and short not in _HTTP_SAMPLER_TAGS:
+            # Exclude non-network helpers like TestAction / DebugSampler / DummySampler?
+            # Fail-closed on any non-HTTP sampler (including WebSocket/gRPC/MQTT/JDBC/TCP plugins).
+            if short not in ("DebugSampler", "DummySampler"):
+                has_non_http = True
+        elif "websocket" in low and "sampler" in low:
+            has_non_http = True
+    return has_unknown_tg, has_non_http
+
+
 def _extract_jmx_hosts(root: ET.Element) -> tuple[list[str], bool]:
     hosts: list[str] = []
     unresolved = False
-    for element in root.iter():
-        if element.get("enabled") == "false":
-            continue
+    for element in _iter_enabled_elements(root):
         domain = _prop_text(element, "HTTPSampler.domain")
         if domain:
             normalized = _normalize_host(domain)
@@ -181,8 +355,8 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
     has_unbounded_duration = False
     enabled_groups = 0
 
-    for group in root.iter("ThreadGroup"):
-        if group.get("enabled") == "false":
+    for group in _iter_enabled_elements(root):
+        if _local_tag(group.tag) != "ThreadGroup":
             continue
         enabled_groups += 1
         threads_text = _prop_text(group, "ThreadGroup.num_threads")
@@ -412,6 +586,15 @@ def _inspect_plan_context(
                 if jmx_unresolved_host:
                     ctx.has_unresolved_host = True
 
+                unknown_tg, non_http_sampler = _inspect_nonstandard_elements(root)
+                if unknown_tg:
+                    ctx.has_unknown_thread_group = True
+                    ctx.has_unresolved_threads = True
+                    ctx.has_unbounded_duration = True
+                if non_http_sampler:
+                    ctx.has_non_http_sampler = True
+                    ctx.has_unresolved_host = True
+
                 xml_threads, unresolved_threads, max_sched, unbounded_dur, enabled_groups = _inspect_thread_groups(root)
                 if unresolved_threads:
                     ctx.has_unresolved_threads = True
@@ -474,7 +657,52 @@ def _inspect_plan_context(
     # Re-inspect the scaled JMX when available so total effective threads include all groups.
     scaled_threads: int | None = None
     if tool_name == "start_capacity_search":
-        scaled_threads = _extract_int(arguments, ("start_threads", "step_threads", "max_threads", "threads"))
+        cand_threads = [
+            v for v in (
+                _extract_int(arguments, ("threads",)),
+                _extract_int(arguments, ("max_threads",)),
+                _extract_int(arguments, ("start_threads",)),
+                _extract_int(arguments, ("step_threads",)),
+            )
+            if v is not None and v > 0
+        ]
+        scaled_threads = max(cand_threads) if cand_threads else None
+        start_t = _extract_int(arguments, ("start_threads",)) or (scaled_threads or 10)
+        max_t = _extract_int(arguments, ("max_threads",)) or max(start_t, scaled_threads or start_t)
+        per_step_dur = (
+            _extract_int(arguments, ("step_duration_seconds", "hold_seconds", "duration_seconds", "duration"))
+            or ctx.duration_seconds
+            or 60
+        )
+        raw_factor = arguments.get("factor")
+        raw_step_threads = arguments.get("step_threads")
+        if raw_factor is not None or raw_step_threads is None:
+            factor_val = float(raw_factor) if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool) else 1.5
+            try:
+                from app.services.experiments import capacity_steps
+                num_steps = len(capacity_steps(start_t, max_t, factor_val))
+            except ValueError:
+                ctx.has_unbounded_duration = True
+                num_steps = 0
+        else:
+            step_t = int(raw_step_threads) if isinstance(raw_step_threads, (int, float)) and not isinstance(raw_step_threads, bool) else 0
+            if step_t <= 0:
+                ctx.has_unbounded_duration = True
+                num_steps = 0
+            else:
+                num_steps = 1 if max_t <= start_t else (math.floor((max_t - start_t) / step_t) + 1)
+        if num_steps > 0:
+            raw_confirm = arguments.get("confirm_stop", True)
+            confirm_runs = 1 if bool(raw_confirm) else 0
+            raw_refine = arguments.get("refine_steps", 2)
+            if isinstance(raw_refine, bool) or not isinstance(raw_refine, int) or raw_refine < 0:
+                refine_runs = 2
+            else:
+                refine_runs = raw_refine
+            executed_runs = _extract_int(arguments, ("executed_runs",)) or 0
+            planned_total_runs = max(int(num_steps) + confirm_runs + refine_runs, executed_runs + 1)
+            cumulative_duration = int(planned_total_runs) * int(per_step_dur)
+            ctx.duration_seconds = max(ctx.duration_seconds or 0, cumulative_duration)
     elif tool_name == "start_verification_run" and isinstance(details, dict):
         scaled_threads = _extract_int(details, ("threads",))
 
@@ -583,6 +811,15 @@ class PolicyEvaluator:
                     matched_rule="denied_host",
                 )
 
+        # 2b. Maintenance / peak-traffic deny_windows (high-priority deny)
+        matched_window = _matches_deny_window(self.config.deny_windows)
+        if matched_window:
+            return PolicyDecision(
+                action="deny",
+                reason=f"Execution blocked by policy deny_windows ({matched_window})",
+                matched_rule="deny_window",
+            )
+
         # 3. Active environment marked production always requires explicit approval
         if ctx.is_production_env:
             return PolicyDecision(
@@ -628,6 +865,20 @@ class PolicyEvaluator:
                     ),
                     matched_rule='distributed_engines_exceed_limit',
                 )
+
+        # 5c. Fail-closed on unknown/plugin ThreadGroups and non-HTTP samplers
+        if ctx.has_unknown_thread_group:
+            return PolicyDecision(
+                action="require_approval",
+                reason="Test plan contains a plugin or non-standard ThreadGroup whose load cannot be statically bounded",
+                matched_rule="unknown_thread_group",
+            )
+        if ctx.has_non_http_sampler:
+            return PolicyDecision(
+                action="require_approval",
+                reason="Test plan contains a non-HTTP sampler whose target host cannot be verified against allowed_hosts",
+                matched_rule="non_http_sampler",
+            )
 
         # 6. Thread budget (fail-closed on unresolved expressions like ${__P(users,1000)})
         if ctx.has_unresolved_threads:
@@ -690,17 +941,38 @@ class PolicyEvaluator:
         )
 
 
+_POLICY_CACHE: dict[str, tuple[int, int, PolicyEvaluator]] = {}
+
+
+def clear_policy_cache() -> None:
+    _POLICY_CACHE.clear()
+
+
 def load_policy(path: str | None) -> PolicyEvaluator:
     if not path or not path.strip():
         return PolicyEvaluator(None, load_error="POLICY_FILE is not configured")
     policy_path = Path(path)
+    try:
+        st = policy_path.stat()
+    except OSError:
+        return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
     if not policy_path.is_file():
         return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
+    cache_key = str(policy_path.resolve())
+    cached = _POLICY_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
     try:
         raw = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
-            return PolicyEvaluator(None, load_error="Policy file must contain a YAML mapping")
-        return PolicyEvaluator(PolicyConfig.model_validate(raw))
-    except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
-        logger.warning("Failed to load policy file %s: %s", policy_path, exc)
+            evaluator = PolicyEvaluator(None, load_error="Policy file must contain a YAML mapping")
+        else:
+            evaluator = PolicyEvaluator(PolicyConfig.model_validate(raw))
+    except OSError as exc:
+        logger.warning("Failed to read policy file %s: %s", policy_path, exc)
         return PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
+    except (UnicodeError, yaml.YAMLError, ValidationError) as exc:
+        logger.warning("Failed to load policy file %s: %s", policy_path, exc)
+        evaluator = PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
+    _POLICY_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, evaluator)
+    return evaluator

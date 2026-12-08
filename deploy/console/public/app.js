@@ -3,11 +3,14 @@
 
   // Keep read-only token strictly in closure memory (never persisted to browser storage).
   let mcpToken = "";
+  let selectedProjectId = "";
   let pendingDecision = null;
   // Incremented on lock so in-flight responses from a locked session are discarded.
   let sessionGen = 0;
+  let refreshGen = 0;
 
   const els = {
+    projectFilter: document.getElementById("projectFilterSelect"),
     tokenInput: document.getElementById("mcpTokenInput"),
     connectBtn: document.getElementById("connectBtn"),
     lockBtn: document.getElementById("lockBtn"),
@@ -23,6 +26,9 @@
     hypList: document.getElementById("hypList"),
     goalsCount: document.getElementById("goalsCount"),
     goalsList: document.getElementById("goalsList"),
+    expCount: document.getElementById("expCount"),
+    expReviewBadge: document.getElementById("expReviewBadge"),
+    expList: document.getElementById("expList"),
     dialog: document.getElementById("approvalDialog"),
     form: document.getElementById("approvalForm"),
     modalTitle: document.getElementById("approvalModalTitle"),
@@ -286,35 +292,135 @@
     }
   }
 
+  function updateProjectFilterOptions(overviewData, expItems) {
+    if (!els.projectFilter) return;
+    const ids = new Set();
+    if (selectedProjectId) ids.add(selectedProjectId);
+    for (const exe of overviewData.executions || []) {
+      if (exe && exe.project_id) ids.add(String(exe.project_id));
+    }
+    for (const g of overviewData.watch_goals || []) {
+      if (g && g.project_id) ids.add(String(g.project_id));
+    }
+    for (const h of overviewData.recent_hypotheses || []) {
+      if (h && h.project_id) ids.add(String(h.project_id));
+    }
+    for (const e of expItems || []) {
+      if (e && e.project_id) ids.add(String(e.project_id));
+    }
+    const sorted = Array.from(ids).sort();
+    clearNode(els.projectFilter);
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "All Projects";
+    els.projectFilter.appendChild(allOpt);
+    for (const pid of sorted) {
+      const opt = document.createElement("option");
+      opt.value = pid;
+      opt.textContent = pid;
+      els.projectFilter.appendChild(opt);
+    }
+    els.projectFilter.value = selectedProjectId;
+  }
+
+  function renderExperiences(items, needsReviewCount) {
+    if (!els.expList) return;
+    clearNode(els.expList);
+    els.expCount.textContent = String(items.length);
+    const reviewTotal = typeof needsReviewCount === "number"
+      ? needsReviewCount
+      : items.filter((it) => Boolean(it && it.needs_review)).length;
+    if (els.expReviewBadge) {
+      if (reviewTotal > 0) {
+        els.expReviewBadge.textContent = String(reviewTotal) + " needs 90d review";
+        els.expReviewBadge.classList.remove("hidden");
+      } else {
+        els.expReviewBadge.textContent = "0 needs review";
+        els.expReviewBadge.classList.add("hidden");
+      }
+    }
+    if (!items.length) {
+      els.expList.appendChild(makeEl("p", "muted", "No team experiences recorded yet."));
+      return;
+    }
+    for (const exp of items) {
+      const card = makeEl("div", "item-card");
+      const head = makeEl("div", "item-card-head");
+      head.appendChild(makeEl("strong", "", exp.title || exp.id || "experience"));
+      const badgeText = exp.needs_review ? "Needs 90-day review" : (exp.status || "active");
+      const badgeCls = exp.needs_review ? "warn" : statusClass(exp.status || "active");
+      head.appendChild(makeEl("span", "pill " + badgeCls, badgeText));
+      card.appendChild(head);
+      const bodyText = exp.content || exp.summary || "";
+      if (bodyText) {
+        card.appendChild(makeEl("div", "", bodyText));
+      }
+      const metaParts = [
+        "Kind: " + (exp.kind || "lesson"),
+        "Cited: " + String(exp.cited_count || 0),
+      ];
+      if (exp.project_id) metaParts.push("Project: " + exp.project_id);
+      if (Array.isArray(exp.tags) && exp.tags.length) {
+        metaParts.push("Tags: " + exp.tags.slice(0, 5).join(", "));
+      }
+      card.appendChild(makeEl("div", "muted", metaParts.join(" · ")));
+      els.expList.appendChild(card);
+    }
+  }
+
   async function refreshOverview() {
     const gen = sessionGen;
+    const rGen = ++refreshGen;
     try {
       setBanner("Fetching read-only console overview...", "info");
-      const data = await apiGet("/api/v1/console/overview");
-      if (gen !== sessionGen) return;
+      const qs = selectedProjectId ? ("?project_id=" + encodeURIComponent(selectedProjectId)) : "";
+      const [data, expResp] = await Promise.all([
+        apiGet("/api/v1/console/overview" + qs),
+        apiGet("/api/v1/console/experiences" + qs).catch(() => null),
+      ]);
+      if (gen !== sessionGen || rGen !== refreshGen) return;
+      const expItems = (expResp && Array.isArray(expResp.experiences))
+        ? expResp.experiences
+        : (data.experiences || []);
+      const needsReview = (expResp && typeof expResp.needs_review_count === "number")
+        ? expResp.needs_review_count
+        : expItems.filter((it) => Boolean(it && it.needs_review)).length;
+      updateProjectFilterOptions(data, expItems);
       renderServiceMeta(data.service);
       renderExecutions(data.executions || []);
       renderApprovals(data.pending_approvals || []);
       renderHypotheses(data.recent_hypotheses || []);
       renderGoals(data.watch_goals || []);
+      renderExperiences(expItems, needsReview);
       setBanner("Connected (read-only). Token stays in JS memory only.", "ok");
     } catch (err) {
-      if (gen !== sessionGen) return;
+      if (gen !== sessionGen || rGen !== refreshGen) return;
       setBanner("Could not load overview: " + err.message, "error");
     }
   }
 
   function clearAndLock() {
     sessionGen += 1;
+    refreshGen += 1;
     mcpToken = "";
+    selectedProjectId = "";
     pendingDecision = null;
     els.tokenInput.value = "";
     els.approvalTokenInput.value = "";
+    if (els.projectFilter) {
+      clearNode(els.projectFilter);
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All Projects";
+      els.projectFilter.appendChild(allOpt);
+      els.projectFilter.value = "";
+    }
     renderServiceMeta(null);
     renderExecutions([]);
     renderApprovals([]);
     renderHypotheses([]);
     renderGoals([]);
+    renderExperiences([], 0);
     clearNode(els.detail);
     els.detail.appendChild(makeEl("p", "muted", "Session locked. Token cleared from memory."));
     els.factBadge.className = "pill";
@@ -332,6 +438,15 @@
   });
 
   els.lockBtn.addEventListener("click", clearAndLock);
+
+  if (els.projectFilter) {
+    els.projectFilter.addEventListener("change", () => {
+      selectedProjectId = els.projectFilter.value || "";
+      if (mcpToken) {
+        refreshOverview();
+      }
+    });
+  }
 
   els.cancelDecisionBtn.addEventListener("click", () => {
     pendingDecision = null;

@@ -870,11 +870,19 @@ class ExecutionLifecycle:
                 workload_data = json.loads(snapshot_bytes.decode('utf-8'))
             if bool(settings.POLICY_FILE.strip()):
                 import xml.etree.ElementTree as ET
-                from app.services.policy import _extract_jmx_hosts, _matches_patterns, _normalize_host, load_policy
+                from app.services.policy import (
+                    _extract_jmx_hosts,
+                    _matches_deny_window,
+                    _matches_patterns,
+                    _normalize_host,
+                    load_policy,
+                )
                 evaluator = load_policy(settings.POLICY_FILE)
                 policy_denial: str | None = None
                 if evaluator.config is None:
                     policy_denial = evaluator.load_error or 'Policy file could not be loaded'
+                elif matched_window := _matches_deny_window(evaluator.config.deny_windows):
+                    policy_denial = f'Execution blocked by policy deny_windows ({matched_window})'
                 elif is_native_engine and isinstance(workload_data, dict):
                     raw_target = str(self._runtime_target_urls.get(execution_id) or workload_data.get('target_url') or '')
                     host = _normalize_host(raw_target)

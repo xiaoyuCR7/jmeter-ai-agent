@@ -26,21 +26,37 @@ def token_path() -> str:
     return os.path.join(settings.BASE_DIR, '.local_access_token')
 
 
+_TOKEN_CACHE: tuple[str, int, int, str] | None = None
+
+
+def clear_token_cache() -> None:
+    global _TOKEN_CACHE
+    _TOKEN_CACHE = None
+
+
 def get_token() -> str:
+    global _TOKEN_CACHE
     path = token_path()
     try:
+        st = os.stat(path)
+        cached = _TOKEN_CACHE
+        if cached is not None and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return cached[3]
         with open(path, encoding='utf-8') as file:
             token = file.read().strip()
         if token:
+            _TOKEN_CACHE = (path, st.st_mtime_ns, st.st_size, token)
             return token
     except FileNotFoundError:
-        pass
+        _TOKEN_CACHE = None
     token = secrets.token_urlsafe(32)
     # Replaced atomically so a concurrent reader never sees a partial token.
     descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.local_access_')
     with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
         file.write(token)
     os.replace(temporary, path)
+    # Leave generation branch uncached so a concurrent writer's file metadata is never paired with our token.
+    _TOKEN_CACHE = None
     return token
 
 
@@ -62,6 +78,32 @@ def is_loopback_client(scope) -> bool:
     except ValueError:
         return False
     return (getattr(address, 'ipv4_mapped', None) or address).is_loopback
+
+
+_INTERNAL_PROBE_NETS = (
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('100.64.0.0/10'),
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('fc00::/7'),
+    ipaddress.ip_network('fe80::/10'),
+)
+
+
+def is_private_or_loopback_client(scope) -> bool:
+    """Return True for loopback, RFC1918/CGNAT/ULA, or link-local peers (e.g., K8s kubelet / AWS ALB)."""
+    client = scope.get('client')
+    if not client:
+        return True
+    try:
+        address = ipaddress.ip_address(client[0])
+    except ValueError:
+        return False
+    addr = getattr(address, 'ipv4_mapped', None) or address
+    if addr.is_loopback:
+        return True
+    return any(addr in net for net in _INTERNAL_PROBE_NETS)
 
 
 def _extract_bearer(connection: HTTPConnection) -> str | None:
