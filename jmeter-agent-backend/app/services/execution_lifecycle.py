@@ -406,7 +406,7 @@ class ExecutionLifecycle:
             notifications.unregister_execution_callback(execution.id)
         try:
             await persist_execution(execution, create=True)
-        except Exception:
+        except BaseException:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
             shutil.rmtree(run_dir, ignore_errors=True)
@@ -850,9 +850,8 @@ class ExecutionLifecycle:
             execution.resource_snapshot_pre = await sampler.start() or execution.resource_snapshot_pre
             machine = None
             runtime_headers = self._runtime_headers.pop(execution_id, None) if is_native_engine else None
-            runtime_target_url = self._runtime_target_urls.pop(execution_id, None) if is_native_engine else None
-            if is_native_engine:
-                self._ticket_approved_executions.discard(execution_id)
+            runtime_target_url = self._runtime_target_urls.pop(execution_id, None)
+            self._ticket_approved_executions.discard(execution_id) if is_native_engine else None
             try:
                 if is_native_engine:
                     result = await executor.execute(

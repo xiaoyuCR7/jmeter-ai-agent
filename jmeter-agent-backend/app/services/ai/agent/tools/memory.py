@@ -507,7 +507,9 @@ memory_tools: list[Tool] = [
                             "type": "string",
                             "enum": [
                                 "p95", "p99", "avg", "error_rate", "throughput",
+                                "p95_response_time", "p99_response_time", "avg_response_time",
                                 "ttft_p95", "ttft_p99", "ttft_avg", "tpot_avg",
+                                "ttft_p95_ms", "ttft_p99_ms", "ttft_avg_ms", "tpot_avg_ms",
                                 "tokens_per_sec", "stream_interruption_rate",
                             ],
                         },
@@ -522,7 +524,7 @@ memory_tools: list[Tool] = [
                         },
                         "label": {"type": "string", "description": "Optional sampler/endpoint label"},
                         "threads": {"type": "integer", "minimum": 1, "description": "Optional target thread load"},
-                        "after": {"type": "string", "description": "Optional prerequisite change description"},
+                        "after": {"type": "string", "description": "Optional prerequisite change. A prediction with this field requires human settlement on the report page; start_verification_run rejects it."},
                     },
                     "required": ["metric", "change", "value"],
                     "additionalProperties": False,
