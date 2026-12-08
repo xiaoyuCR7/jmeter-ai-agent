@@ -53,7 +53,7 @@ def usage() -> dict:
         runs += 1
         total += _size(run_dir)
         dashboards += _size(os.path.join(run_dir, 'html'))
-        results += _size(os.path.join(run_dir, 'result.jtl'))
+        results += _size(os.path.join(run_dir, 'result.jtl')) + _size(os.path.join(run_dir, 'stream_metrics.jsonl'))
     return {'reports_dir': root, 'runs': runs, 'total_bytes': total, 'dashboard_bytes': dashboards,
             'result_bytes': results, 'retention_days': settings.REPORTS_RETENTION_DAYS,
             'retention_includes_results': settings.REPORTS_RETENTION_INCLUDE_JTL}
@@ -77,7 +77,10 @@ def _has_prunable_jtl(execution) -> bool:
         return False
     if not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
         return False
-    return os.path.isfile(os.path.join(run_dir, 'result.jtl'))
+    return (
+        os.path.isfile(os.path.join(run_dir, 'result.jtl'))
+        or os.path.isfile(os.path.join(run_dir, 'stream_metrics.jsonl'))
+    )
 
 
 def _prune_run(execution, include_jtl: bool) -> int:
@@ -94,14 +97,41 @@ def _prune_run(execution, include_jtl: bool) -> int:
         shutil.rmtree(html, ignore_errors=True)
         freed += size - _size(html)
     if include_jtl:
-        jtl = os.path.join(run_dir, 'result.jtl')
-        if os.path.isfile(jtl):
-            size = _size(jtl)
-            try:
-                os.remove(jtl)
-                freed += size
-            except OSError as error:
-                logger.warning('Could not remove %s: %s', jtl, error)
+        for fname in ('result.jtl', 'stream_metrics.jsonl'):
+            fpath = os.path.join(run_dir, fname)
+            if os.path.isfile(fpath):
+                size = _size(fpath)
+                try:
+                    os.remove(fpath)
+                    freed += size
+                except OSError as error:
+                    logger.warning('Could not remove %s: %s', fpath, error)
+    return freed
+
+
+def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime) -> int:
+    """Remove stale orphan directories inside REPORTS_DIR with no execution record."""
+    root = settings.REPORTS_DIR
+    freed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    cutoff_ts = cutoff.timestamp()
+    for name in names:
+        if name in known_ids:
+            continue
+        run_dir = os.path.join(root, name)
+        if not os.path.isdir(run_dir):
+            continue
+        try:
+            if os.path.getmtime(run_dir) > cutoff_ts:
+                continue
+        except OSError:
+            continue
+        size = _size(run_dir)
+        shutil.rmtree(run_dir, ignore_errors=True)
+        freed += size - _size(run_dir)
     return freed
 
 
@@ -134,7 +164,9 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
         released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
         if released:
             pruned, freed = pruned + 1, freed + released
-    if pruned:
+    orphan_freed = await asyncio.to_thread(_prune_orphan_dirs, set(store.executions.keys()) | protected, cutoff)
+    freed += orphan_freed
+    if pruned or orphan_freed:
         logger.info('Pruned %d run(s) older than %d days, freed %.1f MB', pruned, days, freed / 1024 ** 2)
     return {'pruned_runs': pruned, 'freed_bytes': freed, 'days': days, 'include_results': include_jtl,
             'kept_for_baselines': len(protected)}

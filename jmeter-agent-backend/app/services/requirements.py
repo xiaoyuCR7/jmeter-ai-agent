@@ -307,7 +307,7 @@ def sampler_routes(jmx_path: Optional[str]) -> dict[str, frozenset[str]]:
     JMeter reports sampler names ("RecommendPizza"), while documents name endpoints
     ("POST /api/pizza"); this lets a requirement written either way find its sampler.
     """
-    if not jmx_path:
+    if not jmx_path or not str(jmx_path).lower().endswith('.jmx'):
         return {}
     try:
         return _sampler_routes_cached(_plan_bytes(jmx_path))
