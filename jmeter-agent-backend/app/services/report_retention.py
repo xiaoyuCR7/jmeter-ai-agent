@@ -110,15 +110,15 @@ def _prune_run(execution, include_jtl: bool) -> int:
     return freed
 
 
+RUN_PROVENANCE_FILE = '.jmeter_agent_run'
+# Strictly backend-unique run artifacts (never generic names like environment.json or html/index.html).
 _OWNED_RUN_ARTIFACTS = (
     'result.jtl',
     'stream_metrics.jsonl',
     'jmeter.log',
     'async_stream.log',
-    'ai_analysis.md',
     'snapshot.jmx',
     'snapshot.workload.json',
-    'environment.json',
 )
 
 
@@ -131,19 +131,29 @@ def _paths_overlap(a: str, b: str) -> bool:
         return False
 
 
+def _has_valid_provenance_marker(run_dir: str) -> bool:
+    marker_path = os.path.join(run_dir, RUN_PROVENANCE_FILE)
+    if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+        return False
+    try:
+        import json
+        with open(marker_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return isinstance(data, dict) and data.get('owner') == 'jmeter-ai-agent'
+    except Exception:
+        return False
+
+
 def _is_owned_report_dir(run_dir: str) -> bool:
-    """Return True only when ``run_dir`` has positive evidence of being a backend run directory."""
+    """Return True only when ``run_dir`` has positive backend provenance or engine-unique artifacts."""
     if os.path.islink(run_dir) or not os.path.isdir(run_dir):
         return False
-    for fname in _OWNED_RUN_ARTIFACTS:
-        if os.path.isfile(os.path.join(run_dir, fname)):
-            return True
-    html_dir = os.path.join(run_dir, 'html')
-    if os.path.isdir(html_dir) and (
-        os.path.isfile(os.path.join(html_dir, 'index.html'))
-        or os.path.isfile(os.path.join(html_dir, 'statistics.json'))
-    ):
+    if _has_valid_provenance_marker(run_dir):
         return True
+    for fname in _OWNED_RUN_ARTIFACTS:
+        candidate = os.path.join(run_dir, fname)
+        if not os.path.islink(candidate) and os.path.isfile(candidate):
+            return True
     return False
 
 

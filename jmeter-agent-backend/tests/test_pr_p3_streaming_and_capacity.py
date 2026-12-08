@@ -470,3 +470,78 @@ async def test_capacity_run_step_counts_mcp_lifecycle_init_failures(monkeypatch)
     assert step.error_rate == 25.0
     reason = experiments.judge_step(step, None, search.max_error_rate)
     assert reason is not None
+
+
+@pytest.mark.asyncio
+async def test_retention_skips_unrelated_dir_with_generic_html_or_environment_json(tmp_path, monkeypatch):
+    from app.services import report_retention
+
+    reports_root = tmp_path / "reports"
+    reports_root.mkdir()
+    generic_dir = reports_root / "unrelated_app_dir"
+    generic_dir.mkdir()
+    (generic_dir / "environment.json").write_text('{"env": "other"}', encoding="utf-8")
+    html_dir = generic_dir / "html"
+    html_dir.mkdir()
+    (html_dir / "index.html").write_text("<html>not jmeter</html>", encoding="utf-8")
+    old_ts = (datetime.now() - timedelta(days=30)).timestamp()
+    os.utime(generic_dir, (old_ts, old_ts))
+
+    assert report_retention._is_owned_report_dir(str(generic_dir)) is False
+
+    monkeypatch.setattr(type(report_retention.settings), "REPORTS_DIR", property(lambda _self: str(reports_root)))
+
+    async def _empty_protected():
+        return set()
+
+    monkeypatch.setattr(report_retention, "_protected", _empty_protected)
+
+    result = await report_retention.prune(days=7, include_jtl=True)
+    assert result["pruned_runs"] == 0
+    assert generic_dir.exists()
+    assert (html_dir / "index.html").exists()
+
+
+@pytest.mark.asyncio
+async def test_native_run_reauthorizes_staged_api_key_env_against_live_policy(tmp_path, monkeypatch):
+    from app.core.config import settings
+    from app.models.db import init_db
+    from app.services import execution_lifecycle as el_mod
+
+    await init_db()
+
+    reports_root = tmp_path / "reports"
+    reports_root.mkdir()
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        "allowed_hosts:\n  - example.com\nallowed_api_key_envs:\n  - LLM_TEST_KEY\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(type(settings), "REPORTS_DIR", property(lambda _self: str(reports_root)))
+    monkeypatch.setattr(settings, "POLICY_FILE", str(policy_file))
+
+    lc = el_mod.ExecutionLifecycle()
+    ex = await lc.prepare_native_workload(
+        {
+            "workload_kind": "llm_sse",
+            "protocol": "openai_chat_sse",
+            "target_url": "https://example.com/v1/chat/completions",
+            "model": "gpt-test",
+            "api_key_env": "LLM_TEST_KEY",
+            "concurrency": 1,
+            "duration_seconds": 2,
+        },
+        runtime_headers={"Authorization": "Bearer secret-val"},
+        runtime_target_url="https://example.com/v1/chat/completions",
+    )
+    assert ex.id in lc._runtime_headers
+    assert (Path(ex.report_dir) / el_mod.RUN_PROVENANCE_FILE).is_file()
+
+    # Operator revokes LLM_TEST_KEY from policy before queued run dispatches
+    policy_file.write_text(
+        "allowed_hosts:\n  - example.com\nallowed_api_key_envs: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="allowed_api_key_envs"):
+        await lc.run(ex.id)
+    assert ex.id not in lc._runtime_headers

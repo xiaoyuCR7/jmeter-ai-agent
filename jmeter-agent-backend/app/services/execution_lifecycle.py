@@ -34,7 +34,8 @@ from app.services.jmeter import live_stats, load_generator, load_variants, run_g
 from app.services.jmeter.test_scheduler import get_scheduler
 
 logger = logging.getLogger(__name__)
-ENVIRONMENT_FILE = 'environment.json'  # Which environment a run used, next to its results.
+ENVIRONMENT_FILE = 'environment.json'
+RUN_PROVENANCE_FILE = '.jmeter_agent_run'  # Which environment a run used, next to its results.
 
 
 def _policy_source_hosts(content: bytes) -> tuple[list[str], bool]:
@@ -456,6 +457,9 @@ class ExecutionLifecycle:
             run_content, applied = content, None
         # Never reuse an existing output directory, even when it has no DB row.
         run_dir.mkdir(exist_ok=False)
+        (run_dir / RUN_PROVENANCE_FILE).write_text(
+            json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+        )
         snapshot = run_dir / 'snapshot.jmx'
         with snapshot.open('xb') as output:
             output.write(run_content)
@@ -624,6 +628,9 @@ class ExecutionLifecycle:
         root.mkdir(parents=True, exist_ok=True)
         run_dir = root / execution_id
         run_dir.mkdir(exist_ok=False)
+        (run_dir / RUN_PROVENANCE_FILE).write_text(
+            json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+        )
         snapshot = run_dir / 'snapshot.workload.json'
         with snapshot.open('xb') as output:
             output.write(normalized_bytes)
@@ -866,12 +873,17 @@ class ExecutionLifecycle:
                 elif is_native_engine and isinstance(workload_data, dict):
                     raw_target = str(self._runtime_target_urls.get(execution_id) or workload_data.get('target_url') or '')
                     host = _normalize_host(raw_target)
+                    staged_api_key_env = str(workload_data.get('api_key_env') or '').strip()
                     if not host:
                         policy_denial = 'Native workload target_url host could not be resolved'
                     elif _matches_patterns(host, evaluator.config.denied_hosts):
                         policy_denial = f"Target host '{host}' matches denied_hosts policy"
                     elif evaluator.config.allowed_hosts and not _matches_patterns(host, evaluator.config.allowed_hosts):
                         policy_denial = f"Target host '{host}' is not in allowed_hosts policy"
+                    elif staged_api_key_env and staged_api_key_env not in evaluator.config.allowed_api_key_envs:
+                        policy_denial = (
+                            f"Environment credential '{staged_api_key_env}' is not in policy allowed_api_key_envs"
+                        )
                 else:
                     try:
                         snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
