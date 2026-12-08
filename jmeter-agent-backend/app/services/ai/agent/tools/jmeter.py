@@ -74,8 +74,15 @@ async def run_preview(args: dict) -> Optional[dict]:
     from app.services.jmeter.script_risk import content_hash, scan
     if settings.JMETER_EXECUTION_MODE != 'local':
         return None
+    raw_jmx = str(args.get('jmx_path') or '').strip()
+    if not raw_jmx and args.get('plan_id'):
+        from app.services.policy import resolve_jmx_path
+        resolved, _ = resolve_jmx_path(args)
+        raw_jmx = resolved or ''
+    if not raw_jmx:
+        return None
     try:
-        path = safe_path(str(args.get('jmx_path') or ''), allowed_dirs=[settings.TEST_PLANS_DIR])
+        path = safe_path(raw_jmx, allowed_dirs=[settings.TEST_PLANS_DIR])
         with open(path, 'rb') as stream:
             content = stream.read()
     except (OSError, ValueError):
@@ -129,7 +136,8 @@ async def trial_run_plan(plan_id: str) -> dict:
 
 
 async def start_test(
-    jmx_path: str,
+    jmx_path: str = "",
+    plan_id: str = "",
     execution_id: str = "",
     skip_resource_check: bool = False,
     callback_url: Optional[str] = None,
@@ -137,30 +145,65 @@ async def start_test(
     git_context: Optional[dict] = None,
 ) -> dict:
     """Start a JMeter test plan in the background, after a check of the machine's load."""
+    resolved_jmx = (jmx_path or "").strip()
+    resolved_plan_id = (plan_id or "").strip() or None
+    if not resolved_jmx and resolved_plan_id:
+        from app.services.storage import store
+        plan = store.get_test_plan(resolved_plan_id)
+        if plan is None:
+            return {"error": f"Test plan not found: {resolved_plan_id}", "plan_id": resolved_plan_id}
+        resolved_jmx = plan.jmx_path
+    if not resolved_jmx:
+        return {"error": "Either jmx_path or plan_id is required"}
+    extra_kw = {"test_plan_id": resolved_plan_id} if resolved_plan_id else {}
     return await _start(
         'execute_test',
-        jmx_path,
+        resolved_jmx,
         execution_id,
         wait_for_resources=not skip_resource_check,
         callback_url=callback_url,
         callback_tag=callback_tag,
         git_context=git_context,
+        **extra_kw,
     )
 
 
-async def get_execution_status(execution_id: str) -> dict:
+async def get_execution_status(execution_id: str, include_details: bool = False) -> dict:
     """Current state of one run; terminal once status is completed, failed or cancelled.
 
     Args:
         execution_id: The execution ID returned when the run started.
+        include_details: Include full time_series and uncapped endpoints/error_samples (default False).
     """
     from app.services.evidence import _load_generator
     from app.services.storage import store
     execution = store.get_execution(execution_id)
     if execution is None:
         return {"error": f"Execution not found: {execution_id}", "execution_id": execution_id}
+    summary_dict = execution.summary.model_dump() if execution.summary else None
+    if isinstance(summary_dict, dict) and not include_details:
+        if summary_dict.get("timeline_segments"):
+            summary_dict["timeline_segments_count"] = len(summary_dict["timeline_segments"])
+            summary_dict.pop("timeline_segments", None)
+            summary_dict["timeline_segments_omitted"] = True
+        if summary_dict.get("response_time_distribution"):
+            summary_dict.pop("response_time_distribution", None)
+            summary_dict["response_time_distribution_omitted"] = True
+        per_label = summary_dict.get("per_label")
+        if isinstance(per_label, dict) and len(per_label) > 20:
+            summary_dict["per_label_total"] = len(per_label)
+            summary_dict["per_label"] = dict(list(per_label.items())[:20])
+            summary_dict["per_label_truncated"] = True
+        err_details = summary_dict.get("error_details")
+        if isinstance(err_details, list) and len(err_details) > 10:
+            summary_dict["error_details_total"] = len(err_details)
+            summary_dict["error_details"] = err_details[:10]
+            summary_dict["error_details_truncated"] = True
     return {
-        "execution_id": execution.id, "status": execution.status.value, "progress": execution.progress,
+        "execution_id": execution.id,
+        "test_plan_id": execution.test_plan_id,
+        "status": execution.status.value,
+        "progress": execution.progress,
         "start_time": execution.start_time.isoformat() if execution.start_time else None,
         "end_time": execution.end_time.isoformat() if execution.end_time else None,
         "report_dir": execution.report_dir, "log_path": execution.log_path,
@@ -168,7 +211,7 @@ async def get_execution_status(execution_id: str) -> dict:
         "report_error": execution.report_error,
         # saturated: the machine running JMeter was at its limit, so the numbers below are not the target's.
         "load_generator": _load_generator(execution.resource_snapshot_pre, execution.resource_snapshot_post),
-        "summary": execution.summary.model_dump() if execution.summary else None,
+        "summary": summary_dict,
     }
 
 
@@ -296,12 +339,14 @@ jmeter_tools = [
     ),
     Tool(
         name="execute_test",
-        description="Start a JMeter test plan (.jmx file)." + _BACKGROUND_NOTE,
+        description="Start a JMeter test plan by .jmx path or saved plan_id." + _BACKGROUND_NOTE,
         parameters={
             "type": "object",
             "properties": {
-                "jmx_path": {"type": "string", "description": "Absolute path to the .jmx file"},
+                "jmx_path": {"type": "string", "description": "Absolute path to the .jmx file (required if plan_id is omitted)"},
+                "plan_id": {"type": "string", "description": "Saved test_plan_id (alternative to jmx_path)"},
                 "execution_id": {"type": "string", "description": "Optional execution ID"},
+                "skip_resource_check": {"type": "boolean", "default": False, "description": "Skip waiting for host CPU/memory headroom before starting"},
                 "callback_url": {
                     "type": "string",
                     "description": "Optional HTTPS webhook URL (must match WEBHOOK_ALLOWED_HOSTS) for completion callback",
@@ -327,7 +372,6 @@ jmeter_tools = [
                     "additionalProperties": False,
                 },
             },
-            "required": ["jmx_path"],
         },
         handler=start_test,
         risk='execute',
@@ -340,6 +384,7 @@ jmeter_tools = [
             "type": "object",
             "properties": {
                 "execution_id": {"type": "string", "description": "The execution ID"},
+                "include_details": {"type": "boolean", "default": False, "description": "Include full time_series and uncapped endpoints/error_samples"},
             },
             "required": ["execution_id"],
         },
