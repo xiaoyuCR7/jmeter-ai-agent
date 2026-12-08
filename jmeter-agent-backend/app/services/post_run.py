@@ -321,22 +321,22 @@ async def record_hypotheses(execution: TestExecutionInfo, fact):
 _defer_analysis_event: contextvars.ContextVar[bool] = contextvars.ContextVar('_defer_analysis_event', default=False)
 
 
-async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None):
+async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None) -> bool:
     """An analysis that fails is recorded on the analysis; the report stays usable.
 
-    When no usable LLM credentials/config exist (in either headless or local mode),
-    post-run LLM analysis is skipped cleanly without failing ``report_status``.
+    Returns True when analysis was produced, or False when skipped cleanly in Zero-LLM-Key mode.
     """
     if TestAnalyzer is _DEFAULT_TEST_ANALYZER and not _has_usable_llm_config(ai_model):
         logger.info(
             "Zero-LLM-Key mode skipped backend post-run LLM analysis for %s; external MCP client handles analysis.",
             execution.id,
         )
-        return
+        return False
     execution.ai_analysis = await analysis_for(execution, ai_model, lang)
     save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
     if not _defer_analysis_event.get():
         await execution_lifecycle.emit('analysis_completed', execution)
+    return True
 
 
 async def analysis_for(execution: TestExecutionInfo, ai_model=None, lang=None) -> ReportAnalysis:
@@ -405,21 +405,25 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
     try:
         token = _defer_analysis_event.set(True)
         try:
-            await _write_analysis(execution, ai_model, lang)
+            produced = await _write_analysis(execution, ai_model, lang)
         finally:
             _defer_analysis_event.reset(token)
-        execution.report_status = 'completed'
-        from app.services.ai.memory import fact_ledger
-        fact = await fact_ledger.load(execution.id)
-        if fact:
-            await record_hypotheses(execution, fact)
+        if produced is False:
+            execution.report_status = 'skipped'
+            execution.report_error = tr('未配置可用 AI 模型凭据，已跳过分析', 'No usable AI model credentials configured; analysis skipped')
+        else:
+            execution.report_status = 'completed'
+            from app.services.ai.memory import fact_ledger
+            fact = await fact_ledger.load(execution.id)
+            if fact:
+                await record_hypotheses(execution, fact)
         current = store.get_execution(execution.id)
         if current is not None:
             execution.storage_version = current.storage_version
             from app.services.execution_lifecycle import persist_execution
             await persist_execution(execution)
             persisted = True
-        should_emit = execution.ai_analysis is not None
+        should_emit = (produced is not False) and (execution.ai_analysis is not None) and (persisted or current is None)
     except asyncio.CancelledError:
         execution.report_status, execution.report_error = 'failed', interrupted()
         raise
@@ -549,6 +553,7 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
             analysis_written = getattr(execution, 'ai_analysis', None) is not None and (
                 getattr(execution, 'ai_analysis', None) is not prev_analysis
             )
+            persisted_ok = True
             if analysis_written:
                 current = store.get_execution(execution.id)
                 if current is not None:
@@ -558,7 +563,9 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                     try:
                         await persist_execution(execution)
                     except Exception as error:
+                        persisted_ok = False
                         logger.warning("Post-run analysis persist skipped for %s: %s", execution.id, error)
+            analysis_written = analysis_written and persisted_ok
     try:
         await record_facts(execution)
     except Exception as error:

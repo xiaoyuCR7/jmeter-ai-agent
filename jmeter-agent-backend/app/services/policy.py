@@ -658,18 +658,31 @@ def _inspect_plan_context(
     scaled_threads: int | None = None
     if tool_name == "start_capacity_search":
         scaled_threads = _extract_int(arguments, ("start_threads", "step_threads", "max_threads", "threads"))
-        start_t = _extract_int(arguments, ("start_threads",)) or 10
-        step_t = _extract_int(arguments, ("step_threads",)) or 10
+        start_t = _extract_int(arguments, ("start_threads",)) or (scaled_threads or 10)
         max_t = _extract_int(arguments, ("max_threads",)) or max(start_t, scaled_threads or start_t)
         per_step_dur = (
             _extract_int(arguments, ("step_duration_seconds", "hold_seconds", "duration_seconds", "duration"))
             or ctx.duration_seconds
             or 60
         )
-        if step_t <= 0:
-            ctx.has_unbounded_duration = True
+        raw_factor = arguments.get("factor")
+        raw_step_threads = arguments.get("step_threads")
+        if raw_factor is not None or raw_step_threads is None:
+            factor_val = float(raw_factor) if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool) else 1.5
+            try:
+                from app.services.experiments import capacity_steps
+                num_steps = len(capacity_steps(start_t, max_t, factor_val))
+            except ValueError:
+                ctx.has_unbounded_duration = True
+                num_steps = 0
         else:
-            num_steps = 1 if max_t <= start_t else (math.floor((max_t - start_t) / step_t) + 1)
+            step_t = int(raw_step_threads) if isinstance(raw_step_threads, (int, float)) and not isinstance(raw_step_threads, bool) else 0
+            if step_t <= 0:
+                ctx.has_unbounded_duration = True
+                num_steps = 0
+            else:
+                num_steps = 1 if max_t <= start_t else (math.floor((max_t - start_t) / step_t) + 1)
+        if num_steps > 0:
             cumulative_duration = int(num_steps) * int(per_step_dur)
             ctx.duration_seconds = max(ctx.duration_seconds or 0, cumulative_duration)
     elif tool_name == "start_verification_run" and isinstance(details, dict):
