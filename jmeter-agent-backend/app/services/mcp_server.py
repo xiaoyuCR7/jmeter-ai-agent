@@ -36,6 +36,14 @@ class MCPResource:
 
 
 @dataclass
+class MCPResourceTemplate:
+    uriTemplate: str
+    name: str
+    description: str
+    mimeType: str = "application/json"
+
+
+@dataclass
 class MCPPrompt:
     name: str
     description: str
@@ -79,6 +87,7 @@ class MCPServer:
     MAX_SESSION_REQUESTS = 4096
     RESPONSE_QUEUE_SIZE = 64
     REQUEST_TIMEOUT_SECONDS = 300
+    PAGE_SIZE = 100
 
     def __init__(self, name: str = "jmeter-agent", version: str = "1.0.0"):
         self.name = name
@@ -87,6 +96,7 @@ class MCPServer:
         from app.services.ai.agent.tool_registry import ToolRegistry
         self._tool_registry = ToolRegistry(source='mcp')
         self._resources: Dict[str, MCPResource] = {}
+        self._resource_templates: Dict[str, MCPResourceTemplate] = {}
         self._prompts: Dict[str, MCPPrompt] = {}
         self._sessions: Dict[str, MCPSession] = {}
         self._http_requests: Dict[tuple, asyncio.Task] = {}
@@ -109,6 +119,12 @@ class MCPServer:
     def register_resource(self, uri: str, name: str, description: str, mime: str = "application/json"):
         self._resources[uri] = MCPResource(
             uri=uri, name=name, description=description, mimeType=mime,
+        )
+
+    def register_resource_template(self, uri_template: str, name: str, description: str,
+                                   mime: str = "application/json"):
+        self._resource_templates[uri_template] = MCPResourceTemplate(
+            uriTemplate=uri_template, name=name, description=description, mimeType=mime,
         )
 
     def register_prompt(self, name: str, description: str, arguments: list[dict] = None):
@@ -152,9 +168,20 @@ class MCPServer:
             "resource://reports", "Test Reports",
             "Parsed performance test reports",
         )
+        self.register_resource_template(
+            "resource://executions/{id}",
+            "Execution Detail",
+            "Full detail for a single test execution",
+        )
+        self.register_resource_template(
+            "resource://executions/{id}/evidence",
+            "Execution Evidence",
+            "Structured evidence pack (requirements, baseline diff, server metrics) for a single execution",
+        )
 
     def register_all_prompts(self):
         """Register pre-built prompt templates for common workflows."""
+        lang_arg = {"name": "language", "description": "Prompt language: zh (default) or en", "required": False}
         self.register_prompt(
             "workflow-from-api-doc",
             "Full performance test workflow from API documentation",
@@ -162,6 +189,7 @@ class MCPServer:
                 {"name": "api_doc", "description": "API documentation (OpenAPI/Swagger or free text)", "required": True},
                 {"name": "test_types", "description": "Test types: baseline, concurrency, stress, etc.", "required": False},
                 {"name": "execute", "description": "Whether to automatically execute tests", "required": False},
+                lang_arg,
             ],
         )
         self.register_prompt(
@@ -170,6 +198,7 @@ class MCPServer:
             [
                 {"name": "project_id", "description": "Target project", "required": True},
                 {"name": "document", "description": "Requirement / test plan document text", "required": True},
+                lang_arg,
             ],
         )
         self.register_prompt(
@@ -177,6 +206,7 @@ class MCPServer:
             "Evidence-based analysis of a finished run against requirements, baseline and server metrics",
             [
                 {"name": "execution_id", "description": "Finished execution to analyse", "required": True},
+                lang_arg,
             ],
         )
     # ── JSON-RPC Request Handling ────────────────────────
@@ -267,6 +297,21 @@ class MCPServer:
             while not session.queue.empty():
                 session.queue.get_nowait()
 
+    async def close_http_session(self, http_session: str) -> int:
+        """Cancel all in-flight Streamable HTTP requests associated with ``http_session``."""
+        if not http_session:
+            return 0
+        matching_keys = [key for key in list(self._http_requests.keys()) if key[0] == http_session]
+        tasks = []
+        for key in matching_keys:
+            task = self._http_requests.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return len(tasks)
+
     def submit(self, session: MCPSession, raw_body):
         """Accept work without awaiting a tool. Only the owning SSE stream gets replies."""
         if session.closed:
@@ -333,6 +378,7 @@ class MCPServer:
             "tools/list": self._handle_tools_list,
             "tools/call": self._handle_tools_call,
             "resources/list": self._handle_resources_list,
+            "resources/templates/list": self._handle_resource_templates_list,
             "resources/read": self._handle_resources_read,
             "prompts/list": self._handle_prompts_list,
             "prompts/get": self._handle_prompts_get,
@@ -390,6 +436,19 @@ class MCPServer:
 
     # ── Tools ────────────────────────────────────────────
 
+    def _paginate(self, items: list, params: dict) -> tuple[list, Optional[str]]:
+        cursor = params.get("cursor")
+        offset = 0
+        if cursor is not None:
+            if not isinstance(cursor, str) or not cursor.isdigit():
+                raise MCPError(-32602, "Invalid cursor")
+            offset = int(cursor)
+        page_size = max(1, int(self.PAGE_SIZE))
+        page = items[offset:offset + page_size]
+        next_offset = offset + page_size
+        next_cursor = str(next_offset) if next_offset < len(items) else None
+        return page, next_cursor
+
     async def _handle_tools_list(self, params: dict) -> dict:
         tools = []
         for name, tool in self._tools.items():
@@ -405,7 +464,11 @@ class MCPServer:
                     "destructiveHint": tool.risk in ('write', 'execute'),
                 },
             })
-        return {"tools": tools}
+        page, next_cursor = self._paginate(tools, params)
+        resp: dict[str, Any] = {"tools": page}
+        if next_cursor is not None:
+            resp["nextCursor"] = next_cursor
+        return resp
 
     async def _handle_tools_call(self, params: dict) -> dict:
         tool_name = params.get("name", "")
@@ -420,7 +483,16 @@ class MCPServer:
         # Reported in the result, not as a protocol error, so the model sees it and can correct itself.
         argument_error = self._tool_registry.validate_arguments(tool_name, arguments)
         if argument_error:
-            return {"content": [{"type": "text", "text": argument_error}], "isError": True}
+            err_payload = {
+                "status": "invalid_arguments",
+                "error_code": "invalid_arguments",
+                "error": argument_error,
+                "data": None,
+            }
+            return {
+                "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                "isError": True,
+            }
 
         meta = params.get("_meta")
         ticket_id = meta.get("approval_ticket_id") if isinstance(meta, dict) else None
@@ -429,7 +501,17 @@ class MCPServer:
             arguments,
             approval_ticket_id=ticket_id if isinstance(ticket_id, str) and ticket_id.strip() else None,
         )
-        result = outcome.data if outcome.success else {'error': outcome.error, 'data': outcome.data}
+        if outcome.success:
+            result = outcome.data
+        else:
+            is_approval = isinstance(outcome.data, dict) and outcome.data.get("status") == "approval_required"
+            error_code = "approval_required" if is_approval else "tool_error"
+            result = {
+                "status": error_code,
+                "error_code": error_code,
+                "error": outcome.error,
+                "data": outcome.data,
+            }
         content = json.dumps(result, ensure_ascii=False, default=str) if isinstance(result, dict) else str(result)
         return {"content": [{"type": "text", "text": content}], "isError": not outcome.success}
 
@@ -444,7 +526,26 @@ class MCPServer:
                 "description": res.description,
                 "mimeType": res.mimeType,
             })
-        return {"resources": resources}
+        page, next_cursor = self._paginate(resources, params)
+        resp: dict[str, Any] = {"resources": page}
+        if next_cursor is not None:
+            resp["nextCursor"] = next_cursor
+        return resp
+
+    async def _handle_resource_templates_list(self, params: dict) -> dict:
+        templates = []
+        for uri_tpl, tpl in self._resource_templates.items():
+            templates.append({
+                "uriTemplate": tpl.uriTemplate,
+                "name": tpl.name,
+                "description": tpl.description,
+                "mimeType": tpl.mimeType,
+            })
+        page, next_cursor = self._paginate(templates, params)
+        resp: dict[str, Any] = {"resourceTemplates": page}
+        if next_cursor is not None:
+            resp["nextCursor"] = next_cursor
+        return resp
 
     async def _handle_resources_read(self, params: dict) -> dict:
         uri = params.get("uri", "")
@@ -505,8 +606,36 @@ class MCPServer:
             data = json.dumps(result, ensure_ascii=False, default=str)
         elif uri == "resource://executions":
             from app.services.db_store import db_store
-            result = await db_store.list_executions(limit=200)
+            raw = await db_store.list_executions(limit=200)
+            _BULKY_KEYS = {
+                "jtl_content", "raw_output", "ai_analysis", "endpoints",
+                "error_samples", "time_series", "server_metrics", "report_data",
+            }
+            slimmed = [
+                {k: v for k, v in item.items() if k not in _BULKY_KEYS}
+                if isinstance(item, dict) else item
+                for item in raw.get("executions", [])
+            ]
+            result = {"executions": slimmed, "total": raw.get("total", len(slimmed))}
             data = json.dumps(result, ensure_ascii=False, default=str)
+        elif uri.startswith("resource://executions/") and uri.endswith("/evidence"):
+            exec_id = uri[len("resource://executions/"):-len("/evidence")].strip("/")
+            if not exec_id or "/" in exec_id:
+                raise MCPError(-32602, f"Invalid execution evidence URI: {uri}")
+            from app.services.ai.agent.tools.evidence import get_execution_evidence
+            evidence = await get_execution_evidence(execution_id=exec_id)
+            if isinstance(evidence, dict) and evidence.get("error"):
+                raise MCPError(-32602, str(evidence["error"]))
+            data = json.dumps(evidence, ensure_ascii=False, default=str)
+        elif uri.startswith("resource://executions/"):
+            exec_id = uri[len("resource://executions/"):].strip("/")
+            if not exec_id or "/" in exec_id:
+                raise MCPError(-32602, f"Invalid execution URI: {uri}")
+            from app.services.storage import store
+            item = await store.get_execution_full(exec_id)
+            if item is None:
+                raise MCPError(-32602, f"Execution not found: {exec_id}")
+            data = json.dumps(item, ensure_ascii=False, default=str)
         elif uri == "resource://baselines":
             from app.services.db_store import db_store
             result = await db_store.list_baselines()
@@ -536,7 +665,11 @@ class MCPServer:
                 "description": prompt.description,
                 "arguments": prompt.arguments,
             })
-        return {"prompts": prompts}
+        page, next_cursor = self._paginate(prompts, params)
+        resp: dict[str, Any] = {"prompts": page}
+        if next_cursor is not None:
+            resp["nextCursor"] = next_cursor
+        return resp
 
     async def _handle_prompts_get(self, params: dict) -> dict:
         name = params.get("name", "")
@@ -553,36 +686,70 @@ class MCPServer:
         if missing:
             raise MCPError(-32602, f"Missing required prompt arguments: {', '.join(missing)}")
 
+        lang = (arguments.get("language") or "zh").strip().lower()
+        use_en = lang.startswith("en")
+
         # Build the prompt message from the template
         if name == "workflow-from-api-doc":
             api_doc = arguments.get("api_doc", "")
             test_types = arguments.get("test_types", "baseline + concurrency")
             execute = arguments.get("execute", "false")
-            text = (
-                f"请完成以下端到端性能测试工作流：\n\n"
-                f"测试类型: {test_types}\n"
-                f"执行测试: {execute}\n\n"
-                f"API文档:\n{api_doc}\n\n"
-                f"请：1) 提取接口 2) 创建项目 3) 生成测试计划 4) 检查资源 5) 执行测试 6) 分析结果"
-            )
+            if use_en:
+                text = (
+                    f"Complete the following end-to-end performance testing workflow:\n\n"
+                    f"Test types: {test_types}\n"
+                    f"Execute tests: {execute}\n\n"
+                    f"API documentation:\n{api_doc}\n\n"
+                    f"Steps: 1) Extract endpoints 2) Create project 3) Generate test plan "
+                    f"4) Check resources 5) Execute test 6) Analyze results"
+                )
+            else:
+                text = (
+                    f"请完成以下端到端性能测试工作流：\n\n"
+                    f"测试类型: {test_types}\n"
+                    f"执行测试: {execute}\n\n"
+                    f"API文档:\n{api_doc}\n\n"
+                    f"请：1) 提取接口 2) 创建项目 3) 生成测试计划 4) 检查资源 5) 执行测试 6) 分析结果"
+                )
         elif name == "requirements-to-plan":
-            text = (
-                f"项目: {arguments.get('project_id', '')}\n\n"
-                "1) 调用 extract_performance_requirements 从下面文档提取性能需求草稿；"
-                "逐条核对 source_verified=false 的条目并向我确认，再调用 save_performance_requirements 保存。\n"
-                "2) 按需求中的 load_profile（并发、加压、时长、目标 TPS）和涉及的接口生成测试计划，并用 validate_jmx 校验。\n"
-                "3) 列出无法从文档确定、需要我补充的信息。\n\n"
-                f"文档：\n{arguments.get('document', '')}"
-            )
+            if use_en:
+                text = (
+                    f"Project: {arguments.get('project_id', '')}\n\n"
+                    "1) Call extract_performance_requirements to extract draft performance requirements from the document below; "
+                    "review every item with source_verified=false and confirm with me before calling save_performance_requirements.\n"
+                    "2) Generate a test plan matching the load_profile (concurrency, ramp-up, duration, target TPS) and endpoints, "
+                    "then validate it with validate_jmx.\n"
+                    "3) List any missing details that cannot be determined from the document.\n\n"
+                    f"Document:\n{arguments.get('document', '')}"
+                )
+            else:
+                text = (
+                    f"项目: {arguments.get('project_id', '')}\n\n"
+                    "1) 调用 extract_performance_requirements 从下面文档提取性能需求草稿；"
+                    "逐条核对 source_verified=false 的条目并向我确认，再调用 save_performance_requirements 保存。\n"
+                    "2) 按需求中的 load_profile（并发、加压、时长、目标 TPS）和涉及的接口生成测试计划，并用 validate_jmx 校验。\n"
+                    "3) 列出无法从文档确定、需要我补充的信息。\n\n"
+                    f"文档：\n{arguments.get('document', '')}"
+                )
         elif name == "analyze-execution":
             from app.services.ai.prompts.analysis_rules import ANALYSIS_RULES
-            text = (
-                f"{ANALYSIS_RULES}\n\n请分析执行 {arguments.get('execution_id', '')}：\n"
-                "1) 先调用 get_execution_evidence 获取需求判定、基线/上次对比和服务端指标；必要时调用 parse_jtl_report 查看接口明细。\n"
-                "2) 结论逐条引用需求编号（如 R1）说明是否达标；所有数字必须来自证据。\n"
-                "3) 对不达标或退化项，结合服务端指标给出根因；证据不足时标注为【假设】并说明验证方法。\n"
-                "4) 给出按优先级排序的优化建议。"
-            )
+            if use_en:
+                text = (
+                    f"{ANALYSIS_RULES}\n\nAnalyze execution {arguments.get('execution_id', '')}:\n"
+                    "1) Call get_execution_evidence first for requirement verdicts, baseline/previous-run diffs, and server metrics; "
+                    "call parse_jtl_report if endpoint-level details are needed.\n"
+                    "2) Cite each requirement ID (e.g. R1) and state pass/fail; every number must come from evidence.\n"
+                    "3) For failures or regressions, explain root causes using server metrics; mark unsupported inferences as [Hypothesis] with verification steps.\n"
+                    "4) Provide prioritized optimization recommendations."
+                )
+            else:
+                text = (
+                    f"{ANALYSIS_RULES}\n\n请分析执行 {arguments.get('execution_id', '')}：\n"
+                    "1) 先调用 get_execution_evidence 获取需求判定、基线/上次对比和服务端指标；必要时调用 parse_jtl_report 查看接口明细。\n"
+                    "2) 结论逐条引用需求编号（如 R1）说明是否达标；所有数字必须来自证据。\n"
+                    "3) 对不达标或退化项，结合服务端指标给出根因；证据不足时标注为【假设】并说明验证方法。\n"
+                    "4) 给出按优先级排序的优化建议。"
+                )
         else:
             text = f"Prompt: {name}"
 
