@@ -122,6 +122,11 @@ All built-in MCP tools carry an explicit risk tier (`read`, `draft`, `write`, `e
 | `propose_hypothesis` | `write` | Record a falsifiable `untested` hypothesis with optional structured prediction for later runs |
 | `decide_hypothesis` | `write` | Settle a hypothesis as `confirmed`, `refuted`, or `deprecated` with an audit note |
 | `save_experience` | `write` | Save a human-confirmed team experience into project memory (policy-controlled) |
+| `list_approval_tickets` | `read` | List headless/MCP approval tickets with status/project filters and pagination |
+| `get_approval_ticket_status` | `read` | Check the current status of a single approval ticket |
+| `list_executions` | `read` | List recent load test executions with slim summary metrics and pagination |
+| `list_capacity_searches` | `read` | List capacity search experiments with plan/project/status filters |
+| `cancel_capacity_search` | `write` | Cancel a running capacity search experiment and its active step run |
 | `trial_run_plan` | `execute` | 1-user, 1-iteration preflight check (does not pollute run history) |
 | `execute_test` | `execute` | Launch a sustained JMeter load test asynchronously |
 | `execute_distributed` | `execute` | Launch a distributed JMeter load test |

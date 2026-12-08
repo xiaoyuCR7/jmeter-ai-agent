@@ -122,6 +122,11 @@ pip install -r jmeter-agent-backend/requirements.txt
 | `propose_hypothesis` | `write` | 基于某次执行提出可证伪假设（严格写入 `untested` 状态，支持结构化预测） |
 | `decide_hypothesis` | `write` | 人工/审批决断假设为 `confirmed`、`refuted` 或 `deprecated` 并记录备注 |
 | `save_experience` | `write` | 保存团队确认的经验条目到项目知识库（受策略审批控制） |
+| `list_approval_tickets` | `read` | 分页查询 Headless/MCP 审批单列表（支持状态与项目筛选，参数自动脱敏） |
+| `get_approval_ticket_status` | `read` | 查询单个审批单的最新状态（pending/approved/denied/expired/consumed） |
+| `list_executions` | `read` | 分页列出历史压测执行记录与核心精简指标 |
+| `list_capacity_searches` | `read` | 列出容量探索实验列表（支持按计划、项目、状态筛选） |
+| `cancel_capacity_search` | `write` | 取消运行中的容量探索实验并停止当前步进任务 |
 | `trial_run_plan` | `execute` | 1 用户 1 轮次预检试跑（不污染正式执行历史） |
 | `execute_test` | `execute` | 异步启动持续 JMeter 压测 |
 | `execute_distributed` | `execute` | 启动分布式 JMeter 压测 |
