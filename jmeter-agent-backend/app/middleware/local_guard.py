@@ -60,13 +60,16 @@ class TrustedHostMiddleware:
             is_loopback = local_access.is_loopback_client(scope)
             if settings.DEPLOY_MODE == 'local' and not is_loopback:
                 return await _deny(scope, receive, send, 403, 'Only this machine may connect')
-            raw_hosts = [v.decode('latin-1') for k, v in scope.get('headers', []) if k.lower() == b'host']
-            is_loopback_health = (
+            is_health_probe = (
                 scope['type'] == 'http'
                 and scope.get('method', 'GET') in ('GET', 'HEAD')
                 and _route_path(scope) == '/health'
-                and is_loopback
             )
+            # In headless deployments behind K8s kubelet or AWS ALB, internal/private /health probes send pod/node IPs as Host.
+            if is_health_probe and settings.DEPLOY_MODE == 'headless' and local_access.is_private_or_loopback_client(scope):
+                return await self.app(scope, receive, send)
+            raw_hosts = [v.decode('latin-1') for k, v in scope.get('headers', []) if k.lower() == b'host']
+            is_loopback_health = is_health_probe and is_loopback
             allowed = (self.allowed_hosts | _LOOPBACK_HOSTS) if is_loopback_health else self.allowed_hosts
             try:
                 parsed = urlsplit('//' + raw_hosts[0]) if len(raw_hosts) == 1 else None
@@ -92,9 +95,13 @@ class OriginGuardMiddleware:
             origin = connection.headers.get('origin')
             method = scope.get('method', 'GET')
             same_origin = str(connection.base_url).rstrip('/').replace('ws://', 'http://').replace('wss://', 'https://')
+            allowed_same_origins = {same_origin}
+            raw_xfp = (connection.headers.get('x-forwarded-proto') or '').split(',')[0].strip().lower()
+            if raw_xfp in ('http', 'https') and connection.base_url.netloc:
+                allowed_same_origins.add(f"{raw_xfp}://{connection.base_url.netloc}")
             check = method not in ('GET', 'HEAD', 'OPTIONS') or scope['type'] == 'websocket' \
                 or _route_path(scope).startswith('/api/v1/mcp/')
-            if check and origin and origin != same_origin and origin not in settings.CORS_ORIGINS:
+            if check and origin and origin not in allowed_same_origins and origin not in settings.CORS_ORIGINS:
                 return await _deny(scope, receive, send, 403, 'Origin not allowed')
         return await self.app(scope, receive, send)
 
