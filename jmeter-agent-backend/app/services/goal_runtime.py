@@ -11,7 +11,7 @@ Hard architectural invariant:
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -161,20 +161,23 @@ class GoalRuntime:
         self._task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._locks: dict[str, asyncio.Lock] = {}
+        self._lock_refs: dict[str, int] = {}
         self._admission_lock = asyncio.Lock()
         self._owner_id = f"grt-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
     def _prune_locks(self) -> None:
         if len(self._locks) <= 256:
             return
-        idle = [gid for gid, lk in self._locks.items() if not lk.locked()]
+        idle = [gid for gid, lk in self._locks.items() if self._lock_refs.get(gid, 0) == 0 and not lk.locked()]
         for gid in idle[: max(0, len(self._locks) - 128)]:
             self._locks.pop(gid, None)
+            self._lock_refs.pop(gid, None)
 
     def _drop_lock_if_idle(self, goal_id: str) -> None:
         lk = self._locks.get(goal_id)
-        if lk is not None and not lk.locked():
+        if lk is not None and self._lock_refs.get(goal_id, 0) == 0 and not lk.locked():
             self._locks.pop(goal_id, None)
+            self._lock_refs.pop(goal_id, None)
 
     def _lock_for(self, goal_id: str) -> asyncio.Lock:
         lock = self._locks.get(goal_id)
@@ -183,6 +186,20 @@ class GoalRuntime:
             lock = asyncio.Lock()
             self._locks[goal_id] = lock
         return lock
+
+    @asynccontextmanager
+    async def _hold_lock(self, goal_id: str):
+        lock = self._lock_for(goal_id)
+        self._lock_refs[goal_id] = self._lock_refs.get(goal_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._lock_refs.get(goal_id, 1) - 1
+            if remaining <= 0:
+                self._lock_refs.pop(goal_id, None)
+            else:
+                self._lock_refs[goal_id] = remaining
 
     async def _goal_exists(self, goal_id: str) -> bool:
         factory = get_session_factory()
@@ -390,7 +407,7 @@ class GoalRuntime:
         if goal_id not in self._locks and not await self._goal_exists(goal_id):
             raise LookupError(f"Watch goal not found: {goal_id}")
 
-        async with self._lock_for(goal_id), AsyncExitStack() as stack:
+        async with self._hold_lock(goal_id), AsyncExitStack() as stack:
             if act == "resume":
                 await stack.enter_async_context(self._admission_lock)
             factory = get_session_factory()
@@ -594,7 +611,7 @@ class GoalRuntime:
         validate_id(goal_id)
         if goal_id not in self._locks and not await self._goal_exists(goal_id):
             raise LookupError(f"Watch goal not found: {goal_id}")
-        async with self._lock_for(goal_id):
+        async with self._hold_lock(goal_id):
             factory = get_session_factory()
             now = utc_now_naive()
             lease_acquired = await self._acquire_lease(goal_id, now)
@@ -839,6 +856,10 @@ class GoalRuntime:
 
                 alert_delivered = False
                 alert_pending = False
+                cycle_accounted = False
+                became_completed = False
+                completed_runs = 0
+                max_runs_limit: Optional[int] = None
                 if should_alert:
                     alert_payload = {
                         "goal_id": goal_id,
@@ -875,9 +896,25 @@ class GoalRuntime:
                     async with factory() as outbox_session:
                         outbox_goal = await outbox_session.get(WatchGoalModel, goal_id)
                         if outbox_goal is not None:
+                            # Commit watermark + outbox alert + runs_completed accounting atomically so a
+                            # mid-delivery crash never loses cycle accounting or exceeds max_runs on restart.
+                            outbox_goal.runs_completed = int(outbox_goal.runs_completed or 0) + 1
+                            completed_runs = outbox_goal.runs_completed
+                            max_runs_limit = outbox_goal.max_runs
+                            outbox_goal.consecutive_failures = 0
+                            outbox_goal.last_error = None
                             outbox_goal.checkpoint_json = dict(checkpoint)
+                            outbox_goal.last_run_at = finished
                             outbox_goal.updated_at = finished
+                            if outbox_goal.max_runs is not None and outbox_goal.runs_completed >= int(outbox_goal.max_runs):
+                                if outbox_goal.status != "completed":
+                                    became_completed = True
+                                outbox_goal.status = "completed"
+                                outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
+                            elif outbox_goal.status == "active":
+                                outbox_goal.next_run_at = finished + timedelta(seconds=goal_interval)
                             await outbox_session.commit()
+                            cycle_accounted = True
 
                     send_res = await notifications.send_goal_event(
                         "goal.alert",
@@ -928,9 +965,6 @@ class GoalRuntime:
                     "recovered": became_recovered,
                 }
 
-                became_completed = False
-                completed_runs = 0
-                max_runs_limit: Optional[int] = None
                 async with factory() as session:
                     goal = await session.get(WatchGoalModel, goal_id)
                     run_log = await session.get(GoalRunLogModel, run_id)
@@ -941,8 +975,9 @@ class GoalRuntime:
                         run_log.summary_json = run_summary
                         run_log.finished_at = finished
                     if goal is not None:
-                        goal.runs_completed = int(goal.runs_completed or 0) + 1
-                        completed_runs = goal.runs_completed
+                        if not cycle_accounted:
+                            goal.runs_completed = int(goal.runs_completed or 0) + 1
+                        completed_runs = int(goal.runs_completed or 0)
                         max_runs_limit = goal.max_runs
                         goal.consecutive_failures = 0
                         goal.last_error = None
