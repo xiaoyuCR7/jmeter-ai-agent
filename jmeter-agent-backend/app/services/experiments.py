@@ -31,16 +31,47 @@ def _is_native_plan(plan) -> bool:
 
 
 def _prepare_native_spec_and_headers(plan, threads: Optional[int] = None) -> tuple[dict, dict[str, str]]:
-    """Load a native workload JSON spec, apply thread/concurrency override, and re-inject api_key_env."""
+    """Load a native workload JSON spec, validate concurrency & credential/destination policy, and re-inject api_key_env."""
+    from app.services.ai.agent.tools.benchmark import _API_KEY_ENV_PREFIX
+    from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+    from app.services.policy import _matches_patterns, _normalize_host, load_policy
+
     with open(plan.jmx_path, 'r', encoding='utf-8') as f:
         spec = json.load(f)
     if not isinstance(spec, dict):
         raise ValueError('Native workload specification must be a JSON object')
+    effective_concurrency = int(threads) if (threads is not None and threads >= 1) else int(spec.get('concurrency') or 1)
+    if effective_concurrency > MAX_WORKLOAD_CONCURRENCY:
+        raise ValueError(
+            f'Requested concurrency ({effective_concurrency}) exceeds native engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+        )
     if threads is not None and threads >= 1:
-        spec['concurrency'] = int(threads)
+        spec['concurrency'] = effective_concurrency
     runtime_headers: dict[str, str] = {}
     api_key_env = str(spec.get('api_key_env') or '').strip()
     if api_key_env:
+        if not api_key_env.startswith(_API_KEY_ENV_PREFIX) or not api_key_env.replace('_', '').isalnum():
+            raise ValueError(
+                f"api_key_env must start with '{_API_KEY_ENV_PREFIX}' and contain only alphanumeric/underscore characters"
+            )
+        policy_active = settings.DEPLOY_MODE == 'headless' or bool((settings.POLICY_FILE or '').strip())
+        if policy_active:
+            evaluator = load_policy(settings.POLICY_FILE)
+            if evaluator.config is None:
+                raise ValueError(
+                    evaluator.load_error or 'Policy unavailable; refusing to resolve process credential for native replay'
+                )
+            if api_key_env not in evaluator.config.allowed_api_key_envs:
+                raise ValueError(
+                    f"Environment credential '{api_key_env}' is not in policy allowed_api_key_envs"
+                )
+            target_host = _normalize_host(str(spec.get('target_url') or ''))
+            if not target_host:
+                raise ValueError('Native workload target_url host could not be verified against policy')
+            if _matches_patterns(target_host, evaluator.config.denied_hosts):
+                raise ValueError(f"Target host '{target_host}' matches policy denied_hosts")
+            if evaluator.config.allowed_hosts and not _matches_patterns(target_host, evaluator.config.allowed_hosts):
+                raise ValueError(f"Target host '{target_host}' is not in policy allowed_hosts")
         token_val = os.environ.get(api_key_env, '').strip()
         if token_val:
             protocol = str(spec.get('protocol') or 'openai_sse').strip().lower()
@@ -334,6 +365,13 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         validated_callback_url = await asyncio.to_thread(
             notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
         )
+    if _is_native_plan(plan):
+        from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+        if max_threads > MAX_WORKLOAD_CONCURRENCY or start_threads > MAX_WORKLOAD_CONCURRENCY:
+            raise ValueError(
+                f'Native capacity search load ({max(start_threads, max_threads)}) exceeds '
+                f'engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+            )
     steps = capacity_steps(start_threads, max_threads, factor)
     step0_violation = _check_step_policy(
         plan,

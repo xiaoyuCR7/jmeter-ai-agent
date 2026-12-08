@@ -209,6 +209,8 @@ async def run_llm_benchmark(
         "first_token_timeout_seconds": max(0.5, float(first_token_timeout_seconds or 15.0)),
         "request_timeout_seconds": max(1.0, float(request_timeout_seconds or 60.0)),
     }
+    if api_key_env and str(api_key_env).strip():
+        workload_spec["api_key_env"] = str(api_key_env).strip()
 
     shown = approved_details.get() or {}
     execution = await _submit_native_with_production_confirmation(
@@ -463,6 +465,8 @@ async def run_mcp_benchmark(
         "ramp_up_seconds": max(0.0, float(ramp_up_seconds or 0)),
         "request_timeout_seconds": max(1.0, float(request_timeout_seconds or 30.0)),
     }
+    if api_key_env and str(api_key_env).strip():
+        workload_spec["api_key_env"] = str(api_key_env).strip()
     execution = await _submit_native_with_production_confirmation(
         "run_mcp_benchmark",
         workload_spec,
