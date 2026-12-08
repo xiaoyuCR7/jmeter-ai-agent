@@ -21,15 +21,24 @@ async def list_approval_tickets(
     norm_status = status.strip() if isinstance(status, str) and status.strip() else None
     if norm_status == "all":
         norm_status = None
+    all_tickets = await confirmations.list_tickets(status=norm_status, limit=None, offset=0)
     if project_id and project_id.strip():
-        all_tickets = await confirmations.list_tickets(status=norm_status, limit=None, offset=0)
         pid = project_id.strip()
-        filtered = [t for t in all_tickets if (t.get("project") or "") == pid]
+        from app.services.storage import store
+        proj = store.get_project(pid)
+        accepted = {pid}
+        if proj is not None and proj.name:
+            accepted.add(proj.name)
+        filtered = [
+            t for t in all_tickets
+            if (t.get("project") or "") in accepted
+            or ((t.get("arguments") or {}).get("project_id") == pid)
+        ]
         total = len(filtered)
         page = filtered[offset : offset + limit]
     else:
-        page = await confirmations.list_tickets(status=norm_status, limit=limit, offset=offset)
-        total = len(page)
+        total = len(all_tickets)
+        page = all_tickets[offset : offset + limit]
     return {
         "tickets": page,
         "count": len(page),
@@ -64,7 +73,8 @@ async def list_executions(
     )
     items = []
     for exe in raw.get("executions", []):
-        summary = exe.get("summary") if isinstance(exe.get("summary"), dict) else {}
+        raw_summary = exe.get("summary_data") if isinstance(exe.get("summary_data"), dict) else exe.get("summary")
+        summary = raw_summary if isinstance(raw_summary, dict) else {}
         slim_summary = {}
         for k in ("total_requests", "error_rate", "throughput", "avg_response_time", "p95_response_time", "p99_response_time"):
             if k in summary:
@@ -134,13 +144,14 @@ async def list_capacity_searches(
             "plan_id": s.plan_id,
             "project_id": s.project_id,
             "status": s.status,
-            "start_threads": s.start_threads,
-            "max_threads": s.max_threads,
-            "factor": s.factor,
-            "recommended_threads": getattr(s, "recommended_threads", None),
+            "capacity_threads": getattr(s, "capacity_threads", None),
+            "capacity_throughput": getattr(s, "capacity_throughput", None),
+            "stop_reason": getattr(s, "stop_reason", "") or "",
+            "report_execution_id": getattr(s, "report_execution_id", None),
+            "max_error_rate": getattr(s, "max_error_rate", None),
             "steps_count": len(getattr(s, "steps", []) or []),
-            "created_at": getattr(s, "created_at", None),
-            "finished_at": getattr(s, "finished_at", None),
+            "created_at": s.created_at.isoformat() if hasattr(getattr(s, "created_at", None), "isoformat") else getattr(s, "created_at", None),
+            "finished_at": s.finished_at.isoformat() if hasattr(getattr(s, "finished_at", None), "isoformat") else getattr(s, "finished_at", None),
         }
         for s in page
     ]
@@ -162,7 +173,7 @@ async def cancel_capacity_search(search_id: str) -> dict:
     return {
         "search_id": sid,
         "cancelled": bool(cancelled),
-        "status": "cancelled" if cancelled else getattr(existing, "status", "unknown"),
+        "search_status": "cancelled" if cancelled else getattr(existing, "status", "unknown"),
     }
 
 

@@ -100,6 +100,7 @@ class MCPServer:
         self._prompts: Dict[str, MCPPrompt] = {}
         self._sessions: Dict[str, MCPSession] = {}
         self._http_requests: Dict[tuple, asyncio.Task] = {}
+        self._closed_http_sessions: dict[str, None] = {}
 
     # ── Registration ────────────────────────────────────
 
@@ -297,17 +298,22 @@ class MCPServer:
             while not session.queue.empty():
                 session.queue.get_nowait()
 
+    def is_http_session_closed(self, http_session: str) -> bool:
+        return bool(http_session) and http_session in self._closed_http_sessions
+
     async def close_http_session(self, http_session: str) -> int:
-        """Cancel all in-flight Streamable HTTP requests associated with ``http_session``."""
+        """Terminate ``http_session`` and cancel all in-flight Streamable HTTP requests for it."""
         if not http_session:
             return 0
-        matching_keys = [key for key in list(self._http_requests.keys()) if key[0] == http_session]
-        tasks = []
-        for key in matching_keys:
-            task = self._http_requests.pop(key, None)
-            if task is not None and not task.done():
-                task.cancel()
-                tasks.append(task)
+        self._closed_http_sessions[http_session] = None
+        if len(self._closed_http_sessions) > 4096:
+            self._closed_http_sessions.pop(next(iter(self._closed_http_sessions)), None)
+        tasks = [
+            task for key, task in list(self._http_requests.items())
+            if key[0] == http_session and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         return len(tasks)
@@ -608,8 +614,10 @@ class MCPServer:
             from app.services.db_store import db_store
             raw = await db_store.list_executions(limit=200)
             _BULKY_KEYS = {
-                "jtl_content", "raw_output", "ai_analysis", "endpoints",
-                "error_samples", "time_series", "server_metrics", "report_data",
+                "jtl_content", "raw_output", "ai_analysis", "ai_analysis_data",
+                "summary_data", "endpoints", "error_samples", "time_series",
+                "server_metrics", "report_data", "resource_snapshot_pre",
+                "resource_snapshot_post", "context_snapshot",
             }
             slimmed = [
                 {k: v for k, v in item.items() if k not in _BULKY_KEYS}
@@ -635,7 +643,8 @@ class MCPServer:
             item = await store.get_execution_full(exec_id)
             if item is None:
                 raise MCPError(-32602, f"Execution not found: {exec_id}")
-            data = json.dumps(item, ensure_ascii=False, default=str)
+            payload = item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            data = json.dumps(payload, ensure_ascii=False, default=str)
         elif uri == "resource://baselines":
             from app.services.db_store import db_store
             result = await db_store.list_baselines()

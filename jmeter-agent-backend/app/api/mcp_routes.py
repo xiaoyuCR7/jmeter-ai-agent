@@ -96,6 +96,9 @@ async def mcp_streamable_http(request: Request):
     version = request.headers.get("mcp-protocol-version")
     if version and version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise HTTPException(400, f"Unsupported MCP protocol version: {version}")
+    session_id = request.headers.get("mcp-session-id", "").strip()
+    if session_id and mcp_server.is_http_session_closed(session_id):
+        raise HTTPException(404, "MCP session has been terminated")
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)

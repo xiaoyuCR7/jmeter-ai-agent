@@ -97,43 +97,49 @@ async def test_operations_tools_end_to_end(monkeypatch, tmp_path):
         missing_res = await get_approval_ticket_status(ticket_id="missing-ticket")
         assert "error" in missing_res
 
-        monkeypatch.setattr(
-            db_store.db_store,
-            "list_executions",
-            AsyncMock(return_value={"executions": [{"id": "exec-1", "status": "completed"}], "total": 1}),
-        )
-        execs = await list_executions(limit=5)
+        # Real DBStore.list_executions with test_plan_id/status filters and persisted summary_data
+        await db_store.db_store.create_project({"id": "p1", "name": "Checkout", "base_url": "https://example.com"})
+        await db_store.db_store.create_test_plan({
+            "id": "plan-1", "project_id": "p1", "name": "Smoke", "jmx_path": "smoke.jmx", "test_type": "baseline",
+        })
+        await db_store.db_store.create_execution({
+            "id": "exec-1",
+            "project_id": "p1",
+            "test_plan_id": "plan-1",
+            "status": "completed",
+            "jmx_path": "smoke.jmx",
+            "summary_data": {"total_requests": 100, "error_rate": 0.0, "throughput": 50.5, "p95_response_time": 42.0},
+        })
+        execs = await list_executions(project_id="p1", test_plan_id="plan-1", status="completed", limit=5)
         assert execs["total"] == 1
         assert execs["executions"][0]["id"] == "exec-1"
+        assert execs["executions"][0]["summary"]["throughput"] == 50.5
+        assert (await list_executions(project_id="p1", test_plan_id="plan-1", status="failed", limit=5))["total"] == 0
 
-        from types import SimpleNamespace
-        fake_search = SimpleNamespace(
+        # Real CapacitySearch instance serialization (no non-existent attributes)
+        real_search = experiments.CapacitySearch(
             id="cs-1",
             plan_id="plan-1",
             project_id="p1",
             status="running",
-            start_threads=10,
-            max_threads=100,
-            factor=2.0,
-            created_at="2026-12-07T00:00:00",
-            steps=[],
-            conclusion=None,
-            to_dict=lambda: {"id": "cs-1", "plan_id": "plan-1", "project_id": "p1", "status": "running"},
+            max_error_rate=5.0,
+            steps=[experiments.CapacityStep(threads=10, status="passed")],
+            capacity_threads=10,
+            capacity_throughput=120.5,
         )
-        monkeypatch.setattr(experiments, "list_searches", lambda plan_id: [fake_search])
+        monkeypatch.setattr(experiments, "list_searches", lambda plan_id: [real_search])
         searches = await list_capacity_searches(plan_id="plan-1", project_id="p1")
         assert searches["total"] == 1
         assert searches["searches"][0]["id"] == "cs-1"
+        assert searches["searches"][0]["capacity_threads"] == 10
+        assert searches["searches"][0]["steps_count"] == 1
 
-        fake_cancelled = SimpleNamespace(
-            id="cs-1",
-            status="cancelled",
-            to_dict=lambda: {"id": "cs-1", "status": "cancelled"},
-        )
-        monkeypatch.setattr(experiments, "load_search", lambda sid: fake_search if sid == "cs-1" else None)
-        monkeypatch.setattr(experiments, "cancel_search", AsyncMock(return_value=fake_cancelled))
+        monkeypatch.setattr(experiments, "load_search", lambda sid: real_search if sid == "cs-1" else None)
+        monkeypatch.setattr(experiments, "cancel_search", AsyncMock(return_value=True))
         cancelled = await cancel_capacity_search(search_id="cs-1")
-        assert cancelled.get("status") == "cancelled" or cancelled.get("search", {}).get("status") == "cancelled"
+        assert cancelled["cancelled"] is True
+        assert cancelled["search_status"] == "cancelled"
+        assert "status" not in cancelled
     finally:
         if db_mod._engine is not None:
             await db_mod._engine.dispose()
@@ -166,9 +172,9 @@ async def test_mcp_resource_templates_and_single_item_resources(monkeypatch):
                     {
                         "id": "exec-42",
                         "status": "completed",
-                        "jtl_content": "HUGE_BLOB",
-                        "ai_analysis": {"text": "HUGE_REPORT"},
-                        "endpoints": [{"label": "a"}],
+                        "ai_analysis_data": {"text": "HUGE_REPORT"},
+                        "summary_data": {"total_requests": 1000, "timeline_segments": []},
+                        "context_snapshot": {"huge": True},
                     }
                 ],
                 "total": 1,
@@ -182,22 +188,27 @@ async def test_mcp_resource_templates_and_single_item_resources(monkeypatch):
     assert payload["total"] == 1
     row = payload["executions"][0]
     assert row["id"] == "exec-42"
-    assert "jtl_content" not in row
-    assert "ai_analysis" not in row
-    assert "endpoints" not in row
+    assert "ai_analysis_data" not in row
+    assert "summary_data" not in row
+    assert "context_snapshot" not in row
 
-    # Single execution resource
-    monkeypatch.setattr(
-        storage.store,
-        "get_execution_full",
-        AsyncMock(return_value={"id": "exec-42", "status": "completed", "summary": {"tps": 120}}),
+    # Single execution resource returns serialized TestExecutionInfo JSON object
+    from app.models.schemas import TestExecutionInfo, TestExecutionStatus
+    real_exec = TestExecutionInfo(
+        id="exec-42",
+        project_id="p1",
+        test_plan_id="plan-1",
+        status=TestExecutionStatus.COMPLETED,
+        jmx_path="smoke.jmx",
     )
+    monkeypatch.setattr(storage.store, "get_execution_full", AsyncMock(return_value=real_exec))
     detail_resp = await server.handle_request(
         json.dumps(_rpc("resources/read", 3, {"uri": "resource://executions/exec-42"}))
     )
     detail = json.loads(detail_resp["result"]["contents"][0]["text"])
+    assert isinstance(detail, dict)
     assert detail["id"] == "exec-42"
-    assert detail["summary"]["tps"] == 120
+    assert detail["status"] == "completed"
 
     # Single execution evidence resource
     monkeypatch.setattr(
@@ -339,6 +350,14 @@ async def test_mcp_http_delete_cancels_inflight_session_and_get_allow_header(mon
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
         res = await req_task
         assert res["error"]["code"] == -32800
+
+        # Subsequent POST using the terminated Mcp-Session-Id must receive HTTP 404
+        after_del = await client.post(
+            "/api/v1/mcp",
+            json=_rpc("ping", 100),
+            headers={"Mcp-Session-Id": "sess-abc"},
+        )
+        assert after_del.status_code == 404
 
 
 # ── Module C: Modularization & Backward-Compatible Re-Exports ────────────────

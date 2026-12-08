@@ -150,8 +150,8 @@ class AsyncBufferedStreamWriter:
                 if handle is not None:
                     try:
                         handle.close()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        self.writer_errors.append(exc)
             self._jtl_file = None
             self._stream_file = None
             self._jtl_writer = None
