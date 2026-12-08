@@ -7,6 +7,7 @@ the JMeter Agent as a tool in their workflow.
 Spec: https://spec.modelcontextprotocol.io/
 """
 
+import copy
 import json
 import asyncio
 import logging
@@ -63,7 +64,7 @@ class MCPSession:
 
 
 # Newest first; an unknown client version gets the newest one we speak.
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
 class MCPTransportError(Exception):
@@ -246,8 +247,9 @@ class MCPServer:
                 if task:
                     task.cancel()
             return None
-        key = (http_session, body["id"])
-        if key in self._http_requests:
+        scope_key = http_session if http_session else f"__anon__:{secrets.token_hex(8)}"
+        key = (scope_key, body["id"])
+        if http_session and key in self._http_requests:
             return self._error_response(body["id"], -32600, "Request ID already in progress")
         task = asyncio.create_task(self._execute_request(body))
         self._http_requests[key] = task
@@ -428,8 +430,10 @@ class MCPServer:
                 "execute_test, execute_distributed, run_llm_benchmark, and run_mcp_benchmark return once the run has started; avoid tight-loop polling "
                 "— check status at intervals proportional to the planned duration to avoid burning quotas. "
                 "When a call returns status=approval_required with a ticket_id, ask the user to approve it via "
-                "POST /api/v1/approvals/{ticket_id}/decide, then retry the exact call with "
-                "_meta.approval_ticket_id set to that ticket_id. "
+                "POST /api/v1/approvals/{ticket_id}/decide, then retry the exact call passing "
+                "approval_ticket_id in arguments (or _meta.approval_ticket_id) set to that ticket_id. "
+                "In Zero-LLM-Key mode (no internal LLM key configured on this server), extract structured "
+                "performance requirements yourself from the user's document and call save_performance_requirements directly. "
                 "Poll get_execution_status until it finishes.\n"
                 "Tools that change or run something wait for the user to approve them in the JMeter Agent "
                 "window in local mode, or follow policy.yaml and SQLite approval tickets in headless mode.\n"
@@ -458,13 +462,24 @@ class MCPServer:
     async def _handle_tools_list(self, params: dict) -> dict:
         tools = []
         for name, tool in self._tools.items():
+            schema = copy.deepcopy(tool.inputSchema) if tool.inputSchema else {
+                "type": "object",
+                "properties": {},
+            }
+            if tool.risk in ("write", "execute"):
+                props = schema.setdefault("properties", {})
+                if isinstance(props, dict) and "approval_ticket_id" not in props:
+                    props["approval_ticket_id"] = {
+                        "type": "string",
+                        "description": (
+                            "Optional approved ticket_id returned by a prior approval_required response "
+                            "when retrying this exact tool call."
+                        ),
+                    }
             tools.append({
                 "name": tool.name,
                 "description": tool.description,
-                "inputSchema": tool.inputSchema or {
-                    "type": "object",
-                    "properties": {},
-                },
+                "inputSchema": schema,
                 "annotations": {
                     "readOnlyHint": tool.risk == 'read',
                     "destructiveHint": tool.risk in ('write', 'execute'),
@@ -486,8 +501,26 @@ class MCPServer:
         if not tool:
             raise MCPError(-32602, f"Unknown tool: {tool_name}")
 
+        call_args = dict(arguments) if isinstance(arguments, dict) else arguments
+        arg_ticket_id = None
+        if isinstance(call_args, dict) and "approval_ticket_id" in call_args:
+            raw_arg_ticket = call_args.pop("approval_ticket_id")
+            if raw_arg_ticket is not None and not isinstance(raw_arg_ticket, str):
+                err_payload = {
+                    "status": "invalid_arguments",
+                    "error_code": "invalid_arguments",
+                    "error": "Invalid tool arguments: approval_ticket_id must be a string",
+                    "data": None,
+                }
+                return {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                    "isError": True,
+                }
+            if isinstance(raw_arg_ticket, str) and raw_arg_ticket.strip():
+                arg_ticket_id = raw_arg_ticket.strip()
+
         # Reported in the result, not as a protocol error, so the model sees it and can correct itself.
-        argument_error = self._tool_registry.validate_arguments(tool_name, arguments)
+        argument_error = self._tool_registry.validate_arguments(tool_name, call_args)
         if argument_error:
             err_payload = {
                 "status": "invalid_arguments",
@@ -501,11 +534,14 @@ class MCPServer:
             }
 
         meta = params.get("_meta")
-        ticket_id = meta.get("approval_ticket_id") if isinstance(meta, dict) else None
+        meta_ticket_id = meta.get("approval_ticket_id") if isinstance(meta, dict) else None
+        resolved_ticket_id = arg_ticket_id or (
+            meta_ticket_id.strip() if isinstance(meta_ticket_id, str) and meta_ticket_id.strip() else None
+        )
         outcome = await self._tool_registry.execute(
             tool_name,
-            arguments,
-            approval_ticket_id=ticket_id if isinstance(ticket_id, str) and ticket_id.strip() else None,
+            call_args,
+            approval_ticket_id=resolved_ticket_id,
         )
         if outcome.success:
             result = outcome.data
@@ -560,50 +596,15 @@ class MCPServer:
 
         # Resolve dynamic resources
         if uri == "resource://projects":
-            from app.models.schemas import SECRET_MASK
+            from app.services.ai.agent.tools.project import redact_project_dict
             from app.services.db_store import db_store
             from app.services.storage import SharedStore
-            import re as _re
-            _LEGACY_SECRET_SEGMENTS = frozenset({
-                "authorization", "apikey", "token", "secret", "password",
-                "passwd", "cookie", "credential", "credentials", "bearer",
-            })
-            _LEGACY_SECRET_COMPOUNDS = (
-                "api_key", "api-key", "access_key", "access-key",
-                "private_key", "private-key", "auth_key", "auth-key",
-                "client_secret", "client-secret",
-            )
-            def _is_legacy_secret_name(raw_name: str) -> bool:
-                camel_split = _re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw_name)
-                camel_split = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", camel_split)
-                lowered = camel_split.lower()
-                if any(comp in lowered for comp in _LEGACY_SECRET_COMPOUNDS):
-                    return True
-                parts = [p for p in _re.split(r"[^a-z0-9]+", lowered) if p]
-                return any(p in _LEGACY_SECRET_SEGMENTS for p in parts)
 
             raw = await db_store.list_projects(limit=200)
-            sanitized = []
-            for item in raw.get("projects", []):
-                proj_obj = SharedStore._project_value(item)
-                dumped = proj_obj.model_dump(mode="json")
-                known_secrets: set[str] = set()
-                if proj_obj.environments and proj_obj.environments.environments:
-                    for env_cfg in proj_obj.environments.environments:
-                        for sk in (env_cfg.secret_keys or []):
-                            if isinstance(sk, str) and sk.strip():
-                                known_secrets.add(sk.strip().lower())
-                legacy_env = dumped.get("environment")
-                if isinstance(legacy_env, dict):
-                    for map_key in ("headers", "variables"):
-                        mapping = legacy_env.get(map_key)
-                        if isinstance(mapping, dict):
-                            for k, v in list(mapping.items()):
-                                raw_k = str(k).strip()
-                                kl = raw_k.lower()
-                                if v and (kl in known_secrets or _is_legacy_secret_name(raw_k)):
-                                    mapping[k] = SECRET_MASK
-                sanitized.append(dumped)
+            sanitized = [
+                redact_project_dict(SharedStore._project_value(item))
+                for item in raw.get("projects", [])
+            ]
             result = {"projects": sanitized, "total": raw.get("total", len(sanitized))}
             data = json.dumps(result, ensure_ascii=False, default=str)
         elif uri == "resource://test-plans":
