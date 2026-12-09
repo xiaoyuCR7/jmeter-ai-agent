@@ -35,6 +35,7 @@ def _prepare_native_spec_and_headers(
     plan,
     threads: Optional[int] = None,
     *,
+    duration_seconds: Optional[float] = None,
     approved_by_ticket: bool = False,
     expected_sha256: Optional[str] = None,
 ) -> tuple[dict, dict[str, str]]:
@@ -60,6 +61,8 @@ def _prepare_native_spec_and_headers(
         )
     if threads is not None and threads >= 1:
         spec['concurrency'] = effective_concurrency
+    if duration_seconds is not None and duration_seconds > 0:
+        spec['duration_seconds'] = float(duration_seconds)
     runtime_headers: dict[str, str] = {}
     api_key_env = str(spec.get('api_key_env') or '').strip()
     if api_key_env:
@@ -88,12 +91,15 @@ def _prepare_native_spec_and_headers(
                 )
     if api_key_env:
         token_val = os.environ.get(api_key_env, '').strip()
-        if token_val:
-            protocol = str(spec.get('protocol') or 'openai_sse').strip().lower()
-            if protocol == 'anthropic_sse':
-                runtime_headers['x-api-key'] = token_val
-            else:
-                runtime_headers['Authorization'] = f'Bearer {token_val}'
+        if not token_val:
+            raise ValueError(
+                f"Environment variable '{api_key_env}' required by native workload is not set or empty"
+            )
+        protocol = str(spec.get('protocol') or 'openai_sse').strip().lower()
+        if protocol == 'anthropic_sse':
+            runtime_headers['x-api-key'] = token_val
+        else:
+            runtime_headers['Authorization'] = f'Bearer {token_val}'
     return spec, runtime_headers
 
 
@@ -193,6 +199,8 @@ class CapacitySearch(BaseModel):
     project_id: str
     status: str = 'running'  # running, finished, failed, cancelled
     max_error_rate: float
+    step_duration_seconds: Optional[int] = None
+    max_ttft_p95_ms: Optional[float] = None
     confirm_stop: bool = True
     refine_steps: int = 2
     steps: list[CapacityStep]
@@ -228,7 +236,12 @@ def saturated_reason() -> str:
               'cannot be trusted; put less load on one machine or run distributed')
 
 
-def judge_step(step: CapacityStep, previous: Optional[CapacityStep], max_error_rate: float) -> Optional[str]:
+def judge_step(
+    step: CapacityStep,
+    previous: Optional[CapacityStep],
+    max_error_rate: float,
+    max_ttft_p95_ms: Optional[float] = None,
+) -> Optional[str]:
     """Why the search stops at this step, or None when the system took this load."""
     if step.generator_saturated:
         return saturated_reason()  # First: every other number of this step is the load generator's, not the target's.
@@ -240,6 +253,9 @@ def judge_step(step: CapacityStep, previous: Optional[CapacityStep], max_error_r
     if step.stream_interruption_rate is not None and step.stream_interruption_rate > max_error_rate:
         return tr(f'流式断流率 {step.stream_interruption_rate:g}% 超过 {max_error_rate:g}%',
                   f'Stream interruption rate {step.stream_interruption_rate:g}% is above {max_error_rate:g}%')
+    if max_ttft_p95_ms is not None and step.ttft_p95 is not None and step.ttft_p95 > max_ttft_p95_ms:
+        return tr(f'首字延迟 TTFT P95 {step.ttft_p95:g} ms 超过 {max_ttft_p95_ms:g} ms',
+                  f'TTFT P95 {step.ttft_p95:g} ms is above {max_ttft_p95_ms:g} ms')
     if previous is not None and previous.tokens_per_sec and step.tokens_per_sec is not None:
         added = (step.threads - previous.threads) / previous.threads
         gained_tok = (step.tokens_per_sec - previous.tokens_per_sec) / previous.tokens_per_sec
@@ -247,7 +263,7 @@ def judge_step(step: CapacityStep, previous: Optional[CapacityStep], max_error_r
             return tr(f'Token 吞吐不再随并发增长（并发 +{added * 100:.0f}%，Tokens/s {gained_tok * 100:+.1f}%）',
                       f'Token throughput no longer grows with concurrency (concurrency +{added * 100:.0f}%, '
                       f'tokens/s {gained_tok * 100:+.1f}%)')
-    if previous is not None and previous.throughput and step.throughput is not None:
+    elif previous is not None and previous.throughput and step.throughput is not None:
         added = (step.threads - previous.threads) / previous.threads
         gained = (step.throughput - previous.throughput) / previous.throughput
         if added > 0 and gained < PLATEAU_SHARE * added:
@@ -371,6 +387,8 @@ def _check_step_policy(
 
 async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads: int, factor: float = 1.5,
                                 max_error_rate: float = 1.0, confirm_stop: bool = True, refine_steps: int = 2,
+                                step_duration_seconds: Optional[int] = None,
+                                max_ttft_p95_ms: Optional[float] = None,
                                 approved_sha256=None, confirm_production=False,
                                 expected_env_fingerprint: Optional[dict] = None,
                                 via_ticket: bool = False, approved_max_threads: Optional[int] = None,
@@ -389,6 +407,12 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
     if not 0 <= refine_steps <= MAX_REFINE_STEPS:
         raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                             f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
+    if step_duration_seconds is not None and (
+        isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600
+    ):
+        raise ValueError('step_duration_seconds must be between 1 and 3600')
+    if max_ttft_p95_ms is not None and (isinstance(max_ttft_p95_ms, bool) or float(max_ttft_p95_ms) <= 0):
+        raise ValueError('max_ttft_p95_ms must be > 0')
     validated_callback_url: Optional[str] = None
     if callback_url is not None and str(callback_url).strip():
         from app.services import notifications
@@ -418,7 +442,10 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
     if step0_violation:
         raise ValueError(step0_violation)
     search = CapacitySearch(id=uuid.uuid4().hex, plan_id=plan_id, project_id=plan.project_id,
-                            max_error_rate=max_error_rate, confirm_stop=confirm_stop, refine_steps=refine_steps,
+                            max_error_rate=max_error_rate,
+                            step_duration_seconds=int(step_duration_seconds) if step_duration_seconds is not None else None,
+                            max_ttft_p95_ms=float(max_ttft_p95_ms) if max_ttft_p95_ms is not None else None,
+                            confirm_stop=confirm_stop, refine_steps=refine_steps,
                             callback_tag=str(callback_tag) if callback_tag else None,
                             steps=[CapacityStep(threads=n) for n in steps])
     if _is_native_plan(plan):
@@ -429,6 +456,7 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
             _prepare_native_spec_and_headers,
             plan,
             steps[0],
+            duration_seconds=search.step_duration_seconds,
             approved_by_ticket=bool(via_ticket),
             expected_sha256=approved_sha256,
         )
@@ -503,6 +531,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
                 _prepare_native_spec_and_headers,
                 plan,
                 step.threads,
+                duration_seconds=search.step_duration_seconds,
                 approved_by_ticket=step_via_ticket,
                 expected_sha256=approvals.get('approved_sha256'),
             )
@@ -618,7 +647,7 @@ async def _search(
                     search.status, search.stop_reason = 'failed', tr(
                         f'{step.threads} 线程的运行没有完成', f'The run at {step.threads} threads did not complete')
                 return
-            reason = judge_step(step, previous, search.max_error_rate)
+            reason = judge_step(step, previous, search.max_error_rate, search.max_ttft_p95_ms)
             if not reason:
                 passed(step)
                 _save(search)
@@ -636,7 +665,7 @@ async def _search(
                             f'{repeat.threads} 线程的复测没有完成',
                             f'The repeat run at {repeat.threads} threads did not complete')
                     return
-                again = judge_step(repeat, previous, search.max_error_rate)
+                again = judge_step(repeat, previous, search.max_error_rate, search.max_ttft_p95_ms)
                 if not again:
                     step.status, step.note = 'retried', tr(
                         f'{reason}；复测通过，按波动处理', f'{reason}; the repeat run passed, so this was noise')
@@ -694,7 +723,7 @@ async def _refine(search: CapacitySearch, plan, approvals: dict, previous: Capac
             if step.status == 'stopped' and step.note:
                 search.stop_reason = f'{search.stop_reason}; {step.note}' if search.stop_reason else step.note
             break  # The ramp's answer stands; the step says what happened to it.
-        reason = judge_step(step, low, search.max_error_rate)
+        reason = judge_step(step, low, search.max_error_rate, search.max_ttft_p95_ms)
         if reason:
             step.status, step.note, high = 'stopped', reason, step
             if step.generator_saturated:
