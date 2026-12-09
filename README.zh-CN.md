@@ -148,6 +148,8 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 
 **环境要求**：Python 3.11+、Node.js 20+、Java 11+ 与 [Apache JMeter 5.6.3](https://jmeter.apache.org/download_jmeter.cgi)（将 `bin/` 与 `lib/` 解压到仓库根目录，或设置 `JMETER_HOME` / 加入 `PATH`）。
 
+这是本地桌面模式（Docker 之外默认 `DEPLOY_MODE=local`）。`./start.sh` 会打印带本地访问令牌的地址，用该链接打开界面。它不是无头 Compose 后端：无头模式使用自己的 Bearer 令牌（`MCP_API_TOKENS`，以及审批和管理令牌），不接受本地令牌。`docker compose --profile ui` 只是只读证据控制台。把这个 Vue 开发服务器指到无头后端会得到 401，侧栏显示 AI 服务未连接。
+
 ```bash
 ./start.sh        # Linux / macOS
 start.bat         # Windows（stop.bat 可同时关闭前后端）

@@ -148,6 +148,8 @@ Prefer the full local desktop app with interactive JMX tree editing, live WebSoc
 
 **Requirements:** Python 3.11+, Node.js 20+, Java 11+, and [Apache JMeter 5.6.3](https://jmeter.apache.org/download_jmeter.cgi) (extract `bin/` and `lib/` to repo root, set `JMETER_HOME`, or put `jmeter` on `PATH`).
 
+This is local desktop mode (`DEPLOY_MODE=local`, the default outside Docker). `./start.sh` prints a URL with a local access token; open that link. It is not the headless Compose API, which requires its own Bearer tokens (`MCP_API_TOKENS`, plus approval and admin tokens) and rejects the local token. `docker compose --profile ui` is only the read-only evidence console. Pointing this Vue dev server at the headless backend returns 401 and the sidebar shows that the AI service is not connected.
+
 ```bash
 ./start.sh        # Linux / macOS
 start.bat         # Windows (stop.bat stops both processes)

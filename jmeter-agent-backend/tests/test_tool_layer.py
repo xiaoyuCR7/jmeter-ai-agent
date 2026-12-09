@@ -175,7 +175,11 @@ async def test_an_assistant_can_point_a_variable_at_a_json_path():
     assert result['updated'] and result['replaced']['kind'] == 'BoundaryExtractor'
     login = trial_run.outline(open(created['jmx_path'], 'rb').read())['samplers'][0]
     assert [(e['kind'], e['variable'], e['expression']) for e in login['extractors']] == [('json', 'token', '$.token')]
-    assert 'error' in await jmx_tools.set_json_extractor(created['jmx_path'], 'Nope', 'token', '$.token')
+    missing = await jmx_tools.set_json_extractor(created['jmx_path'], 'Nope', 'token', '$.token')
+    assert 'POST /login' in missing['error'] and 'GET /users' in missing['error']
+    assert missing['available_requests'] == ['POST /login', 'GET /users']
+    short = await jmx_tools.set_json_extractor(created['jmx_path'], 'login', 'token', '$.token')
+    assert 'updated' not in short and 'POST /login' in short['error']
     assert 'error' in await jmx_tools.set_json_extractor(created['jmx_path'], 'POST /login', 'token', '$..token')
 
 
