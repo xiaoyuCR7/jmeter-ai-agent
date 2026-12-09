@@ -763,6 +763,19 @@ class GoalRuntime:
                     async with factory() as session:
                         goal = await session.get(WatchGoalModel, goal_id)
                         run_log = await session.get(GoalRunLogModel, run_id)
+                        if goal is None or goal.lease_owner != lease_token:
+                            logger.warning("Aborting stale-owner completed-drain commit for watch goal %s", goal_id)
+                            if run_log is not None:
+                                run_log.status = "interrupted"
+                                run_log.error = "Lease ownership lost before cycle commit"
+                                run_log.finished_at = finished
+                                await session.commit()
+                            return {
+                                "goal": serialize_goal(goal) if goal is not None else None,
+                                "run": None,
+                                "skipped": True,
+                                "reason": "lease_lost",
+                            }
                         if run_log is not None:
                             run_log.execution_id = drain_res["last_execution_id"]
                             run_log.status = "alert_pending" if still_pending else "alerted"
@@ -818,6 +831,19 @@ class GoalRuntime:
                     async with factory() as session:
                         goal = await session.get(WatchGoalModel, goal_id)
                         run_log = await session.get(GoalRunLogModel, run_id)
+                        if goal is None or goal.lease_owner != lease_token:
+                            logger.warning("Aborting stale-owner drain/noop commit for watch goal %s", goal_id)
+                            if run_log is not None:
+                                run_log.status = "interrupted"
+                                run_log.error = "Lease ownership lost before cycle commit"
+                                run_log.finished_at = finished
+                                await session.commit()
+                            return {
+                                "goal": serialize_goal(goal) if goal is not None else None,
+                                "run": None,
+                                "skipped": True,
+                                "reason": "lease_lost",
+                            }
                         if run_log is not None:
                             run_log.execution_id = exec_ref
                             run_log.status = run_status
@@ -1107,6 +1133,22 @@ class GoalRuntime:
                     "goal": serialized_goal,
                     "run": serialized_run,
                 }
+
+            except asyncio.CancelledError:
+                finished = utc_now_naive()
+                async def _mark_cancelled():
+                    async with factory() as cancel_session:
+                        cancel_log = await cancel_session.get(GoalRunLogModel, run_id)
+                        if cancel_log is not None and cancel_log.status == "running":
+                            cancel_log.status = "interrupted"
+                            cancel_log.error = "Watch cycle cancelled"
+                            cancel_log.finished_at = finished
+                            await cancel_session.commit()
+                try:
+                    await asyncio.shield(_mark_cancelled())
+                except Exception:
+                    logger.debug("Could not finalize cancelled run log %s", run_id, exc_info=True)
+                raise
 
             except Exception as exc:
                 finished = utc_now_naive()
