@@ -182,6 +182,16 @@ async def test_an_assistant_can_point_a_variable_at_a_json_path():
     assert 'updated' not in short and 'POST /login' in short['error']
     assert 'error' in await jmx_tools.set_json_extractor(created['jmx_path'], 'POST /login', 'token', '$..token')
 
+    many = await jmx_tools.create_jmx(
+        'many-requests',
+        [{'name': f'GET /items/{i}', 'method': 'GET', 'path': f'/items/{i}'} for i in range(55)],
+        'https://shop.invalid',
+    )
+    over50 = await jmx_tools.set_json_extractor(many['jmx_path'], 'items/54', 'item_id', '$.id')
+    assert 'GET /items/54' in over50['error']
+    assert 'parse_jmx_tree' in over50['error']
+    assert len(over50['available_requests']) == 55
+
 
 @pytest.mark.asyncio
 async def test_a_load_change_is_confirmed_next_to_the_current_values():
