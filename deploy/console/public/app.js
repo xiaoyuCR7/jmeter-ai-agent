@@ -4,6 +4,7 @@
   // Keep read-only token strictly in closure memory (never persisted to browser storage).
   let mcpToken = "";
   let selectedProjectId = "";
+  let knownProjectIds = new Set();
   let pendingDecision = null;
   // Incremented on lock so in-flight responses from a locked session are discarded.
   let sessionGen = 0;
@@ -294,21 +295,20 @@
 
   function updateProjectFilterOptions(overviewData, expItems) {
     if (!els.projectFilter) return;
-    const ids = new Set();
-    if (selectedProjectId) ids.add(selectedProjectId);
+    if (selectedProjectId) knownProjectIds.add(selectedProjectId);
     for (const exe of overviewData.executions || []) {
-      if (exe && exe.project_id) ids.add(String(exe.project_id));
+      if (exe && exe.project_id) knownProjectIds.add(String(exe.project_id));
     }
     for (const g of overviewData.watch_goals || []) {
-      if (g && g.project_id) ids.add(String(g.project_id));
+      if (g && g.project_id) knownProjectIds.add(String(g.project_id));
     }
     for (const h of overviewData.recent_hypotheses || []) {
-      if (h && h.project_id) ids.add(String(h.project_id));
+      if (h && h.project_id) knownProjectIds.add(String(h.project_id));
     }
     for (const e of expItems || []) {
-      if (e && e.project_id) ids.add(String(e.project_id));
+      if (e && e.project_id) knownProjectIds.add(String(e.project_id));
     }
-    const sorted = Array.from(ids).sort();
+    const sorted = Array.from(knownProjectIds).sort();
     clearNode(els.projectFilter);
     const allOpt = document.createElement("option");
     allOpt.value = "";
@@ -360,8 +360,9 @@
         "Cited: " + String(exp.cited_count || 0),
       ];
       if (exp.project_id) metaParts.push("Project: " + exp.project_id);
-      if (Array.isArray(exp.tags) && exp.tags.length) {
-        metaParts.push("Tags: " + exp.tags.slice(0, 5).join(", "));
+      const labels = Array.isArray(exp.labels) ? exp.labels : (Array.isArray(exp.tags) ? exp.tags : []);
+      if (labels.length) {
+        metaParts.push("Labels: " + labels.slice(0, 5).join(", "));
       }
       card.appendChild(makeEl("div", "muted", metaParts.join(" · ")));
       els.expList.appendChild(card);
@@ -374,17 +375,23 @@
     try {
       setBanner("Fetching read-only console overview...", "info");
       const qs = selectedProjectId ? ("?project_id=" + encodeURIComponent(selectedProjectId)) : "";
-      const [data, expResp] = await Promise.all([
-        apiGet("/api/v1/console/overview" + qs),
-        apiGet("/api/v1/console/experiences" + qs).catch(() => null),
-      ]);
+      const data = await apiGet("/api/v1/console/overview" + qs);
       if (gen !== sessionGen || rGen !== refreshGen) return;
-      const expItems = (expResp && Array.isArray(expResp.experiences))
-        ? expResp.experiences
-        : (data.experiences || []);
-      const needsReview = (expResp && typeof expResp.needs_review_count === "number")
-        ? expResp.needs_review_count
-        : expItems.filter((it) => Boolean(it && it.needs_review)).length;
+      let expItems = Array.isArray(data.experiences) ? data.experiences : null;
+      let needsReview = typeof data.experiences_needs_review_count === "number"
+        ? data.experiences_needs_review_count
+        : null;
+      if (!expItems) {
+        const expResp = await apiGet("/api/v1/console/experiences" + qs).catch(() => null);
+        if (gen !== sessionGen || rGen !== refreshGen) return;
+        expItems = (expResp && Array.isArray(expResp.experiences)) ? expResp.experiences : [];
+        if (expResp && typeof expResp.needs_review_count === "number") {
+          needsReview = expResp.needs_review_count;
+        }
+      }
+      if (needsReview === null) {
+        needsReview = expItems.filter((it) => Boolean(it && it.needs_review)).length;
+      }
       updateProjectFilterOptions(data, expItems);
       renderServiceMeta(data.service);
       renderExecutions(data.executions || []);
@@ -404,6 +411,7 @@
     refreshGen += 1;
     mcpToken = "";
     selectedProjectId = "";
+    knownProjectIds = new Set();
     pendingDecision = null;
     els.tokenInput.value = "";
     els.approvalTokenInput.value = "";
