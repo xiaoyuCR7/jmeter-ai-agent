@@ -14,6 +14,7 @@ Remember that in code `auto_approve_tools` defaults to `[]` (empty list), wherea
 ```yaml
 allowed_hosts:
   - "staging.api.internal"
+  - "api.openai.com"
 denied_hosts:
   - "prod.api.example.com"
 max_threads: 100
@@ -22,13 +23,15 @@ auto_approve_tools:
   - trial_run_plan
   - run_llm_benchmark
   - run_mcp_benchmark
+allowed_api_key_envs:
+  - BENCH_LLM_API_KEY
 ```
 
 Set `POLICY_HOST_PATH=./policy.yaml` in `.env` and start (or recreate) the backend with `docker compose up -d --force-recreate jmeter-agent` so Compose mounts `./policy.yaml` instead of the bundled `policy.example.yaml`.
 
 ## 3. Hardened Environment Configuration
 
-Update `.env` with explicit host allowlists, separate tokens, and HTTPS callback allowlists:
+Initialize `.env` and `.env.bench` with `python scripts/init_env.py --with-admin-token`, then update `.env` with explicit host allowlists and HTTPS callback allowlists (put `BENCH_LLM_API_KEY` / `BENCH_USE_ENV_PROXY` in `.env.bench`, which `docker-compose.yml` mounts automatically with `required: false`):
 
 ```yaml
 # Reference headless security settings (translate to KEY=VALUE in .env)
@@ -44,13 +47,15 @@ CORS_ORIGINS:
 WEBHOOK_ALLOWED_HOSTS:
   - callbacks.assistant.example.com
 WEBHOOK_ALLOW_PRIVATE_IPS: false
+BENCH_USE_ENV_PROXY: false
 ```
 
 Key security invariants:
 
-- **Token Separation**: `MCP_API_TOKENS` grants MCP tool execution and read-only console access. `APPROVAL_API_TOKEN` is strictly reserved for `POST /api/v1/approvals/{ticket_id}/decide` and must never be handed to the remote AI assistant.
+- **Three-Tier Token Separation**: `MCP_API_TOKENS` grants MCP tool execution and read-only console access. `APPROVAL_API_TOKEN` / `APPROVAL_API_TOKENS` is strictly reserved for `POST /api/v1/approvals/{ticket_id}/decide` and `POST /api/v1/goals/{id}/run-now`. `ADMIN_API_TOKENS` is reserved for privileged administrative endpoints. Never hand approval or admin tokens to the remote AI assistant.
 - **Host Allowlist**: `ALLOWED_HOSTS` rejects wildcard `*` in headless mode; every tunnel hostname must be explicitly listed.
 - **Callback SSRF Guard**: Per-call `callback_url` targets must use `https://`, match `WEBHOOK_ALLOWED_HOSTS`, pass DNS pinning checks (no private/link-local/metadata IPs), and never follow 3xx redirects.
+- **Proxy & Custom CA Opt-In**: When benchmarking public or corporate-proxied LLM APIs, set `BENCH_USE_ENV_PROXY=true` (with strict proxy URL validation) and `SSL_CERT_FILE` if your environment uses a private CA.
 
 ## 4. Expose Privately via Tailscale or Cloudflare Tunnel
 
@@ -73,9 +78,9 @@ ingress:
   - service: http_status:404
 ```
 
-## 5. Async Callbacks & HMAC-SHA256 Verification
+## 5. Grok Bot + Real LLM Reasoning Model Practical Example
 
-When a remote assistant triggers a long-running benchmark (`execute_test`, `run_llm_benchmark`, `run_mcp_benchmark`, or `start_capacity_search`), it can pass an allowlisted `callback_url` instead of polling:
+Remote MCP clients (such as Grok Bot or OpenAI Dots using MCP protocol `2025-11-25`) can benchmark a real OpenAI-compatible or reasoning model endpoint using `BENCH_LLM_API_KEY` from `.env.bench` and `extra_body`:
 
 ```json
 {
@@ -84,13 +89,25 @@ When a remote assistant triggers a long-running benchmark (`execute_test`, `run_
     "project_id": "llm-staging",
     "target_url": "https://staging.api.internal/v1/chat/completions",
     "protocol": "openai_sse",
-    "model": "gpt-4o-mini",
-    "concurrency": 16,
-    "duration_seconds": 60,
+    "model": "o3-mini",
+    "prompts": [
+      "Give 3 concise causes of TTFT spikes in vLLM."
+    ],
+    "api_key_env": "BENCH_LLM_API_KEY",
+    "concurrency": 8,
+    "duration_seconds": 30,
+    "include_usage": true,
+    "extra_body": {
+      "max_completion_tokens": 256
+    },
     "callback_url": "https://callbacks.assistant.example.com/jmeter-events"
   }
 }
 ```
+
+When `extra_body` contains `max_completion_tokens`, `AsyncStreamEngine` automatically strips `max_tokens` to avoid HTTP 400 errors on OpenAI reasoning models. The response includes both `execution_id` and `test_plan_id` so the assistant can immediately launch a follow-up `start_capacity_search` (with `step_duration_seconds`) or register a read-only watch goal.
+
+### Async Callbacks & HMAC-SHA256 Verification
 
 When `WEBHOOK_SECRET` is configured, every callback includes:
 
@@ -102,7 +119,7 @@ If callback delivery fails after retries, the backend does not resend it; call `
 
 ## 6. Human Approval Ticket Flow (`curl` or Optional Console)
 
-When a remote assistant requests an out-of-budget run or a write tool outside `auto_approve_tools`, the backend pauses and returns a `ticket_id`.
+When a remote assistant requests an out-of-budget run or a write tool outside `auto_approve_tools`, the backend pauses and returns `data.ticket_id` and `data.expires_at`.
 
 ### Approve via `curl`
 
@@ -117,7 +134,7 @@ curl -sS -X POST "http://127.0.0.1:8000/api/v1/approvals/<TICKET_ID>/decide" \
 
 Start the optional console (`docker compose --profile ui up -d`), open `http://127.0.0.1:8080`, enter your read-only `MCP_API_TOKEN` to inspect pending tickets, click **Approve** or **Reject**, and paste `APPROVAL_API_TOKEN` in the single-use modal (which submits `POST /api/v1/approvals/{ticket_id}/decide` and discards the token immediately).
 
-After approval, the remote assistant retries the same MCP tool call with `_meta.approval_ticket_id`:
+After approval, the remote assistant retries the same MCP tool call passing `approval_ticket_id` directly in tool `arguments` (advertised in `tools/list` for all `write`/`execute` tools so assistants like Grok Bot that cannot set `_meta` never hit a retry loop; `_meta.approval_ticket_id` also remains supported):
 
 ```json
 {
@@ -140,3 +157,5 @@ After approval, the remote assistant retries the same MCP tool call with `_meta.
   }
 }
 ```
+
+Once approved, the retried native LLM/MCP run re-checks only hard redlines (`denied_hosts`, `deny_windows`, and cloud metadata IPs) without being rejected again for soft allowlists (`allowed_hosts` / `allowed_api_key_envs`).

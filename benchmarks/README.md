@@ -20,17 +20,19 @@ python3 benchmarks/run_ai_benchmark.py \
   --output-dir benchmarks/output/demo
 ```
 
+> Note: In `llm-sse` and `demo` modes, the CLI exits with a non-zero status code if any step's error rate exceeds `1.0%` (for example, HTTP 429 rate-limit storms) so CI gates never mistake failed runs for passing benchmarks.
+
 ---
 
-## 2. Benchmark Ollama / vLLM / LiteLLM + Optional Prometheus Evidence / 压测真实 LLM 网关与 Prometheus 证据
+## 2. Benchmark Ollama / vLLM / LiteLLM / OpenAI Reasoning Models + Optional Prometheus Evidence
 
 Pass credentials **only** via `--api-key-env` (an environment variable name). Keys remain in memory and are never written to `snapshot.workload.json`, `result.jtl`, `benchmark_summary.json`, or `benchmark_report.md`.
 
 请通过 `--api-key-env` 传入环境变量名，密钥仅驻留内存，绝不落盘或回显到任何报告文件：
 
 ```bash
-# Example: Local Ollama or vLLM (OpenAI-compatible SSE) + optional Prometheus node metrics
-export BENCH_LLM_API_KEY="sk-your-key-if-required"
+# Example 1: Local Ollama or vLLM (OpenAI-compatible SSE) + optional Prometheus node metrics
+export BENCH_LLM_API_KEY="replace-with-your-key-if-required"
 
 python3 benchmarks/run_ai_benchmark.py \
   --mode llm-sse \
@@ -43,6 +45,13 @@ python3 benchmarks/run_ai_benchmark.py \
   --prometheus-url http://127.0.0.1:9090 \
   --output-dir benchmarks/output/vllm-run
 ```
+
+### Real-World Provider Flags (v2.2)
+
+- `--extra-body-json '<JSON>'`: Merge extra request body fields (e.g., `'{"max_completion_tokens": 256, "reasoning_effort": "low"}'` for OpenAI reasoning models — `max_tokens` is automatically removed when `max_completion_tokens` is present).
+- `--no-include-usage`: Omit `stream_options.include_usage` for OpenAI-compatible gateways that reject `stream_options`.
+- `--header "Key: Value"` (repeatable): Attach custom request headers (e.g., `X-Org-Id` or `OpenAI-Organization`); merged case-insensitively without duplicates.
+- Explicit corporate proxy / custom CA: set `BENCH_USE_ENV_PROXY=true` (and standard `HTTPS_PROXY` / `SSL_CERT_FILE`) when benchmarking through an explicit proxy.
 
 For Anthropic-compatible `/v1/messages` endpoints, switch `--protocol anthropic_sse`:
 
@@ -89,6 +98,6 @@ python3 benchmarks/run_ai_benchmark.py \
 Every run writes the following files under `--output-dir`:
 
 - `runs/<step_execution_id>/result.jtl`: Standard JMeter-compatible CSV (Latency = TTFT for SSE streams).
-- `runs/<step_execution_id>/stream_metrics.jsonl`: Per-sample telemetry sidecar (`ttft_ms`, `tpot_ms`, `output_tokens`, `tokens_per_sec`, `interrupted`, `protocol_error_code`).
+- `runs/<step_execution_id>/stream_metrics.jsonl`: Per-sample telemetry sidecar (`ttft_ms`, `tpot_ms`, `output_tokens`, `tokens_per_sec`, `token_count_source`, `interrupted`, `protocol_error_code`).
 - `benchmark_summary.json`: Machine-readable per-step metrics, knee detection result, optional Prometheus evidence, and `FactValidator` summary.
 - `benchmark_report.md`: Ready-to-share Markdown report with copy-pasteable reproduction command, stepped table, knee conclusion, and `FactValidator` 0-mismatch verification badge.

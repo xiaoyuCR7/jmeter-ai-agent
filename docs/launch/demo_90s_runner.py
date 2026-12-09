@@ -105,6 +105,7 @@ async def run_demo(tmp_dir: Path, *, fast: bool) -> dict[str, Any]:
         knee_exec_id = "demo-llm-c4"
         knee_summary = None
         knee_jtl_path = ""
+        knee_workload_path = ""
 
         engine = AsyncStreamEngine()
         parser = ReportParser()
@@ -168,6 +169,7 @@ async def run_demo(tmp_dir: Path, *, fast: bool) -> dict[str, Any]:
                 if conc == 4:
                     knee_summary = summary
                     knee_jtl_path = str(jtl_path)
+                    knee_workload_path = str(workload_path)
 
         knee_info = detect_ttft_knee(step_records, mode="demo")
         print(
@@ -270,7 +272,7 @@ async def run_demo(tmp_dir: Path, *, fast: bool) -> dict[str, Any]:
             project_id="demo-proj",
             test_plan_id="demo-llm-sse",
             status=TestExecutionStatus.COMPLETED,
-            jmx_path="demo-llm-sse.jmx",
+            jmx_path=knee_workload_path or "demo-llm-sse.jmx",
             report_dir="runs/demo-llm-c4",
             log_path="runs/demo-llm-c4/run.log",
             start_time=now - timedelta(seconds=step_duration),
