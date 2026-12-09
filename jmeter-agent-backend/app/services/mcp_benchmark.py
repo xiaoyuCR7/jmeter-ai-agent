@@ -21,6 +21,11 @@ from app.services.engines.async_stream_engine import (
     resolve_and_validate_stream_target_url,
     sanitize_target_url,
 )
+from app.services.engines.sse_parser import (
+    merge_headers_ci,
+    read_bounded_error_summary,
+)
+from app.services.http_safety import drain_response_bounded
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MAX_MCP_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB safety bound per discovery response
@@ -408,17 +413,22 @@ async def _post_mcp_jsonrpc(
     async with client.stream("POST", url, content=body_bytes, headers=headers) as resp:
         status = resp.status_code
         if 300 <= status < 400:
+            await drain_response_bounded(resp)
             raise ValueError(f"MCP target returned redirect HTTP {status} (redirect_blocked)")
         if not (200 <= status < 300):
-            raise ValueError(f"MCP target returned HTTP {status}")
+            err_detail = await read_bounded_error_summary(resp)
+            msg = f"MCP target returned HTTP {status}: {err_detail}" if err_detail else f"MCP target returned HTTP {status}"
+            raise ValueError(msg)
         resp_headers = resp.headers
         if not expect_body or status in (202, 204):
+            await drain_response_bounded(resp)
             return None, resp_headers, 0
         content_type = (resp_headers.get("content-type") or "").lower()
         if "text/event-stream" in content_type:
             parsed, recv_len = await _read_bounded_mcp_sse(
                 resp, max_bytes=max_bytes, expected_id=expected_id
             )
+            await drain_response_bounded(resp)
             return parsed, resp_headers, recv_len
         raw_bytes = await _read_bounded_body(resp, max_bytes=max_bytes)
         recv_len = len(raw_bytes)
@@ -465,14 +475,16 @@ async def discover_mcp_server(
     target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
     sanitized_url = sanitize_target_url(cleaned_url)
 
-    base_headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "Accept-Encoding": "identity",
-        **runtime_headers,
-    }
+    base_headers = merge_headers_ci(
+        {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Accept-Encoding": "identity",
+        },
+        runtime_headers,
+    )
     limits = httpx.Limits(max_connections=4, max_keepalive_connections=2)
-    transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits)
+    transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits, target_url=cleaned_url)
     total_timeout = max(1.0, float(timeout_seconds))
     deadline = time.monotonic() + total_timeout
     timeout = httpx.Timeout(total_timeout, connect=min(10.0, total_timeout))
@@ -604,8 +616,8 @@ async def discover_mcp_server(
                         del_headers["MCP-Protocol-Version"] = negotiated_version
 
                     async def _close_discovery_session() -> None:
-                        async with client.stream("DELETE", cleaned_url, headers=del_headers):
-                            pass
+                        async with client.stream("DELETE", cleaned_url, headers=del_headers) as del_resp:
+                            await drain_response_bounded(del_resp)
 
                     await asyncio.wait_for(
                         _close_discovery_session(),
