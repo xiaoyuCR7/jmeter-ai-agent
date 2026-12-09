@@ -7,6 +7,7 @@ Authentication credentials and unsupported serialization require manual setup.
 """
 
 import base64
+import copy
 import json
 import logging
 import re
@@ -29,6 +30,10 @@ MAX_SPEC_REDIRECTS = 5
 MAX_SPEC_NODES = 50000
 MAX_SPEC_DEPTH = 64
 MAX_SPEC_GZIP_MEMBERS = 64
+MAX_SYNTHESIZED_STRING_LEN = 1024
+MAX_SYNTHESIZED_ARRAY_ITEMS = 16
+MAX_SYNTHESIZED_ENDPOINT_BYTES = 65536
+MAX_SYNTHESIZED_IMPORT_BYTES = 512 * 1024
 _KEEP = object()
 # Whole words only, so "tokenizer" is not treated as a secret and "accessToken" is.
 _SECRET_WORDS = {
@@ -319,9 +324,10 @@ class OpenAPIImporter:
         # Generate baseline JMX. One endpoint that cannot be built does not discard the rest.
         try:
             eps = []
+            import_budget = [0]
             for ep in parsed.endpoints:
                 try:
-                    eps.append(self._api_endpoint(ep, parsed, warnings))
+                    eps.append(self._api_endpoint(ep, parsed, warnings, import_budget=import_budget))
                 except ValueError as error:
                     warnings.append(f"Skipped {ep.method} {ep.path}: {error}")
             if not eps:
@@ -548,30 +554,84 @@ class OpenAPIImporter:
         return 'api' in words and 'key' in words
 
     @staticmethod
+    def _consume_synthesis_budget(budget, amount: int):
+        if budget is None:
+            return
+        endpoint_used, import_used = budget
+        if endpoint_used[0] + amount > MAX_SYNTHESIZED_ENDPOINT_BYTES:
+            raise ValueError('synthesized placeholder data exceeds endpoint size budget')
+        if import_used is not None and import_used[0] + amount > MAX_SYNTHESIZED_IMPORT_BYTES:
+            raise ValueError('synthesized placeholder data exceeds import size budget')
+        endpoint_used[0] += amount
+        if import_used is not None:
+            import_used[0] += amount
+
+    @staticmethod
     def _bounded_number(schema, *, integer):
         def numeric(key):
             value = schema.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return None
+            if not math.isfinite(value):
+                raise ValueError(f'{key} must be finite')
             return value
 
         minimum, maximum = numeric('minimum'), numeric('maximum')
-        exclusive_min, exclusive_max = schema.get('exclusiveMinimum'), schema.get('exclusiveMaximum')
-        if minimum is None and isinstance(exclusive_min, (int, float)) and not isinstance(exclusive_min, bool):
-            minimum = exclusive_min + (1 if integer else 1)
-            exclusive_min = None
-        value = minimum if minimum is not None else (1 if integer else 1.0)
-        if exclusive_min is True:
-            value = value + (1 if integer else 1)
-        if maximum is not None and value > maximum:
-            value = maximum
-        if exclusive_max is True and maximum is not None and value >= maximum:
-            value = maximum - (1 if integer else 1)
-        elif isinstance(exclusive_max, (int, float)) and not isinstance(exclusive_max, bool) and value >= exclusive_max:
-            value = exclusive_max - (1 if integer else 1)
+        ex_min, ex_max = schema.get('exclusiveMinimum'), schema.get('exclusiveMaximum')
+
+        low, low_exclusive = minimum, False
+        if ex_min is True and minimum is not None:
+            low_exclusive = True
+        elif not isinstance(ex_min, bool) and isinstance(ex_min, (int, float)):
+            if not math.isfinite(ex_min):
+                raise ValueError('exclusiveMinimum must be finite')
+            if low is None or ex_min > low or (ex_min == low and not low_exclusive):
+                low, low_exclusive = ex_min, True
+
+        high, high_exclusive = maximum, False
+        if ex_max is True and maximum is not None:
+            high_exclusive = True
+        elif not isinstance(ex_max, bool) and isinstance(ex_max, (int, float)):
+            if not math.isfinite(ex_max):
+                raise ValueError('exclusiveMaximum must be finite')
+            if high is None or ex_max < high or (ex_max == high and not high_exclusive):
+                high, high_exclusive = ex_max, True
+
+        if integer:
+            lo_int = (math.floor(low) + 1 if low_exclusive else math.ceil(low)) if low is not None else None
+            hi_int = (math.ceil(high) - 1 if high_exclusive else math.floor(high)) if high is not None else None
+            if lo_int is not None and hi_int is not None and lo_int > hi_int:
+                raise ValueError('numeric bounds cannot be satisfied')
+            if lo_int is not None:
+                value = lo_int
+            elif hi_int is not None:
+                value = min(1, hi_int)
+            else:
+                value = 1
+        else:
+            if low is not None and high is not None:
+                if low > high or (low == high and (low_exclusive or high_exclusive)):
+                    raise ValueError('numeric bounds cannot be satisfied')
+                value = (low + high) / 2.0 if (low_exclusive or high_exclusive) else float(low)
+            elif low is not None:
+                value = float(low + 1.0) if low_exclusive else float(low)
+            elif high is not None:
+                if high_exclusive:
+                    value = 1.0 if 1.0 < high else float(high - 1.0)
+                else:
+                    value = 1.0 if 1.0 <= high else float(high)
+            else:
+                value = 1.0
+
+        if not math.isfinite(value):
+            raise ValueError('numeric bounds cannot be satisfied')
+        if low is not None and (value <= low if low_exclusive else value < low):
+            raise ValueError('numeric bounds cannot be satisfied')
+        if high is not None and (value >= high if high_exclusive else value > high):
+            raise ValueError('numeric bounds cannot be satisfied')
         return int(value) if integer else value
 
-    def _scalar_placeholder(self, schema, name):
+    def _scalar_placeholder(self, schema, name, *, budget=None):
         """A stand-in for a scalar the spec does not exemplify. Secrets stay unresolved."""
         if not isinstance(schema, dict):
             raise ValueError('Provide an example/default for the parameter or request body')
@@ -583,10 +643,13 @@ class OpenAPIImporter:
             kind = next((item for item in kind if item != 'null'), None)
         fmt = schema.get('format') if isinstance(schema.get('format'), str) else ''
         if kind == 'boolean':
+            self._consume_synthesis_budget(budget, 8)
             return False
         if kind == 'integer':
+            self._consume_synthesis_budget(budget, 16)
             return self._bounded_number(schema, integer=True)
         if kind == 'number':
+            self._consume_synthesis_budget(budget, 16)
             return self._bounded_number(schema, integer=False)
         if kind != 'string' and not (kind is None and fmt):
             raise ValueError('Provide an example/default for the parameter or request body')
@@ -600,15 +663,63 @@ class OpenAPIImporter:
         if fmt == 'binary':
             raise ValueError('Provide an example/default for the parameter or request body')
         value = samples.get(fmt, 'sample')
-        minimum = schema.get('minLength') if isinstance(schema.get('minLength'), int) else 0
-        maximum = schema.get('maxLength') if isinstance(schema.get('maxLength'), int) else None
+        raw_min = schema.get('minLength')
+        raw_max = schema.get('maxLength')
+        minimum = raw_min if isinstance(raw_min, int) and not isinstance(raw_min, bool) else 0
+        maximum = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) else None
+        if minimum < 0 or (maximum is not None and maximum < 0):
+            raise ValueError('invalid string length bounds')
+        if maximum is not None and minimum > maximum:
+            raise ValueError('string length bounds cannot be satisfied')
+        if minimum > MAX_SYNTHESIZED_STRING_LEN:
+            raise ValueError(f'minLength {minimum} exceeds placeholder size budget ({MAX_SYNTHESIZED_STRING_LEN})')
+        target_len = max(len(value), minimum)
+        if maximum is not None and target_len > maximum:
+            target_len = maximum
+        # Account for the target size before allocating any repeated string.
+        self._consume_synthesis_budget(budget, max(1, target_len))
         if minimum and len(value) < minimum:
-            value = (value or 'sample') * (minimum // max(len(value), 1) + 1)
-        if maximum is not None and maximum >= 0 and len(value) > maximum:
+            base = value or 'sample'
+            reps = (minimum + len(base) - 1) // len(base)
+            value = (base * reps)[:minimum]
+        if maximum is not None and len(value) > maximum:
             value = value[:maximum]
         return value
 
-    def _example(self, node, *, synthesize=False, name=None, gaps=None, depth=0):
+    def _merge_all_of(self, node, depth=0):
+        if depth > 32:
+            raise ValueError('Provide an example/default for the parameter or request body')
+        properties = dict(node.get('properties') or {})
+        required = list(node.get('required') or [])
+        for part in node.get('allOf') or []:
+            if not isinstance(part, dict):
+                raise ValueError('Provide an example/default for the parameter or request body')
+            if any(k in part for k in ('oneOf', 'anyOf', 'not')):
+                raise ValueError('Provide an example/default for the parameter or request body')
+            part_type = part.get('type')
+            if part_type is not None and part_type != 'object':
+                raise ValueError('Provide an example/default for the parameter or request body')
+            if isinstance(part.get('allOf'), list) and part['allOf']:
+                part_props, part_req = self._merge_all_of(part, depth=depth + 1)
+            else:
+                if 'properties' not in part and 'required' not in part:
+                    raise ValueError('Provide an example/default for the parameter or request body')
+                part_props = part.get('properties') or {}
+                part_req = part.get('required') or []
+            for prop_name, prop_schema in part_props.items():
+                if prop_name in properties and isinstance(properties[prop_name], dict) and isinstance(prop_schema, dict):
+                    merged_prop = dict(properties[prop_name])
+                    merged_prop.update(prop_schema)
+                    # Preserve credential format if either branch marks it as password.
+                    if properties[prop_name].get('format') == 'password':
+                        merged_prop['format'] = 'password'
+                    properties[prop_name] = merged_prop
+                else:
+                    properties[prop_name] = prop_schema
+            required.extend(part_req)
+        return properties, required
+
+    def _example(self, node, *, synthesize=False, name=None, gaps=None, depth=0, budget=None):
         if depth > 32:
             raise ValueError('Provide an example/default for the parameter or request body')
         if not isinstance(node, dict):
@@ -622,58 +733,81 @@ class OpenAPIImporter:
             return value.get('value', value) if isinstance(value, dict) else value
         if isinstance(node.get('schema'), dict):
             return self._example(node['schema'], synthesize=synthesize, name=name or node.get('name'),
-                                 gaps=gaps, depth=depth + 1)
+                                 gaps=gaps, depth=depth + 1, budget=budget)
         if node.get('enum'):
             return node['enum'][0]
         if isinstance(node.get('allOf'), list) and node['allOf'] and synthesize:
-            properties, required = {}, list(node.get('required') or [])
-            for part in node['allOf']:
-                if not isinstance(part, dict):
-                    continue
-                properties.update(part.get('properties') or {})
-                required.extend(part.get('required') or [])
-            if properties:
+            properties, required = self._merge_all_of(node, depth=depth + 1)
+            if properties or required:
                 return self._example({'type': 'object', 'properties': properties, 'required': required},
-                                     synthesize=True, name=name, gaps=gaps, depth=depth + 1)
+                                     synthesize=True, name=name, gaps=gaps, depth=depth + 1, budget=budget)
+            raise ValueError('Provide an example/default for the parameter or request body')
         for key in ('oneOf', 'anyOf'):
             options = node.get(key)
             if synthesize and isinstance(options, list) and options:
                 last = None
                 for option in options:
                     try:
-                        return self._example(option, synthesize=True, name=name, gaps=gaps, depth=depth + 1)
+                        return self._example(option, synthesize=True, name=name, gaps=gaps,
+                                             depth=depth + 1, budget=budget)
                     except ValueError as error:
                         last = error
                 raise last or ValueError('Provide an example/default for the parameter or request body')
         if node.get('type') == 'object' or 'properties' in node:
             required = set(node.get('required') or [])
+            props = node.get('properties') or {}
             built = {}
-            for prop_name, prop_schema in (node.get('properties') or {}).items():
+            for prop_name, prop_schema in props.items():
                 try:
                     built[prop_name] = self._example(prop_schema, synthesize=synthesize, name=prop_name,
-                                                     gaps=gaps, depth=depth + 1)
+                                                     gaps=gaps, depth=depth + 1, budget=budget)
                 except ValueError:
                     if not synthesize or prop_name in required:
                         raise
+            if synthesize and not required.issubset(built):
+                missing = sorted(required - set(built))
+                raise ValueError(f"required field(s) {', '.join(missing)} have no schema/example")
             return built
         if (node.get('type') == 'array' or 'items' in node) and synthesize:
+            raw_min = node.get('minItems', 0)
+            raw_max = node.get('maxItems')
+            if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+                raise ValueError('invalid array minItems')
+            if raw_max is not None and (isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0):
+                raise ValueError('invalid array maxItems')
+            if raw_max is not None and raw_min > raw_max:
+                raise ValueError('array minItems exceeds maxItems')
+            if raw_min > MAX_SYNTHESIZED_ARRAY_ITEMS:
+                raise ValueError(f'array minItems {raw_min} exceeds placeholder budget ({MAX_SYNTHESIZED_ARRAY_ITEMS})')
+            if raw_max == 0:
+                return []
+            target = max(1, raw_min)
+            if node.get('uniqueItems') and target > 1:
+                raise ValueError('array with uniqueItems and minItems > 1 requires an explicit example')
             items = node.get('items')
             if not isinstance(items, dict):
+                if raw_min > 0:
+                    raise ValueError('Provide an example/default for the parameter or request body')
                 return []
             try:
-                return [self._example(items, synthesize=True, name=name, gaps=gaps, depth=depth + 1)]
+                sample = self._example(items, synthesize=True, name=name, gaps=gaps, depth=depth + 1, budget=budget)
             except ValueError:
-                if node.get('minItems'):
+                if raw_min > 0:
                     raise
                 return []
+            if target > 1:
+                item_size = len(json.dumps(sample, default=str).encode('utf-8'))
+                self._consume_synthesis_budget(budget, item_size * (target - 1))
+                return [copy.deepcopy(sample) for _ in range(target)]
+            return [sample]
         if synthesize:
-            placeholder = self._scalar_placeholder(node, name)
+            placeholder = self._scalar_placeholder(node, name, budget=budget)
             if gaps is not None:
                 gaps.append(name or node.get('format') or node.get('type') or 'value')
             return placeholder
         raise ValueError('Provide an example/default for the parameter or request body')
 
-    def _api_endpoint(self, ep, parsed, warnings, templated_path=False):
+    def _api_endpoint(self, ep, parsed, warnings, templated_path=False, *, import_budget=None):
         """The request a plan sends. With templated_path, a path parameter without an example stays
         {name} for the plan to bind (an id the flow creates), and the rest of the request is kept.
 
@@ -682,6 +816,7 @@ class OpenAPIImporter:
         """
         from app.models.schemas import APIEndpoint
         published, warnings = warnings, []
+        synth_budget = ([0], import_budget)
         path, headers, query = ep.path, {}, {}
         for parameter in ep.parameters:
             location, name = parameter.get("in"), parameter.get("name")
@@ -702,7 +837,7 @@ class OpenAPIImporter:
                     warnings.append(f"{ep.path}: optional parameter {name} omitted; no example/default")
                     continue
                 try:
-                    value = self._example(parameter, synthesize=True, name=name)
+                    value = self._example(parameter, synthesize=True, name=name, budget=synth_budget)
                 except ValueError as error:
                     raise ValueError(f"{ep.path}: required parameter {name} needs an example/default ({error})") from None
                 synthesized = True
@@ -736,7 +871,7 @@ class OpenAPIImporter:
                 if templated_path:
                     raise
                 try:
-                    body = self._example(content[content_type], synthesize=True, gaps=gaps)
+                    body = self._example(content[content_type], synthesize=True, gaps=gaps, budget=synth_budget)
                 except ValueError as error:
                     raise ValueError(f"{ep.path}: {error}") from None
                 synthesized_body = True
