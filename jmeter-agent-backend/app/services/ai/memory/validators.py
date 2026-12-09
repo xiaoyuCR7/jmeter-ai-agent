@@ -27,17 +27,22 @@ RESPONSE_TIME_METRICS = (
 
 # Only these may stand between a metric and its value. "P99 恶化了 30%" or "P95、P99 分别为" are
 # not statements of the metric's value, and an open gap would read them as if they were.
-_GAP = (r"(?:\s|[:：=≈~（(]|响应时间|耗时|延迟|实测|实际|整体|总体|约为|大约|大概|约|为|是|达到|高达|达|仅"
+_GAP = (r"(?:\s|[:：=≈~（(]|[*_]|响应时间|耗时|延迟|实测|实际|整体|总体|约为|大约|大概|约|为|是|达到|高达|达|仅"
         r"|response\s+times?|latency|overall|measured|reached|around|about|approximately|roughly|only"
         r"|of|is|was|were|at)*")
 # A number followed by a range mark is a time span ("错误率 5-10 s 为 72%"), not the metric's value.
 # "30 线程" or "30 users" is a load, not the metric's value ("49 TPS（30 线程）" once read as 30 TPS).
 _NOT_VALUE = (r"(?!\s*(?:[%％倍\-–—~至到]|\d|\.\d|x\b|times"
               r"|个?线程|个?用户|并发|threads?\b|users?\b|vus?\b))")
-_TIME = _GAP + r"(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒)?" + _NOT_VALUE
-_RATE = _GAP + r"(\d+(?:\.\d+)?)\s*(req/s|requests?/s(?:ec)?|rps|tps|请求/秒)?" + _NOT_VALUE
-_TOKEN_RATE = _GAP + r"(\d+(?:\.\d+)?)\s*(tok/s|tokens?/s(?:ec)?|token/秒|词元/秒)?" + _NOT_VALUE
-_PERCENT = _GAP + r"(\d+(?:\.\d+)?)\s*(%|％|percent)?(?!\s*(?:[倍\-–—~至到]|\d|\.\d|x\b|times))"
+_NUM = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+_INT_NUM = r"(\d{1,3}(?:,\d{3})+|\d+)"
+_TIME = _GAP + _NUM + r"\s*(ms/tok(?:en)?|毫秒/tok(?:en)?|ms|毫秒|seconds?\b|s\b|秒)?" + _NOT_VALUE
+_RATE = _GAP + _NUM + r"\s*(req/s|requests?/s(?:ec)?|rps|tps|请求/秒)?" + _NOT_VALUE
+_TOKEN_RATE = _GAP + _NUM + r"\s*(tok/s|tokens?/s(?:ec)?|token/秒|词元/秒)?" + _NOT_VALUE
+_PERCENT = _GAP + _NUM + r"\s*(%|％|percent)?(?!\s*(?:[倍\-–—~至到]|\d|\.\d|x\b|times))"
+_TTFT_PREFIX = r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?(?:\s*[（(]\s*ttft\s*[）)])?)"
+_TPOT_PREFIX = r"(?:(?<![a-z])tpot|单\s*token\s*(?:延迟|耗时)(?:\s*[（(]\s*tpot\s*[）)])?)"
+_P_SEP = r"(?:[\s_/\-]|[*_])*[（(]?\s*"
 
 # A clause that names another run or a target may quote its numbers.
 _COMPARISON = re.compile(
@@ -100,16 +105,16 @@ class MetricClaimExtractor:
     METRIC_PATTERNS = [
         # Streaming / AI metrics MUST appear before generic p99/p95/p90/p50/avg/max/throughput/error_rate
         # so claimed_ranges prevents generic patterns from double-matching "TTFT P95 420ms".
-        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*p99" + _TIME, "ttft_p99", "ms"),
-        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*p95" + _TIME, "ttft_p95", "ms"),
-        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*p90" + _TIME, "ttft_p90", "ms"),
-        (r"(?:(?<![a-z])ttft|首字(?:延迟|耗时)?)\s*(?:p50|median)" + _TIME, "ttft_p50", "ms"),
-        (r"(?:(?<![a-z])(?:max|maximum|peak)\s*ttft|(?<![a-z])ttft\s*(?:max|maximum|peak)|最大首字(?:延迟|耗时))" + _TIME, "ttft_max", "ms"),
-        (r"(?:(?<![a-z])(?:average|avg|mean)\s*ttft|(?<![a-z])ttft\s*(?:average|avg|mean)|平均首字(?:延迟|耗时)|首字平均(?:延迟|耗时)|(?<![a-z])ttft)" + _TIME, "ttft_avg", "ms"),
-        (r"(?:(?<![a-z])tpot|单\s*token\s*(?:延迟|耗时))\s*p95" + _TIME, "tpot_p95", "ms"),
-        (r"(?:(?<![a-z])(?:average|avg|mean)\s*tpot|(?<![a-z])tpot\s*(?:average|avg|mean)|平均\s*tpot|单\s*token\s*(?:平均)?(?:延迟|耗时)|(?<![a-z])tpot)" + _TIME, "tpot_avg", "ms"),
+        (_TTFT_PREFIX + _P_SEP + r"p99[）)]?" + _TIME, "ttft_p99", "ms"),
+        (_TTFT_PREFIX + _P_SEP + r"p95[）)]?" + _TIME, "ttft_p95", "ms"),
+        (_TTFT_PREFIX + _P_SEP + r"p90[）)]?" + _TIME, "ttft_p90", "ms"),
+        (_TTFT_PREFIX + _P_SEP + r"(?:p50|median)[）)]?" + _TIME, "ttft_p50", "ms"),
+        (r"(?:(?<![a-z])(?:max|maximum|peak)[\s_\-]*ttft|" + _TTFT_PREFIX + r"[\s_\-]*(?:max|maximum|peak)|最大首字(?:延迟|耗时))" + _TIME, "ttft_max", "ms"),
+        (r"(?:(?<![a-z])(?:average|avg|mean)[\s_\-]*ttft|" + _TTFT_PREFIX + r"[\s_\-]*(?:average|avg|mean)|平均首字(?:延迟|耗时)|首字平均(?:延迟|耗时)|" + _TTFT_PREFIX + r")" + _TIME, "ttft_avg", "ms"),
+        (_TPOT_PREFIX + _P_SEP + r"p95[）)]?" + _TIME, "tpot_p95", "ms"),
+        (r"(?:(?<![a-z])(?:average|avg|mean)[\s_\-]*tpot|" + _TPOT_PREFIX + r"[\s_\-]*(?:average|avg|mean)|平均\s*tpot|单\s*token\s*(?:平均)?(?:延迟|耗时)|" + _TPOT_PREFIX + r")" + _TIME, "tpot_avg", "ms"),
         (r"(?:(?<![a-z])tokens?\s*(?:/\s*s(?:ec)?|per\s+second|throughput|吞吐量?|生成速率)|(?<![a-z\d.])(?<![\d.]\s)tok/s|token\s*吞吐量?)" + _TOKEN_RATE, "tokens_per_sec", "tok/s"),
-        (r"(?:流中断率|(?<![a-z])stream\s+interruption\s+rate|(?<![a-z])interruption\s+rate)" + _PERCENT, "stream_interruption_rate", "%"),
+        (r"(?:流中断率|断流率|(?<![a-z])stream\s+interruption\s+rate|(?<![a-z])interruption\s+rate)" + _PERCENT, "stream_interruption_rate", "%"),
         (r"(?<![a-z])p99" + _TIME, "p99", "ms"),
         (r"(?<![a-z])p95" + _TIME, "p95", "ms"),
         (r"(?<![a-z])p90" + _TIME, "p90", "ms"),
@@ -126,8 +131,13 @@ class MetricClaimExtractor:
         (r"(?<![a-z\d.])(?<![\d.]\s)RPS" + _RATE, "throughput", "req/s"),
         (r"错误率" + _PERCENT, "error_rate", "%"),
         (r"(?<![a-z])(?:error|failure)\s+rate" + _PERCENT, "error_rate", "%"),
-        (r"总请求数?" + _GAP + r"(\d+)(?![\d.%％倍])", "total_requests", ""),
-        (r"(?<![a-z])total\s+(?:of\s+)?requests" + _GAP + r"(\d+)(?![\d.%％倍])", "total_requests", ""),
+        (r"总请求数?" + _GAP + _INT_NUM + r"(?![\d.%％倍]|,\d)", "total_requests", ""),
+        (r"(?<![a-z])total\s+(?:of\s+)?requests" + _GAP + _INT_NUM + r"(?![\d.%％倍]|,\d)", "total_requests", ""),
+        # Value-first phrasing (e.g. "0.2% error rate", "84.5 TPS", "42.5 tok/s", "1.5% 断流率")
+        (r"(?<![\d.,])" + _NUM + r"\s*(%|％|percent)\s*(?:的)?\s*(?:流中断率|断流率|stream\s+interruption\s+rate|interruption\s+rate)\b", "stream_interruption_rate", "%"),
+        (r"(?<![\d.,])" + _NUM + r"\s*(%|％|percent)\s*(?:的)?\s*(?:错误率|(?:error|failure)\s+rate)\b", "error_rate", "%"),
+        (r"(?<![\d.,])" + _NUM + r"\s*(tok/s|tokens?/s(?:ec)?|token/秒|词元/秒)\b", "tokens_per_sec", "tok/s"),
+        (r"(?<![\d.,])" + _NUM + r"\s*(req/s|requests?/s(?:ec)?|rps|tps|请求/秒)\b", "throughput", "req/s"),
     ]
 
     def extract(self, text: str) -> list[MetricClaim]:
@@ -149,7 +159,7 @@ class MetricClaimExtractor:
                 value_str = match.group(1)
                 unit_group = match.group(2) if match.lastindex and match.lastindex >= 2 else None
                 try:
-                    value = float(value_str)
+                    value = float(value_str.replace(",", ""))
                 except ValueError:
                     continue
 
@@ -175,16 +185,16 @@ class MetricClaimExtractor:
         return sorted(spans, key=lambda span: span.start)
 
     _TABLE_METRIC_CELLS = (
-        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*p99)$", re.I), "ttft_p99", "ms"),
-        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*p95)$", re.I), "ttft_p95", "ms"),
-        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*p90)$", re.I), "ttft_p90", "ms"),
-        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?)\s*(?:p50|median))$", re.I), "ttft_p50", "ms"),
-        (re.compile(r"^(?:(?:max|maximum|peak)\s*ttft|ttft\s*(?:max|maximum|peak)|最大首字(?:延迟|耗时))$", re.I), "ttft_max", "ms"),
-        (re.compile(r"^(?:(?:average|avg|mean)\s*ttft|ttft\s*(?:average|avg|mean)|平均首字(?:延迟|耗时)|ttft)$", re.I), "ttft_avg", "ms"),
-        (re.compile(r"^(?:(?:tpot|单\s*token\s*(?:延迟|耗时))\s*p95)$", re.I), "tpot_p95", "ms"),
-        (re.compile(r"^(?:(?:average|avg|mean)\s*tpot|tpot\s*(?:average|avg|mean)|平均\s*tpot|tpot)$", re.I), "tpot_avg", "ms"),
-        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s*second|throughput|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
-        (re.compile(r"^(?:流中断率|stream\s*interruption\s*rate|interruption\s*rate)$", re.I), "stream_interruption_rate", "%"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?(?:\s*[（(]\s*ttft\s*[）)])?)[\s_/\-]*[（(]?\s*p99[）)]?)$", re.I), "ttft_p99", "ms"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?(?:\s*[（(]\s*ttft\s*[）)])?)[\s_/\-]*[（(]?\s*p95[）)]?)$", re.I), "ttft_p95", "ms"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?(?:\s*[（(]\s*ttft\s*[）)])?)[\s_/\-]*[（(]?\s*p90[）)]?)$", re.I), "ttft_p90", "ms"),
+        (re.compile(r"^(?:(?:ttft|首字(?:延迟|耗时)?(?:\s*[（(]\s*ttft\s*[）)])?)[\s_/\-]*[（(]?\s*(?:p50|median)[）)]?)$", re.I), "ttft_p50", "ms"),
+        (re.compile(r"^(?:(?:max|maximum|peak)[\s_\-]*ttft|ttft[\s_\-]*(?:max|maximum|peak)|最大首字(?:延迟|耗时))$", re.I), "ttft_max", "ms"),
+        (re.compile(r"^(?:(?:average|avg|mean)[\s_\-]*ttft|ttft[\s_\-]*(?:average|avg|mean)|平均首字(?:延迟|耗时)|ttft)$", re.I), "ttft_avg", "ms"),
+        (re.compile(r"^(?:(?:tpot|单\s*token\s*(?:延迟|耗时)(?:\s*[（(]\s*tpot\s*[）)])?)[\s_/\-]*[（(]?\s*p95[）)]?)$", re.I), "tpot_p95", "ms"),
+        (re.compile(r"^(?:(?:average|avg|mean)[\s_\-]*tpot|tpot[\s_\-]*(?:average|avg|mean)|平均\s*tpot|tpot)$", re.I), "tpot_avg", "ms"),
+        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s+second|throughput|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
+        (re.compile(r"^(?:流中断率|断流率|stream\s*interruption\s*rate|interruption\s*rate)$", re.I), "stream_interruption_rate", "%"),
         (re.compile(r"^(?:p99(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p99", "ms"),
         (re.compile(r"^(?:p95(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p95", "ms"),
         (re.compile(r"^(?:p90(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p90", "ms"),
@@ -197,12 +207,12 @@ class MetricClaimExtractor:
     )
     _TABLE_SEP_ROW = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
     _CELL_VALUE_RE = re.compile(
-        r"^\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|tok/s|tokens?/s(?:ec)?|token/秒|词元/秒|%|％|percent)?\s*$",
+        r"^\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(ms/tok(?:en)?|毫秒/tok(?:en)?|ms|毫秒|seconds?\b|s\b|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|tok/s|tokens?/s(?:ec)?|token/秒|词元/秒|%|％|percent)?\s*$",
         re.I,
     )
 
     _DECLARED_UNIT_RE = re.compile(
-        r"\s*\((ms|毫秒|seconds?|s|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|tok/s|tokens?/s(?:ec)?|token/秒|词元/秒|%|％|percent)\)\s*$",
+        r"\s*[（(](ms/tok(?:en)?|毫秒/tok(?:en)?|ms|毫秒|seconds?|s|秒|req/s|requests?/s(?:ec)?|rps|tps|请求/秒|tok/s|tokens?/s(?:ec)?|token/秒|词元/秒|%|％|percent)[）)]\s*$",
         re.I,
     )
 
@@ -213,11 +223,14 @@ class MetricClaimExtractor:
         if unit_match:
             declared_unit = self._normalize_unit(unit_match.group(1))
             cleaned = cleaned[:unit_match.start()].strip()
-        else:
-            cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip()
         for pat, canonical, default_unit in self._TABLE_METRIC_CELLS:
             if pat.match(cleaned):
                 return canonical, (declared_unit or default_unit)
+        stripped = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", cleaned).strip()
+        if stripped != cleaned:
+            for pat, canonical, default_unit in self._TABLE_METRIC_CELLS:
+                if pat.match(stripped):
+                    return canonical, (declared_unit or default_unit)
         return None
 
     def _table_spans(self, text: str, code: list[tuple[int, int]], existing_ranges: list[tuple[int, int]]) -> list[_Span]:
@@ -319,7 +332,7 @@ class MetricClaimExtractor:
                     if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
                         continue
                     col_subj, col_unit, col_overall = col_meta.get(val_idx, (None, None, False))
-                    value = float(m.group(1))
+                    value = float(m.group(1).replace(",", ""))
                     unit = self._normalize_unit(m.group(2)) if m.group(2) else (col_unit or metric_unit)
                     if unit == "s" and canonical in RESPONSE_TIME_METRICS:
                         value *= 1000
@@ -348,7 +361,7 @@ class MetricClaimExtractor:
                     if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
                         continue
                     col_subj, col_unit, col_overall = col_meta.get(col_idx, (None, None, False))
-                    value = float(m.group(1))
+                    value = float(m.group(1).replace(",", ""))
                     unit = self._normalize_unit(m.group(2)) if m.group(2) else (col_unit or metric_unit)
                     if unit == "s" and canonical in RESPONSE_TIME_METRICS:
                         value *= 1000
@@ -373,7 +386,7 @@ class MetricClaimExtractor:
     @staticmethod
     def _normalize_unit(unit_str: str) -> str:
         u = unit_str.lower().strip()
-        if u in ("ms", "毫秒"):
+        if u in ("ms", "毫秒", "ms/tok", "ms/token", "毫秒/tok", "毫秒/token"):
             return "ms"
         if u in ("s", "秒", "second", "seconds"):
             return "s"
