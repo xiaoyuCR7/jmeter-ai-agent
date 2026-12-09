@@ -888,8 +888,8 @@ class AsyncStreamEngine:
             session_id: Optional[str],
             mcp_protocol_version: Optional[str] = None,
             expect_response: bool = True,
-        ) -> tuple[int, dict[str, Any] | None, Optional[str], int, Optional[str], str]:
-            """Return (status_code, parsed_jsonrpc, new_session_id, recv_bytes, error_code, error_detail)."""
+        ) -> tuple[int, dict[str, Any] | None, Optional[str], int, Optional[str], str, float]:
+            """Return (status_code, parsed_jsonrpc, new_session_id, recv_bytes, error_code, error_detail, done_mono)."""
             hdrs = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
             if session_id:
                 hdrs["Mcp-Session-Id"] = session_id
@@ -908,13 +908,13 @@ class AsyncStreamEngine:
                 new_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
                 if 300 <= status < 400:
                     await drain_response_bounded(resp)
-                    return status, None, new_sid, 0, "redirect_blocked", ""
+                    return status, None, new_sid, 0, "redirect_blocked", "", time.monotonic()
                 if not (200 <= status < 300):
                     err_detail = await read_bounded_error_summary(resp)
-                    return status, None, new_sid, 0, f"http_{status}", err_detail
+                    return status, None, new_sid, 0, f"http_{status}", err_detail, time.monotonic()
                 if not expect_response or status in (202, 204):
                     await drain_response_bounded(resp)
-                    return status, None, new_sid, 0, None, ""
+                    return status, None, new_sid, 0, None, "", time.monotonic()
                 rem = min(req_timeout, deadline - time.monotonic())
                 if rem <= 0:
                     raise asyncio.TimeoutError()
@@ -932,14 +932,15 @@ class AsyncStreamEngine:
                         msg = str(exc)
                         await drain_response_bounded(resp, raw_iter=mcp_raw_iter)
                         if "Unsupported MCP response Content-Encoding" in msg:
-                            return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg)
+                            return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg), time.monotonic()
                         if "exceeded maximum allowed size" in msg:
-                            return status, None, new_sid, 0, "response_too_large", ""
+                            return status, None, new_sid, 0, "response_too_large", "", time.monotonic()
                         if "malformed compression" in msg:
-                            return status, None, new_sid, 0, "malformed_compression", ""
-                        return status, None, new_sid, 0, "stream_truncated", ""
+                            return status, None, new_sid, 0, "malformed_compression", "", time.monotonic()
+                        return status, None, new_sid, 0, "stream_truncated", "", time.monotonic()
+                    done_mono = time.monotonic()
                     await drain_response_bounded(resp, raw_iter=mcp_raw_iter)
-                    return status, parsed, new_sid, recv_len, None, ""
+                    return status, parsed, new_sid, recv_len, None, "", done_mono
 
                 try:
                     raw_bytes = await asyncio.wait_for(
@@ -950,26 +951,26 @@ class AsyncStreamEngine:
                     msg = str(exc)
                     await drain_response_bounded(resp)
                     if "Unsupported MCP response Content-Encoding" in msg:
-                        return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg)
+                        return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg), time.monotonic()
                     if "exceeded maximum allowed size" in msg:
-                        return status, None, new_sid, 0, "response_too_large", ""
+                        return status, None, new_sid, 0, "response_too_large", "", time.monotonic()
                     if "malformed compression" in msg:
-                        return status, None, new_sid, 0, "malformed_compression", ""
-                    return status, None, new_sid, 0, "invalid_response", ""
+                        return status, None, new_sid, 0, "malformed_compression", "", time.monotonic()
+                    return status, None, new_sid, 0, "invalid_response", "", time.monotonic()
                 recv_len = len(raw_bytes)
                 text = raw_bytes.decode("utf-8", errors="replace")
                 try:
                     parsed = json.loads(text)
                 except json.JSONDecodeError:
-                    return status, None, new_sid, recv_len, "invalid_json", ""
+                    return status, None, new_sid, recv_len, "invalid_json", "", time.monotonic()
                 if not isinstance(parsed, dict):
-                    return status, None, new_sid, recv_len, "invalid_json", ""
+                    return status, None, new_sid, recv_len, "invalid_json", "", time.monotonic()
                 if expected_id is not None:
                     if parsed.get("jsonrpc") != "2.0":
-                        return status, parsed, new_sid, recv_len, "invalid_jsonrpc_envelope", ""
+                        return status, parsed, new_sid, recv_len, "invalid_jsonrpc_envelope", "", time.monotonic()
                     if "id" not in parsed or not _jsonrpc_ids_match(parsed.get("id"), expected_id):
-                        return status, parsed, new_sid, recv_len, "jsonrpc_id_mismatch", ""
-                return status, parsed, new_sid, recv_len, None, ""
+                        return status, parsed, new_sid, recv_len, "jsonrpc_id_mismatch", "", time.monotonic()
+                return status, parsed, new_sid, recv_len, None, "", time.monotonic()
             finally:
                 try:
                     await stream_ctx.__aexit__(None, None, None)
@@ -1000,7 +1001,7 @@ class AsyncStreamEngine:
             negotiated_ver: Optional[str] = None
             handshake_ok = False
             try:
-                status, parsed, sid, _, err, _ = await _send_mcp_rpc(init_payload, session_id=None, expect_response=True)
+                status, parsed, sid, _, err, _, _ = await _send_mcp_rpc(init_payload, session_id=None, expect_response=True)
                 owned_sid = sid
                 if err is not None:
                     return None, None, err, status
@@ -1012,7 +1013,7 @@ class AsyncStreamEngine:
                 negotiated_ver = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
                 notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
                 try:
-                    n_status, _, _, _, n_err, _ = await _send_mcp_rpc(
+                    n_status, _, _, _, n_err, _, _ = await _send_mcp_rpc(
                         notif_payload,
                         session_id=owned_sid,
                         mcp_protocol_version=negotiated_ver,
@@ -1191,13 +1192,13 @@ class AsyncStreamEngine:
                             "params": {"name": tool_name, "arguments": tool_args},
                         }
                         sent_bytes = len(json.dumps(call_payload, ensure_ascii=False).encode("utf-8"))
-                        status_code, parsed, new_sid, recv_bytes, rpc_err_code, rpc_err_detail = await _send_mcp_rpc(
+                        status_code, parsed, new_sid, recv_bytes, rpc_err_code, rpc_err_detail, rpc_done_mono = await _send_mcp_rpc(
                             call_payload,
                             session_id=active_session_id,
                             mcp_protocol_version=active_protocol_version,
                             expect_response=True,
                         )
-                        req_end = time.monotonic()
+                        req_end = rpc_done_mono
                         if new_sid and session_mode == "reuse_session":
                             if active_session_id and active_session_id != new_sid:
                                 sessions_to_cleanup.append((active_session_id, active_protocol_version))
