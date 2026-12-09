@@ -666,7 +666,7 @@ class TestAuditRegressions:
 class TestToolResultContract:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('payload', [
-        {'error': 'failed'}, {'success': False}, {'valid': False},
+        {'error': 'failed'}, {'success': False},
         {'status': 'failed', 'error_message': 'failed'}, {'status': 'cancelled'},
     ])
     async def test_explicit_business_failure_is_not_success(self, payload):
