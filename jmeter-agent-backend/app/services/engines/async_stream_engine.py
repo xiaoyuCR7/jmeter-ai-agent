@@ -64,7 +64,11 @@ def sanitize_target_url(url: str) -> str:
     return sanitize_url(url)
 
 
-def resolve_and_validate_stream_target_url(url: str) -> tuple[str, tuple[str, ...]]:
+def resolve_and_validate_stream_target_url(
+    url: str,
+    *,
+    allow_proxy_resolution: bool = False,
+) -> tuple[str, tuple[str, ...]]:
     """Validate target URL scheme/host, reject cloud metadata IPs, and return pinned IPs."""
     if not isinstance(url, str):
         raise ValueError("Target URL must be a string")
@@ -99,11 +103,11 @@ def resolve_and_validate_stream_target_url(url: str) -> tuple[str, tuple[str, ..
     try:
         addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        if resolve_validated_env_proxy(cleaned) is not None:
+        if allow_proxy_resolution and resolve_validated_env_proxy(cleaned) is not None:
             return cleaned, ()
         raise ValueError(f"Target host '{host}' could not be resolved") from exc
     if not addrinfos:
-        if resolve_validated_env_proxy(cleaned) is not None:
+        if allow_proxy_resolution and resolve_validated_env_proxy(cleaned) is not None:
             return cleaned, ()
         raise ValueError(f"Target host '{host}' resolved to no addresses")
 
@@ -135,10 +139,11 @@ def _build_pinned_stream_transport(
     *,
     limits: httpx.Limits,
     target_url: Optional[str] = None,
+    allow_proxy: bool = True,
 ) -> httpx.AsyncHTTPTransport:
     """Pin TCP dialing to DNS-validated IPs, or route via validated env proxy/custom CA when opted in."""
     verify = build_benchmark_ssl_verify()
-    proxy = resolve_validated_env_proxy(target_url) if target_url else None
+    proxy = resolve_validated_env_proxy(target_url) if (target_url and allow_proxy) else None
     return _build_pinned_transport(
         expected_host,
         pinned_ips,
@@ -215,9 +220,15 @@ class AsyncStreamEngine:
             raise ValueError(f"Unsupported workload_kind: {workload_kind}")
 
         raw_target_url = str(runtime_target_url or spec.get("target_url") or "")
-        target_url, pinned_ips = await asyncio.to_thread(resolve_and_validate_stream_target_url, raw_target_url)
+        target_url, pinned_ips = await asyncio.to_thread(
+            resolve_and_validate_stream_target_url,
+            raw_target_url,
+            allow_proxy_resolution=True,
+        )
         httpx_url = httpx.URL(target_url)
-        if httpx_url.scheme.lower() == "http" and (bool(runtime_headers) or bool(httpx_url.query)):
+        has_sensitive_http_payload = bool(runtime_headers) or bool(httpx_url.query)
+        is_plain_http = httpx_url.scheme.lower() == "http"
+        if is_plain_http and has_sensitive_http_payload:
             if not (pinned_ips and all(ipaddress.ip_address(ip).is_loopback for ip in pinned_ips)):
                 raise ValueError(
                     "Refusing to transmit credentials, custom headers, or URL query parameters "
@@ -258,7 +269,13 @@ class AsyncStreamEngine:
             max_connections=max_connections,
             max_keepalive_connections=max_connections,
         )
-        transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits, target_url=target_url)
+        transport = _build_pinned_stream_transport(
+            target_host,
+            pinned_ips,
+            limits=limits,
+            target_url=target_url,
+            allow_proxy=not (is_plain_http and has_sensitive_http_payload),
+        )
         client = httpx.AsyncClient(
             follow_redirects=False,
             trust_env=False,
@@ -581,8 +598,10 @@ class AsyncStreamEngine:
                                     return min(ft_deadline, req_deadline) - now_t
                                 return req_deadline - now_t
 
+                            sse_raw_iter = resp.aiter_raw()
+                            sse_broke_early = False
                             async for line in _iter_bounded_sse_lines(
-                                resp, get_timeout=_next_timeout, stop_event=stop_event
+                                resp, get_timeout=_next_timeout, stop_event=stop_event, raw_iter=sse_raw_iter
                             ):
                                 recv_bytes += len(line.encode("utf-8")) + 1
                                 stripped = line.strip()
@@ -592,6 +611,7 @@ class AsyncStreamEngine:
                                     event_data_lines = []
                                     event_bytes = 0
                                     if done:
+                                        sse_broke_early = True
                                         break
                                     continue
                                 if stripped.startswith(":"):
@@ -611,12 +631,14 @@ class AsyncStreamEngine:
                                         event_data_lines = []
                                         event_bytes = 0
                                         if done:
+                                            sse_broke_early = True
                                             break
 
                             stream_end_mono = time.monotonic()
-                            # Drain small trailing bytes (e.g. final CRLF / chunked 0-terminator) so
-                            # HTTP/1.1 Keep-Alive connections return to IDLE for pool reuse.
-                            await drain_response_bounded(resp)
+                            # Drain small trailing bytes (e.g. final CRLF / chunked 0-terminator) on the
+                            # same raw iterator so HTTP/1.1 Keep-Alive connections return to IDLE.
+                            if sse_broke_early:
+                                await drain_response_bounded(resp, raw_iter=sse_raw_iter)
                             # Per SSE spec, discard any trailing unterminated frame at EOF without dispatching.
                             if stop_event.is_set() and not (state["stream_completed"] or state["has_finish_reason"]):
                                 state["interrupted"] = True
@@ -898,14 +920,17 @@ class AsyncStreamEngine:
                     raise asyncio.TimeoutError()
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if "text/event-stream" in ctype:
+                    mcp_raw_iter = resp.aiter_raw()
                     try:
                         parsed, recv_len = await asyncio.wait_for(
-                            _read_bounded_mcp_sse(resp, max_bytes=max_resp_bytes, expected_id=expected_id),
+                            _read_bounded_mcp_sse(
+                                resp, max_bytes=max_resp_bytes, expected_id=expected_id, raw_iter=mcp_raw_iter
+                            ),
                             timeout=rem,
                         )
                     except ValueError as exc:
                         msg = str(exc)
-                        await drain_response_bounded(resp)
+                        await drain_response_bounded(resp, raw_iter=mcp_raw_iter)
                         if "Unsupported MCP response Content-Encoding" in msg:
                             return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg)
                         if "exceeded maximum allowed size" in msg:
@@ -913,7 +938,7 @@ class AsyncStreamEngine:
                         if "malformed compression" in msg:
                             return status, None, new_sid, 0, "malformed_compression", ""
                         return status, None, new_sid, 0, "stream_truncated", ""
-                    await drain_response_bounded(resp)
+                    await drain_response_bounded(resp, raw_iter=mcp_raw_iter)
                     return status, parsed, new_sid, recv_len, None, ""
 
                 try:
