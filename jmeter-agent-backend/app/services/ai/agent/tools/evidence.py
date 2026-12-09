@@ -314,7 +314,8 @@ async def get_execution_gate(execution_id: str) -> dict:
 
 
 async def start_capacity_search(plan_id: str, start_threads: int, max_threads: int, factor: float = 1.5,
-                                max_error_rate: float = 1.0, callback_url: str | None = None,
+                                max_error_rate: float = 1.0, step_duration_seconds: int | None = None,
+                                max_ttft_p95_ms: float | None = None, callback_url: str | None = None,
                                 callback_tag: str | None = None) -> dict:
     from app.services.confirmations import approved_details
     from app.services.experiments import start_capacity_search as start
@@ -326,6 +327,8 @@ async def start_capacity_search(plan_id: str, start_threads: int, max_threads: i
         max_threads=max_threads,
         factor=factor,
         max_error_rate=max_error_rate,
+        step_duration_seconds=step_duration_seconds,
+        max_ttft_p95_ms=max_ttft_p95_ms,
         approved_sha256=shown.get('plan_sha256'),
         confirm_production=bool(shown.get('production_approved')),
         expected_env_fingerprint=shown.get('env_fingerprint'),
@@ -522,6 +525,10 @@ evidence_tools = [
             'plan_id': {'type': 'string'}, 'start_threads': {'type': 'integer', 'minimum': 1},
             'max_threads': {'type': 'integer', 'minimum': 1}, 'factor': {'type': 'number', 'minimum': 1.1, 'maximum': 4},
             'max_error_rate': {'type': 'number', 'minimum': 0, 'maximum': 100},
+            'step_duration_seconds': {'type': 'integer', 'minimum': 1, 'maximum': 3600,
+                                      'description': 'Optional per-step duration override in seconds for native workloads'},
+            'max_ttft_p95_ms': {'type': 'number', 'exclusiveMinimum': 0,
+                                'description': 'Optional TTFT P95 ceiling in milliseconds to stop streaming capacity search'},
             'callback_url': {'type': 'string', 'description': 'Optional HTTPS webhook URL (must match WEBHOOK_ALLOWED_HOSTS)'},
             'callback_tag': {'type': 'string', 'description': 'Optional correlation tag echoed in capacity callback payload'}},
             'required': ['plan_id', 'start_threads', 'max_threads']},

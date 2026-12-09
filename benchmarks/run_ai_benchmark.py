@@ -156,19 +156,55 @@ def _fmt_num(val: Any, unit: str = "") -> str:
     return f"{formatted}{unit}"
 
 
-def _build_runtime_headers(protocol: str, api_key_env: Optional[str]) -> dict[str, str]:
-    """Resolve optional API key strictly from environment into memory-only headers."""
+def _parse_cli_headers(raw_headers: Optional[list[str]]) -> dict[str, str]:
+    """Parse repeated ``--header 'Key: Value'`` flags with case-insensitive deduplication."""
+    parsed: dict[str, str] = {}
+    seen_lower: dict[str, str] = {}
+    for idx, entry in enumerate(raw_headers or [], start=1):
+        raw = str(entry or "")
+        if ":" not in raw:
+            raise ValueError(f"Invalid --header at position {idx}: expected 'Key: Value' syntax")
+        key, val = raw.split(":", 1)
+        ks = key.strip()
+        vs = val.strip()
+        if not ks or "\n" in ks or "\r" in ks or "\n" in vs or "\r" in vs:
+            raise ValueError(f"Invalid --header at position {idx}: empty or malformed key/value")
+        lk = ks.lower()
+        if lk == "host":
+            raise ValueError("Custom Host header is not allowed")
+        prev = seen_lower.get(lk)
+        if prev is not None and prev != ks:
+            parsed.pop(prev, None)
+        parsed[ks] = vs
+        seen_lower[lk] = ks
+    return parsed
+
+
+def _build_runtime_headers(
+    protocol: str,
+    api_key_env: Optional[str],
+    extra_headers: Optional[list[str]] = None,
+) -> dict[str, str]:
+    """Resolve optional API key strictly from environment and merge memory-only CLI headers."""
+    headers = _parse_cli_headers(extra_headers)
     if not api_key_env:
-        return {}
+        return headers
     env_name = api_key_env.strip()
     if not _ENV_VAR_RE.match(env_name):
         raise ValueError(f"Invalid --api-key-env variable name: {env_name!r}")
     secret = os.environ.get(env_name, "").strip()
     if not secret:
         raise ValueError(f"Environment variable {env_name!r} is not set or empty")
+    lower_keys = {k.lower() for k in headers}
     if protocol == "anthropic_sse":
-        return {"x-api-key": secret, "anthropic-version": "2023-06-01"}
-    return {"Authorization": f"Bearer {secret}"}
+        if "x-api-key" not in lower_keys:
+            headers["x-api-key"] = secret
+        if "anthropic-version" not in lower_keys:
+            headers["anthropic-version"] = "2023-06-01"
+    else:
+        if "authorization" not in lower_keys:
+            headers["Authorization"] = f"Bearer {secret}"
+    return headers
 
 
 def _build_repro_command(args: argparse.Namespace, output_label: str) -> str:
@@ -204,6 +240,14 @@ def _build_repro_command(args: argparse.Namespace, output_label: str) -> str:
                 args.session_mode,
             ]
         )
+    if getattr(args, "no_include_usage", False) and args.mode in ("demo", "llm-sse"):
+        parts.append("--no-include-usage")
+    raw_extra_body = (getattr(args, "extra_body_json", "") or "").strip()
+    if raw_extra_body and args.mode in ("demo", "llm-sse"):
+        parts.extend(["--extra-body-json", raw_extra_body if include_literals else "<EXTRA_BODY_JSON>"])
+    for raw_hdr in getattr(args, "header", None) or []:
+        hdr_name = str(raw_hdr).split(":", 1)[0].strip() or "Header"
+        parts.extend(["--header", f"{hdr_name}: <REDACTED>"])
     if args.api_key_env:
         parts.extend(["--api-key-env", args.api_key_env])
     parts.extend(
@@ -232,6 +276,30 @@ def detect_ttft_knee(step_records: list[dict[str, Any]], *, mode: str) -> dict[s
     is_llm = mode in ("demo", "llm-sse")
     metric_name = "ttft_p95" if is_llm else "p95"
     base_val = baseline["metrics"].get(metric_name)
+    base_err = float(baseline["metrics"].get("error_rate") or 0.0)
+    base_interrupt = float(baseline["metrics"].get("stream_interruption_rate") or 0.0)
+    raw_base_total = baseline["metrics"].get("total_requests")
+    if raw_base_total is None:
+        raw_base_total = baseline.get("total_requests")
+    base_total = int(raw_base_total or 0)
+    if base_total == 0 or base_err > 1.0 or base_interrupt > 1.0:
+        base_reasons: list[str] = []
+        if base_total == 0:
+            base_reasons.append("baseline step recorded 0 requests")
+        if base_interrupt > 1.0:
+            base_reasons.append(f"stream interruption rate {_fmt_num(base_interrupt, '%')} exceeded 1%")
+        if base_err > 1.0:
+            base_reasons.append(f"error rate {_fmt_num(base_err, '%')} exceeded 1%")
+        return {
+            "detected": True,
+            "knee_concurrency": base_conc,
+            "baseline_concurrency": base_conc,
+            "metric": metric_name,
+            "baseline_value_ms": base_val,
+            "knee_value_ms": base_val,
+            "ratio": 1.0 if isinstance(base_val, (int, float)) and base_val > 0 else None,
+            "reason": "; ".join(base_reasons),
+        }
 
     for rec in step_records[1:]:
         conc = rec["concurrency"]
@@ -251,7 +319,7 @@ def detect_ttft_knee(step_records: list[dict[str, Any]], *, mode: str) -> dict[s
             )
         if interrupt_rate > 1.0:
             reasons.append(f"stream interruption rate {_fmt_num(interrupt_rate, '%')} exceeded 1%")
-        if not is_llm and error_rate > 1.0:
+        if error_rate > 1.0:
             reasons.append(f"error rate {_fmt_num(error_rate, '%')} exceeded 1%")
 
         if reasons:
@@ -589,7 +657,18 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             queries=list(server_metrics.PRESETS["node"]),
         )
 
-    runtime_headers = _build_runtime_headers(args.protocol, args.api_key_env)
+    extra_body: dict[str, Any] = {}
+    raw_extra_body = (getattr(args, "extra_body_json", "") or "").strip()
+    if raw_extra_body:
+        try:
+            parsed_extra = json.loads(raw_extra_body)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--extra-body-json must be valid JSON: {exc}") from exc
+        if not isinstance(parsed_extra, dict):
+            raise ValueError("--extra-body-json must decode to a JSON object")
+        extra_body = parsed_extra
+
+    runtime_headers = _build_runtime_headers(args.protocol, args.api_key_env, getattr(args, "header", None))
 
     demo_server: Optional[LocalUvicornServer] = None
     target_url = (args.target_url or "").strip()
@@ -642,9 +721,12 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "duration_seconds": duration,
                     "ramp_up_seconds": ramp_up,
                     "max_tokens": args.max_tokens,
+                    "include_usage": not bool(getattr(args, "no_include_usage", False)),
                     "first_token_timeout_seconds": max(5.0, min(30.0, duration + 5.0)),
                     "request_timeout_seconds": max(10.0, duration + 10.0),
                 }
+                if extra_body:
+                    workload_spec["extra_body"] = extra_body
             else:
                 workload_spec = {
                     "workload_kind": "mcp",
@@ -668,8 +750,12 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             )
             step_end = datetime.now(timezone.utc)
 
-            engine_report_dir = Path(info.report_dir).resolve()
-            if engine_report_dir != step_dir.resolve() and engine_report_dir.name == step_exec_id:
+            engine_report_dir = Path(info.report_dir).resolve() if info.report_dir else None
+            if (
+                engine_report_dir is not None
+                and engine_report_dir != step_dir.resolve()
+                and engine_report_dir.name == step_exec_id
+            ):
                 for fname in ("result.jtl", STREAM_METRICS_FILE, "async_stream.log"):
                     src = engine_report_dir / fname
                     if src.is_file():
@@ -728,6 +814,11 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     all_steps_completed = bool(step_records) and all(rec["status"] == "completed" for rec in step_records)
+    any_step_total_failure = any(
+        int(rec["metrics"].get("total_requests") or 0) == 0
+        or float(rec["metrics"].get("error_rate") or 0.0) >= 100.0
+        for rec in step_records
+    )
     summary_payload: dict[str, Any] = {
         "run_id": run_id,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -740,6 +831,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "concurrency_steps": concurrency_steps,
         "duration_seconds": duration,
         "all_steps_completed": all_steps_completed,
+        "any_step_total_failure": any_step_total_failure,
         "knee_detection": knee,
         "fact_check": fact_check,
         "steps": step_records,
@@ -763,6 +855,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt", default="Summarize HTTP keep-alive in two sentences.", help="Prompt sent in llm-sse/demo mode")
     p.add_argument("--max-tokens", type=int, default=64)
     p.add_argument("--api-key-env", default="", help="Environment variable name holding the API key (never written to disk)")
+    p.add_argument("--header", action="append", default=[], help="Extra HTTP header in 'Key: Value' format (repeatable, kept in memory only)")
+    p.add_argument("--no-include-usage", action="store_true", default=False, help="Do not send stream_options.include_usage=true in OpenAI SSE requests")
+    p.add_argument("--extra-body-json", default="", help='Optional JSON object merged into LLM SSE request body (e.g. {"max_completion_tokens": 64})')
     p.add_argument("--tool-name", default="query_metrics_window", help="MCP tool name for mcp mode")
     p.add_argument("--tool-args-json", default="{}", help="JSON object of arguments for the MCP tool call")
     p.add_argument("--session-mode", choices=["reuse_session", "new_session_per_request"], default="reuse_session")
@@ -786,7 +881,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     summary = asyncio.run(run_benchmark(args))
     knee = summary["knee_detection"]
     fc = summary["fact_check"]
-    ok = bool(summary.get("all_steps_completed")) and bool(fc["valid"])
+    ok = (
+        bool(summary.get("all_steps_completed"))
+        and bool(fc["valid"])
+        and not bool(summary.get("any_step_total_failure"))
+    )
     print(
         f"[benchmark] mode={summary['mode']} steps={summary['concurrency_steps']} "
         f"all_steps_completed={summary['all_steps_completed']} "

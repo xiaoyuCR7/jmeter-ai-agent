@@ -533,6 +533,8 @@ class ExecutionLifecycle:
                 'messages': safe_spec.get('messages'),
                 'max_tokens': safe_spec.get('max_tokens'),
                 'temperature': safe_spec.get('temperature'),
+                'include_usage': safe_spec.get('include_usage'),
+                'extra_body': safe_spec.get('extra_body'),
                 'tool_calls': safe_spec.get('tool_calls'),
                 'session_mode': safe_spec.get('session_mode'),
                 'mcp_session_mode': safe_spec.get('mcp_session_mode'),
