@@ -253,9 +253,15 @@ def judge_step(
     if step.stream_interruption_rate is not None and step.stream_interruption_rate > max_error_rate:
         return tr(f'流式断流率 {step.stream_interruption_rate:g}% 超过 {max_error_rate:g}%',
                   f'Stream interruption rate {step.stream_interruption_rate:g}% is above {max_error_rate:g}%')
-    if max_ttft_p95_ms is not None and step.ttft_p95 is not None and step.ttft_p95 > max_ttft_p95_ms:
-        return tr(f'首字延迟 TTFT P95 {step.ttft_p95:g} ms 超过 {max_ttft_p95_ms:g} ms',
-                  f'TTFT P95 {step.ttft_p95:g} ms is above {max_ttft_p95_ms:g} ms')
+    if max_ttft_p95_ms is not None:
+        if step.ttft_p95 is None:
+            return tr(
+                f'样本不足：缺少首字延迟 TTFT P95 指标，无法验证 {max_ttft_p95_ms:g} ms 上限',
+                f'Insufficient evidence: TTFT P95 metric is missing and cannot be verified against {max_ttft_p95_ms:g} ms ceiling',
+            )
+        if step.ttft_p95 > max_ttft_p95_ms:
+            return tr(f'首字延迟 TTFT P95 {step.ttft_p95:g} ms 超过 {max_ttft_p95_ms:g} ms',
+                      f'TTFT P95 {step.ttft_p95:g} ms is above {max_ttft_p95_ms:g} ms')
     if previous is not None and previous.tokens_per_sec and step.tokens_per_sec is not None:
         added = (step.threads - previous.threads) / previous.threads
         gained_tok = (step.tokens_per_sec - previous.tokens_per_sec) / previous.tokens_per_sec
@@ -568,11 +574,20 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         step.note = err_msg
         return False
     summary = execution.summary
-    if int(getattr(summary, 'total_requests', 0) or 0) <= 0:
+    per_label = getattr(summary, 'per_label', None) or {}
+    if isinstance(per_label, dict) and per_label:
+        workload_total = sum(
+            int(stats.get('count') or 0)
+            for lbl, stats in per_label.items()
+            if isinstance(lbl, str) and not lbl.startswith('mcp-lifecycle:') and isinstance(stats, dict)
+        )
+    else:
+        workload_total = int(getattr(summary, 'total_requests', 0) or 0)
+    if workload_total <= 0:
         step.status = 'failed'
         step.note = tr(
-            '样本不足：该阶梯完成了 0 个请求（可能是 step_duration_seconds 过短导致截断），请增大步进持续时间后重试',
-            'Insufficient evidence: 0 requests completed in this step (step_duration_seconds may be too short); increase duration and retry',
+            '样本不足：该阶梯完成了 0 个业务请求（仅含 MCP 握手样本或 step_duration_seconds 过短导致截断），请增大步进持续时间后重试',
+            'Insufficient evidence: 0 workload requests completed in this step (only MCP lifecycle samples or step_duration_seconds too short); increase duration and retry',
         )
         return False
     effective_error_rate = summary.error_rate
@@ -581,7 +596,6 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     # handshake latency out of tool-call latency metrics.
     init_total = 0
     init_errors = 0.0
-    per_label = getattr(summary, 'per_label', None) or {}
     if isinstance(per_label, dict):
         for lbl, stats in per_label.items():
             if not isinstance(lbl, str) or not lbl.startswith('mcp-lifecycle:') or not isinstance(stats, dict):

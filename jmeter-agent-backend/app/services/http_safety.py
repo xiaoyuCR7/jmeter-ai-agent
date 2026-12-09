@@ -269,7 +269,11 @@ def _build_pinned_transport(
     if limits is not None:
         transport_kwargs["limits"] = limits
     if proxy:
-        if isinstance(verify, ssl.SSLContext) and urlsplit(proxy).scheme.lower() == "https":
+        try:
+            proxy_scheme = httpx.URL(proxy).scheme.lower()
+        except Exception as exc:
+            raise ValueError("Invalid proxy URL") from exc
+        if isinstance(verify, ssl.SSLContext) and proxy_scheme == "https":
             try:
                 transport_kwargs["proxy"] = httpx.Proxy(url=proxy, ssl_context=verify)
             except TypeError:
