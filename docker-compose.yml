@@ -7,6 +7,10 @@ services:
     ports:
       # Bound to loopback by default; expose externally only via reverse proxy / Tailscale / Tunnel.
       - "127.0.0.1:${JMETER_AGENT_PORT:-8000}:8000"
+    env_file:
+      # Optional separate file for BENCH_* benchmark target credentials & proxy flags (gitignored).
+      - path: .env.bench
+        required: false
     environment:
       DEPLOY_MODE: headless
       HOST: "0.0.0.0"
@@ -30,6 +34,11 @@ services:
       FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:-}
       FEISHU_WEBHOOK_SECRET: ${FEISHU_WEBHOOK_SECRET:-}
       IM_NOTIFY_EVENTS: ${IM_NOTIFY_EVENTS:-["test.completed","test.failed","test.cancelled","capacity.completed","capacity.failed","goal.alert","goal.recovered","approval.required","approval.decided"]}
+      # Optional runtime benchmark credentials & proxy opt-in (in-memory only; never written to disk or tickets).
+      # Key-only passthrough forwards values from shell/.env only when explicitly set, preserving .env.bench otherwise.
+      BENCH_LLM_API_KEY:
+      BENCH_MCP_TOKEN:
+      BENCH_USE_ENV_PROXY:
     volumes:
       - jmeter_data:/app/data
       - jmeter_reports:/app/reports

@@ -21,7 +21,8 @@ What it does:
 - **Dual engines**: Apache JMeter 5.6.3 for classic API/JMX plans, plus an async streaming engine for OpenAI/Anthropic-compatible LLM SSE gateways and Streamable-HTTP MCP servers.
 - **Policy-as-Code + SQLite approval tickets**: `policy.yaml` enforces host allow/deny rules, concurrency/duration caps, and opt-in `auto_approve_tools` (empty by default). Over-budget or unapproved calls pause with a request-hashed approval ticket instead of firing load blindly. Target API keys are referenced only via `BENCH_*` env var names.
 - **Deterministic evidence**: `FactLedger` persists parsed metrics and `FactValidator` checks extracted metric claims in reports against the ledger.
-- **Team loop**: Idempotent GitHub PR performance comments, one-way read-only Slack/Feishu cards (SSRF + DNS pinning + no-redirect), read-only `GoalRuntime` regression watch, and an optional static read-only console (`docker compose --profile ui up -d`).
+- **White-box memory & real-LLM hardening (v2.1/v2.2)**: SQLite FTS5 trigram memory search (with CJK/short-term fallback), falsifiable hypothesis tracking, reasoning-model `max_completion_tokens` & Keep-Alive connection reuse, explicit proxy/CA opt-in, and seamless MCP `approval_ticket_id` interop for Grok Bot / OpenAI Dots.
+- **Team loop**: Idempotent GitHub PR performance comments, one-way read-only Slack/Feishu cards (9 default lifecycle events, SSRF + DNS pinning + no-redirect), cross-platform `scripts/init_env.py`, read-only `GoalRuntime` regression watch, and an optional static read-only console (`docker compose --profile ui up -d`).
 
 Try the 90-second local demo (loopback mock targets, no Java/Docker/API keys needed):
 

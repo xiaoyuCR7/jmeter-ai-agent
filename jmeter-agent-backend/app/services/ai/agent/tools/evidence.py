@@ -285,7 +285,7 @@ _REQUIREMENTS_SCHEMA = {
     'properties': {
         'items': {'type': 'array', 'items': {'type': 'object', 'properties': {
             'id': {'type': 'string', 'description': 'R1, R2, ...'},
-            'scope': {'type': 'string', 'enum': ['global', 'transaction']},
+            'scope': {'type': 'string', 'enum': ['global', 'each', 'transaction']},
             'transaction': {'type': ['string', 'null'],
                             'description': 'For scope=transaction: endpoint such as "POST /api/order", or sampler label'},
             'metric': {'type': 'string', 'enum': ['avg_response_time', 'p90', 'p95', 'p99', 'max_response_time',

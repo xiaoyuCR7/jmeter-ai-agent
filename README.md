@@ -51,10 +51,9 @@ flowchart LR
 git clone https://github.com/xiaoyuCR7/jmeter-ai-agent.git
 cd jmeter-ai-agent
 
-# 1. Create .env with two independent random Bearer tokens (fails closed if MCP_API_TOKENS is empty)
-cp .env.example .env
-openssl rand -hex 24   # set MCP_API_TOKENS=["<token>"]
-openssl rand -hex 24   # set APPROVAL_API_TOKEN=<token>
+# 1. Generate strong random Bearer tokens & .env / .env.bench (Linux / macOS / Windows PowerShell)
+python scripts/init_env.py
+# Or manually: cp .env.example .env && openssl rand -hex 24
 
 # 2. Start the headless execution backend (bound to 127.0.0.1:8000 by default)
 docker compose up -d
@@ -76,8 +75,10 @@ claude mcp add --transport http jmeter-agent \
 Try the LLM SSE and MCP Server load engines against built-in local mock targets (no Java, no Docker, no external API keys). Install the backend Python packages on the host first:
 
 ```bash
+# Works in Bash and Windows PowerShell
 pip install -r jmeter-agent-backend/requirements.txt
-(cd jmeter-agent-backend && python ../benchmarks/run_ai_benchmark.py --mode demo)
+cd jmeter-agent-backend
+python ../benchmarks/run_ai_benchmark.py --mode demo
 ```
 
 ## Core Capabilities
@@ -90,7 +91,7 @@ pip install -r jmeter-agent-backend/requirements.txt
 
 ## MCP Tools Quick Reference
 
-All built-in MCP tools carry an explicit risk tier (`read`, `draft`, `write`, `execute`). In headless mode, `write` and `execute` tools require an approval ticket unless explicitly listed in `policy.yaml` `auto_approve_tools` and within budget.
+This table covers the core headless/MCP workflow tools (call `tools/list` on `/api/v1/mcp` for the complete live catalog and full JSON schemas). All built-in MCP tools carry an explicit risk tier (`read`, `draft`, `write`, `execute`). In headless mode, `write` and `execute` tools require an approval ticket unless explicitly listed in `policy.yaml` `auto_approve_tools` and within budget.
 
 | Tool | Risk | Purpose |
 |---|---|---|
@@ -166,13 +167,22 @@ start.bat         # Windows (stop.bat stops both processes)
 - **Operating Rules & Architecture**
   - [SKILL.md](SKILL.md) — MCP operating discipline for external AI assistants
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system boundaries and deterministic vs. AI responsibilities (Chinese)
-  - [.env.example](.env.example) & [docker-compose.yml](docker-compose.yml) — production headless deployment reference
+  - [.env.example](.env.example), [docker-compose.yml](docker-compose.yml) & [scripts/init_env.py](scripts/init_env.py) — production headless deployment & cross-platform token initializer
+  - [benchmarks/README.md](benchmarks/README.md) & [CHANGELOG.md](CHANGELOG.md) — LLM/MCP benchmark kit and release history
 
 ## Development & Tests
 
 ```bash
-(cd jmeter-agent-backend && pip install -r requirements-dev.txt && pytest tests -q)
-(cd jmeter-agent-frontend && npm install && npm run test:run && npx vue-tsc --noEmit)
+# Backend tests (Bash / PowerShell)
+cd jmeter-agent-backend
+pip install -r requirements-dev.txt
+pytest tests -q
+
+# Frontend tests & typecheck (from repo root)
+cd jmeter-agent-frontend
+npm install
+npm run test:run
+npx vue-tsc --noEmit
 ```
 
 ## License

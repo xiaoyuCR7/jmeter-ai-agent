@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to **jmeter-ai-agent** are documented in this file.
+
+## [2.2.0] - 2026-12-08
+
+Pre-production hardening for real LLM streaming gateways (OpenAI / Anthropic / reasoning models / Ollama / vLLM) and external AI orchestrators (Grok Bot, OpenAI Dots, Claude Code, Cursor).
+
+### Fixed & Improved
+
+- **MCP Approval Flow & Policy Interop (PR #28)**:
+  - Fixed MCP approval retry deadlock by stripping optional `approval_ticket_id` from `tools/call` arguments (while keeping backward compatibility with `params._meta.approval_ticket_id`), injecting `approval_ticket_id` into `tools/list` schemas for `write`/`execute` tools, returning `expires_at` on `approval_required`, and normalizing default parameter values before hashing `request_hash`.
+  - Fixed secondary soft-policy rejection after approval: approved native LLM/MCP runs re-check only hard redlines (`denied_hosts`, `deny_windows`, cloud metadata IPs), matching the JMX execution path.
+  - Distinguished traffic/target-bearing tools from local control/memory/requirements/watch write tools so local write tools can run without target hosts once opted into `auto_approve_tools`.
+  - Fixed `PolicyEvaluator._inspect_plan_context` on native `snapshot.workload.json` (no longer misclassified as XML), decoupled host checks from `api_key_env`, and added `:port` stripping in host pattern matching (e.g. `localhost:11434`).
+  - Hardened MCP/HTTP interop: redacted secrets in `get_project_info`, supported MCP protocol `2025-11-25`, added `expose_headers=["Mcp-Session-Id"]` on CORS, fixed sessionless concurrent JSON-RPC `id` collisions, enforced `asyncio.wait_for(tool.timeout_seconds)` on Streamable-HTTP, and added `WWW-Authenticate: Bearer` on headless 401 responses.
+  - Added `test_plan_id` to `run_llm_benchmark` / `run_mcp_benchmark` responses, `plan_id` & `skip_resource_check` support on `execute_test`, structured JSON Schema on `propose_hypothesis.prediction`, `run_now` alignment on `update_watch_goal_status`, bounded payloads for large inspection tools, and Zero-LLM-Key guidance in `extract_performance_requirements` & MCP `initialize.instructions`.
+- **Real LLM Streaming, Keep-Alive, Proxy & Capacity Search (PR #29)**:
+  - Added bounded fast drain before closing SSE/MCP/error streams so HTTP/1.1 Keep-Alive connections return cleanly to the pool.
+  - Added opt-in explicit proxy (`BENCH_USE_ENV_PROXY=true`) and custom CA (`SSL_CERT_FILE`) support with strict proxy URL validation, plus faster IPv4-first / bounded-per-IP connect ordering in `_PinnedNetworkBackend` to prevent IPv6 blackholes from exhausting TTFT timeouts.
+  - Improved real LLM/MCP diagnostics: strip `max_tokens` when `extra_body` specifies `max_completion_tokens`, expose `include_usage`/`extra_body`/`headers` (case-insensitive dedup + `mcp-session-id` strip), capture mid-stream OpenAI `data: {"error": ...}`, validate HTTP 200 `Content-Type`, surface sanitized error summaries & `Retry-After`, and track `token_count_source` (`usage` vs `chunk_estimate`).
+  - Improved native `CapacitySearch` and `benchmarks/run_ai_benchmark.py`: fail fast on missing `api_key_env`, expose `step_duration_seconds`, prioritize `tokens_per_sec` with TTFT P95 stopping, fail non-zero when `llm-sse`/`demo` error rate exceeds 1.0%, and add `--header` / `--no-include-usage` / `--extra-body-json`.
+- **White-Box Memory FTS5 CJK, FactValidator, Console, GoalRuntime & IM (PR #30)**:
+  - Extended `MetricClaimExtractor` / `FactValidator` for Markdown emphasis (`**P95**: **1.2** s`), TTFT P95 variants (`TTFT_P95`, `TTFT (P95)`, `首字延迟(TTFT) P95`), stream disconnect rate (`断流率`), `ms/tok`, comma-formatted integers (`1,250`), and value-first phrasing (`0.2% error rate`, `84.5 TPS`) while preserving Markdown comparison table column subjects.
+  - Migrated `experience.py` `lessons_fts` to SQLite FTS5 `tokenize='trigram'` with automatic legacy `unicode61` rebuild and short-token substring fallback; stabilized `provenance.snapshot_scope()` hashing to exclude volatile `git`/`callback`/`purpose` fields.
+  - Hardened read-only console (`console_routes.py`, `deploy/console/public/app.js`), IM finding formatting (`im_channels.py`, `watchdog_agent.py`), `GoalRuntime` lease re-verification after `_drain_pending_alerts`, and `post_run.record_hypotheses` preservation of external hypotheses.
+- **Deployment DX, Demo Cleanup & Docs Sync**:
+  - Updated `docker-compose.yml` to pass through `BENCH_LLM_API_KEY`, `BENCH_MCP_TOKEN`, `BENCH_USE_ENV_PROXY` and mount optional `.env.bench`.
+  - Fixed `docs/launch/demo_90s_runner.py` to pass the real `snapshot.workload.json` path (eliminating the `demo-llm-sse.jmx` warning).
+  - Added cross-platform `scripts/init_env.py` and synchronized `SKILL.md`, `README.md`, `README.zh-CN.md`, `benchmarks/README.md`, `docs/guides/*`, and `docs/launch/launch-posts-*.md`.
+
+## [2.1.0] - 2026-12-08
+
+White-box memory refactoring, headless MCP operational visibility, and security hardening (PRs #22–#27).
+
+- Added white-box memory MCP tools (`recall_project_memory`, `list_hypotheses`, `list_experiences`, `get_memory_overview`, `propose_hypothesis`, `decide_hypothesis`, `save_experience`) and headless ops tools (`list_approval_tickets`, `get_approval_ticket_status`, `list_executions`, `list_capacity_searches`, `cancel_capacity_search`).
+- Migrated experience storage to SQLite + FTS5 and hardened `GoalRuntime`, `OriginGuardMiddleware`, and read-only console endpoints.
+
+## [2.0.0] - 2026-12-06
+
+Headless-First MCP architecture, native zero-Java LLM SSE & MCP Server load engines, `PolicyEvaluator` + SQLite approval tickets, `FactLedger` + `FactValidator`, 7×24 read-only `GoalRuntime`, Slack/Feishu one-way cards, and GitHub PR Performance Gate.
