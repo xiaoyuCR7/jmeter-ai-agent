@@ -175,10 +175,10 @@ def _serialize_fact_sheet(fact: Any) -> Optional[dict[str, Any]]:
         raw_sum = getattr(fact, "raw_summary", None)
         if raw_sum is not None:
             failed_requests = getattr(raw_sum, "error_count", None)
+        if failed_requests is None and fact.total_requests is not None and fact.error_rate is not None:
+            failed_requests = round(fact.total_requests * fact.error_rate / 100.0)
         if failed_requests is None and getattr(fact, "error_details", None):
             failed_requests = sum(int(getattr(d, "count", 0) or 0) for d in fact.error_details)
-        if failed_requests is None and fact.total_requests:
-            failed_requests = round(fact.total_requests * (fact.error_rate or 0.0) / 100.0)
     computed_iso = _iso(getattr(fact, "computed_at", None) or getattr(fact, "created_at", None))
     return {
         "execution_id": fact.execution_id,
@@ -398,7 +398,7 @@ async def get_console_overview(
 
     goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
     hypotheses = await _load_recent_hypotheses(clean_project, limit=limit)
-    experiences = await _load_console_experiences(clean_project, include_retired=False, limit=limit)
+    experiences = await _load_console_experiences(clean_project, include_retired=False, limit=max(limit, 30))
 
     return {
         "service": {
