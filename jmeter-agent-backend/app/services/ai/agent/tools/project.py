@@ -1,6 +1,7 @@
 """Agent tools for project and environment management."""
 
 import os
+import re
 import uuid
 import json
 from datetime import datetime
@@ -8,7 +9,68 @@ from typing import Optional
 
 from app.core.config import settings
 from app.services.ai.agent.tool_registry import Tool
+from app.models.schemas import SECRET_MASK
 from app.services.storage import store
+
+
+
+_LEGACY_SECRET_SEGMENTS = frozenset({
+    "authorization", "apikey", "token", "secret", "password",
+    "passwd", "cookie", "credential", "credentials", "bearer",
+})
+_LEGACY_SECRET_COMPOUNDS = (
+    "api_key", "api-key", "access_key", "access-key",
+    "private_key", "private-key", "auth_key", "auth-key",
+    "auth_config", "auth-config",
+    "client_secret", "client-secret",
+)
+
+
+def _is_legacy_secret_name(raw_name: str) -> bool:
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw_name)
+    camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", camel_split)
+    lowered = camel_split.lower()
+    if any(comp in lowered for comp in _LEGACY_SECRET_COMPOUNDS):
+        return True
+    parts = [p for p in re.split(r"[^a-z0-9]+", lowered) if p]
+    return any(p in _LEGACY_SECRET_SEGMENTS for p in parts)
+
+
+def redact_project_dict(proj_obj) -> dict:
+    """Dump a ProjectInfo to JSON-safe dict with legacy environment & environments secrets masked."""
+    from app.models.schemas import SECRET_MASK
+
+    dumped = proj_obj.model_dump(mode="json")
+    known_secrets: set[str] = set()
+    if proj_obj.environments and proj_obj.environments.environments:
+        for env_cfg in proj_obj.environments.environments:
+            for sk in (env_cfg.secret_keys or []):
+                if isinstance(sk, str) and sk.strip():
+                    known_secrets.add(sk.strip().lower())
+    legacy_env = dumped.get("environment")
+    if isinstance(legacy_env, dict):
+        for map_key in ("headers", "variables"):
+            mapping = legacy_env.get(map_key)
+            if isinstance(mapping, dict):
+                for k, v in list(mapping.items()):
+                    raw_k = str(k).strip()
+                    kl = raw_k.lower()
+                    if v and (kl in known_secrets or _is_legacy_secret_name(raw_k)):
+                        mapping[k] = SECRET_MASK
+    envs_block = dumped.get("environments")
+    if isinstance(envs_block, dict) and isinstance(envs_block.get("environments"), list):
+        for env_item in envs_block["environments"]:
+            if not isinstance(env_item, dict):
+                continue
+            for map_key in ("headers", "variables"):
+                mapping = env_item.get(map_key)
+                if isinstance(mapping, dict):
+                    for k, v in list(mapping.items()):
+                        raw_k = str(k).strip()
+                        kl = raw_k.lower()
+                        if v and (kl in known_secrets or _is_legacy_secret_name(raw_k)):
+                            mapping[k] = SECRET_MASK
+    return dumped
 
 
 def _as_strings(values: Optional[dict]) -> dict:
@@ -85,7 +147,7 @@ async def list_projects() -> dict:
 
 
 async def get_project_info(project_id: str) -> dict:
-    """Get a project's environment and its test plans.
+    """Get a project's redacted environment, environments metadata, and test plans.
 
     Args:
         project_id: Project ID.
@@ -93,9 +155,13 @@ async def get_project_info(project_id: str) -> dict:
     project = store.get_project(project_id)
     if project is None:
         return {"error": f"Project not found: {project_id}"}
+    redacted = redact_project_dict(project)
     return {
-        "id": project_id, "name": project.name, "description": project.description,
-        "environment": project.environment.model_dump() if project.environment else {},
+        "id": project_id,
+        "name": project.name,
+        "description": project.description,
+        "environment": redacted.get("environment") or {},
+        "environments": redacted.get("environments"),
         "test_plans": [{"test_plan_id": plan.id, "name": plan.name, "jmx_path": plan.jmx_path}
                        for plan in store.test_plans.values() if plan.project_id == project_id],
     }
@@ -122,10 +188,18 @@ async def update_project_env(
     if hasattr(proj, 'environment') and proj.environment:
         if base_url is not None:
             proj.environment.base_url = base_url
+        def _merge_preserving_masked(existing: dict | None, incoming: dict) -> dict[str, str]:
+            merged = dict(existing or {})
+            for k, v in _as_strings(incoming).items():
+                if v == SECRET_MASK and k in merged:
+                    continue
+                merged[k] = v
+            return merged
+
         if headers is not None:
-            proj.environment.headers = _as_strings(headers)
+            proj.environment.headers = _merge_preserving_masked(proj.environment.headers, headers)
         if variables is not None:
-            proj.environment.variables = _as_strings(variables)
+            proj.environment.variables = _merge_preserving_masked(proj.environment.variables, variables)
         # Runs apply the active environment, so that is where the change has to land too.
         from app.services.execution_lifecycle import active_environment
         _, active = active_environment(proj)
@@ -133,9 +207,9 @@ async def update_project_env(
             if base_url is not None:
                 active.base_url = base_url
             if headers is not None:
-                active.headers = {**active.headers, **_as_strings(headers)}
+                active.headers = _merge_preserving_masked(active.headers, headers)
             if variables is not None:
-                active.variables = {**active.variables, **_as_strings(variables)}
+                active.variables = _merge_preserving_masked(active.variables, variables)
         proj.updated_at = datetime.now()
         from app.services.db_store import db_store as _db
         env_data = proj.environment.model_dump()
@@ -151,9 +225,14 @@ async def update_project_env(
         proj.storage_version = persisted.get('storage_version', proj.storage_version)
         store.set_project(project_id, proj)
 
+    effective_base_url = (
+        proj.environment.base_url
+        if hasattr(proj, 'environment') and proj.environment
+        else base_url
+    )
     return {
         "project_id": project_id,
-        "base_url": base_url,
+        "base_url": effective_base_url,
         "message": f"Environment updated for project {project_id}",
     }
 

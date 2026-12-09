@@ -7,6 +7,7 @@ load step by step and stops at the first step that fails a requirement, errors t
 gaining throughput; it runs that step again before believing it, then tries the loads in between. The gate turns a run's evidence into pass, fail or error for a CI job.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -30,14 +31,26 @@ def _is_native_plan(plan) -> bool:
     return str(jmx_path).lower().endswith('.json')
 
 
-def _prepare_native_spec_and_headers(plan, threads: Optional[int] = None) -> tuple[dict, dict[str, str]]:
+def _prepare_native_spec_and_headers(
+    plan,
+    threads: Optional[int] = None,
+    *,
+    approved_by_ticket: bool = False,
+    expected_sha256: Optional[str] = None,
+) -> tuple[dict, dict[str, str]]:
     """Load a native workload JSON spec, validate concurrency & credential/destination policy, and re-inject api_key_env."""
     from app.services.ai.agent.tools.benchmark import _API_KEY_ENV_PREFIX
     from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
     from app.services.policy import _matches_patterns, _normalize_host, load_policy
 
-    with open(plan.jmx_path, 'r', encoding='utf-8') as f:
-        spec = json.load(f)
+    with open(plan.jmx_path, 'rb') as f:
+        raw_bytes = f.read()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 and actual_sha256 != expected_sha256:
+        raise ValueError(
+            'Native workload specification changed after approval; re-approval is required.'
+        )
+    spec = json.loads(raw_bytes.decode('utf-8'))
     if not isinstance(spec, dict):
         raise ValueError('Native workload specification must be a JSON object')
     effective_concurrency = int(threads) if (threads is not None and threads >= 1) else int(spec.get('concurrency') or 1)
@@ -54,24 +67,26 @@ def _prepare_native_spec_and_headers(plan, threads: Optional[int] = None) -> tup
             raise ValueError(
                 f"api_key_env must start with '{_API_KEY_ENV_PREFIX}' and contain only alphanumeric/underscore characters"
             )
-        policy_active = settings.DEPLOY_MODE == 'headless' or bool((settings.POLICY_FILE or '').strip())
-        if policy_active:
-            evaluator = load_policy(settings.POLICY_FILE)
-            if evaluator.config is None:
-                raise ValueError(
-                    evaluator.load_error or 'Policy unavailable; refusing to resolve process credential for native replay'
-                )
-            if api_key_env not in evaluator.config.allowed_api_key_envs:
+    policy_active = settings.DEPLOY_MODE == 'headless' or bool((settings.POLICY_FILE or '').strip())
+    if policy_active:
+        evaluator = load_policy(settings.POLICY_FILE)
+        if evaluator.config is None:
+            raise ValueError(
+                evaluator.load_error or 'Policy unavailable; refusing to prepare native workload replay'
+            )
+        target_host = _normalize_host(str(spec.get('target_url') or ''))
+        if not target_host:
+            raise ValueError('Native workload target_url host could not be verified against policy')
+        if _matches_patterns(target_host, evaluator.config.denied_hosts):
+            raise ValueError(f"Target host '{target_host}' matches policy denied_hosts")
+        if not approved_by_ticket:
+            if evaluator.config.allowed_hosts and not _matches_patterns(target_host, evaluator.config.allowed_hosts):
+                raise ValueError(f"Target host '{target_host}' is not in policy allowed_hosts")
+            if api_key_env and api_key_env not in evaluator.config.allowed_api_key_envs:
                 raise ValueError(
                     f"Environment credential '{api_key_env}' is not in policy allowed_api_key_envs"
                 )
-            target_host = _normalize_host(str(spec.get('target_url') or ''))
-            if not target_host:
-                raise ValueError('Native workload target_url host could not be verified against policy')
-            if _matches_patterns(target_host, evaluator.config.denied_hosts):
-                raise ValueError(f"Target host '{target_host}' matches policy denied_hosts")
-            if evaluator.config.allowed_hosts and not _matches_patterns(target_host, evaluator.config.allowed_hosts):
-                raise ValueError(f"Target host '{target_host}' is not in policy allowed_hosts")
+    if api_key_env:
         token_val = os.environ.get(api_key_env, '').strip()
         if token_val:
             protocol = str(spec.get('protocol') or 'openai_sse').strip().lower()
@@ -91,6 +106,7 @@ async def start_verification(
     confirm_production=False,
     expected_env_fingerprint: Optional[dict] = None,
     approved_threads: Optional[int] = None,
+    via_ticket: bool = False,
 ):
     """Run the hypothesis' plan at the load its prediction is about; returns the new run."""
     from app.services.ai.memory import fact_ledger, hypothesis_ledger, prediction
@@ -119,7 +135,11 @@ async def start_verification(
     purpose = {'kind': 'verification', 'hypothesis_id': hypothesis_id, 'prediction': prediction.describe(expected)}
     if _is_native_plan(plan):
         spec, runtime_headers = await asyncio.to_thread(
-            _prepare_native_spec_and_headers, plan, int(threads) if threads else None
+            _prepare_native_spec_and_headers,
+            plan,
+            int(threads) if threads else None,
+            approved_by_ticket=bool(via_ticket),
+            expected_sha256=approved_sha256,
         )
         return await execution_lifecycle.submit_native_workload(
             spec,
@@ -130,6 +150,7 @@ async def start_verification(
             expected_env_fingerprint=expected_env_fingerprint,
             confirm_production=confirm_production,
             purpose=purpose,
+            approved_by_ticket=bool(via_ticket),
             wait_for_resources=True,
         )
     return await execution_lifecycle.submit(
@@ -401,7 +422,16 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
                             callback_tag=str(callback_tag) if callback_tag else None,
                             steps=[CapacityStep(threads=n) for n in steps])
     if _is_native_plan(plan):
-        spec0, hdrs0 = await asyncio.to_thread(_prepare_native_spec_and_headers, plan, steps[0])
+        if via_ticket and not approved_sha256:
+            with open(plan.jmx_path, 'rb') as _f:
+                approved_sha256 = hashlib.sha256(_f.read()).hexdigest()
+        spec0, hdrs0 = await asyncio.to_thread(
+            _prepare_native_spec_and_headers,
+            plan,
+            steps[0],
+            approved_by_ticket=bool(via_ticket),
+            expected_sha256=approved_sha256,
+        )
         first = await execution_lifecycle.prepare_native_workload(
             spec0,
             engine='async_stream',
@@ -411,6 +441,7 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
             expected_env_fingerprint=expected_env_fingerprint,
             confirm_production=confirm_production,
             purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
+            approved_by_ticket=bool(via_ticket),
         )
     else:
         first = await execution_lifecycle.prepare(
@@ -467,7 +498,14 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     if prepared is None:
         step_purpose = {'kind': 'capacity', 'search_id': search.id, 'step': search.steps.index(step)}
         if _is_native_plan(plan):
-            spec_n, hdrs_n = await asyncio.to_thread(_prepare_native_spec_and_headers, plan, step.threads)
+            step_via_ticket = bool(pctx.get('via_ticket'))
+            spec_n, hdrs_n = await asyncio.to_thread(
+                _prepare_native_spec_and_headers,
+                plan,
+                step.threads,
+                approved_by_ticket=step_via_ticket,
+                expected_sha256=approvals.get('approved_sha256'),
+            )
             prepared = await execution_lifecycle.prepare_native_workload(
                 spec_n,
                 engine='async_stream',
@@ -477,6 +515,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
                 expected_env_fingerprint=approvals.get('expected_env_fingerprint'),
                 confirm_production=bool(approvals.get('confirm_production')),
                 purpose=step_purpose,
+                approved_by_ticket=step_via_ticket,
             )
         else:
             prepared = await execution_lifecycle.prepare(

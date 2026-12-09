@@ -40,11 +40,11 @@ def _route_path(scope) -> str:
     return path
 
 
-async def _deny(scope, receive, send, status, detail, code=None):
+async def _deny(scope, receive, send, status, detail, code=None, headers=None):
     if scope['type'] == 'websocket':
         return await send({'type': 'websocket.close', 'code': 1008})
     body = {'detail': detail, **({'code': code} if code else {})}
-    return await JSONResponse(body, status_code=status)(scope, receive, send)
+    return await JSONResponse(body, status_code=status, headers=headers)(scope, receive, send)
 
 
 class TrustedHostMiddleware:
@@ -118,8 +118,14 @@ class LocalAccessMiddleware:
             exempt = is_local and (path == SESSION_PATH or bool(_REPORT_DASHBOARD.match(path)))
             if _PROTECTED.match(path) and not exempt:
                 if not local_access.is_authorized(scope):
-                    return await _deny(scope, receive, send, 401, 'Local access token required',
-                                       code='local_access_required')
+                    if is_local:
+                        return await _deny(scope, receive, send, 401, 'Local access token required',
+                                           code='local_access_required')
+                    return await _deny(
+                        scope, receive, send, 401, 'Bearer token required',
+                        code='bearer_token_required',
+                        headers={'WWW-Authenticate': 'Bearer'},
+                    )
                 if not is_local:
                     is_mcp_route = bool(_HEADLESS_MCP_PATH.match(path))
                     is_http_get = scope.get('type') == 'http' and scope.get('method', 'GET') == 'GET'

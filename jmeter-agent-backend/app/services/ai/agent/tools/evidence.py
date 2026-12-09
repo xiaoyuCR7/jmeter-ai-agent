@@ -29,7 +29,19 @@ async def extract_performance_requirements(project_id: str, document_text: str, 
     from app.services.ai.adapters.factory import AIAdapterFactory
     from app.services.requirements import extract_requirements
     _project(project_id)
-    draft = await extract_requirements(document_text, AIAdapterFactory.create(), source_name)
+    try:
+        adapter = AIAdapterFactory.create()
+    except Exception as exc:
+        return {
+            'error': (
+                f'Internal LLM adapter is not configured ({exc}). '
+                'In Zero-LLM-Key mode, extract the structured performance requirements directly '
+                'with your own LLM reasoning and call save_performance_requirements(project_id, requirements).'
+            ),
+            'project_id': project_id,
+            'zero_llm_key_hint': True,
+        }
+    draft = await extract_requirements(document_text, adapter, source_name)
     return {'project_id': project_id, 'draft': draft.model_dump(), 'saved': False,
             'note': 'Draft only. Review items whose source_verified is false, then call save_performance_requirements.'}
 
@@ -358,16 +370,12 @@ async def verification_run_preview(args: dict) -> dict | None:
     testable_pred = getattr(hyp, 'testable_prediction', None) or ''
     expected = raw_pred or (prediction.from_text(testable_pred) if testable_pred else None)
     threads = expected.get('threads') if isinstance(expected, dict) else None
-    source_exec_id = getattr(hyp, 'source_execution_id', None)
-    if threads is None and source_exec_id:
-        source = await fact_ledger.load(source_exec_id)
-        threads = (source.load or {}).get('threads') if source else None
-    if threads is not None:
-        try:
-            if int(threads) > 0:
-                preview['threads'] = int(threads)
-        except (TypeError, ValueError):
-            pass
+    if threads is None and getattr(hyp, 'source_execution_id', None):
+        source = await fact_ledger.load(hyp.source_execution_id)
+        if source and isinstance(source.load, dict):
+            threads = source.load.get('threads')
+    if isinstance(threads, (int, float)) and not isinstance(threads, bool) and int(threads) >= 1:
+        preview['threads'] = int(threads)
     script_info = await run_preview({'jmx_path': plan.jmx_path})
     if isinstance(script_info, dict):
         preview.update(script_info)
@@ -384,6 +392,7 @@ async def start_verification_run(hypothesis_id: str) -> dict:
         confirm_production=bool(shown.get('production_approved')),
         expected_env_fingerprint=shown.get('env_fingerprint'),
         approved_threads=shown.get('threads'),
+        via_ticket=bool(shown.get('via_ticket')),
     )
     return {'execution_id': execution.id, 'status': execution.status.value,
             'note': 'The hypothesis is judged automatically once this run finishes.'}
@@ -443,9 +452,10 @@ evidence_tools = [
     ),
     Tool(
         name='extract_performance_requirements',
-        description=('Extract quantifiable performance requirements from test document text as a reviewable draft. '
-                     'Each item quotes its source sentence; source_verified=false means the quote was not found in the text. '
-                     'Nothing is saved.'),
+        description=('Extract quantifiable performance requirements from test document text as a reviewable draft '
+                     'using the server-configured LLM. Each item quotes its source sentence; source_verified=false '
+                     'means the quote was not found in the text. In Zero-LLM-Key mode (no internal LLM key), extract '
+                     'structured requirements directly with your own LLM reasoning and call save_performance_requirements.'),
         parameters={'type': 'object', 'properties': {
             'project_id': {'type': 'string'},
             'document_text': {'type': 'string', 'description': 'Requirement/test plan text, ideally the performance section'},

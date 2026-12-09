@@ -501,7 +501,33 @@ memory_tools: list[Tool] = [
                 "testable_prediction": {"type": "string", "description": "Human-readable prediction summary"},
                 "prediction": {
                     "type": "object",
-                    "description": "Optional structured prediction {metric, change, value, label?, threads?, after?}",
+                    "description": "Optional structured prediction evaluated automatically on comparable future runs",
+                    "properties": {
+                        "metric": {
+                            "type": "string",
+                            "enum": [
+                                "p95", "p99", "avg", "error_rate", "throughput",
+                                "p95_response_time", "p99_response_time", "avg_response_time",
+                                "ttft_p95", "ttft_p99", "ttft_avg", "tpot_avg",
+                                "ttft_p95_ms", "ttft_p99_ms", "ttft_avg_ms", "tpot_avg_ms",
+                                "tokens_per_sec", "stream_interruption_rate",
+                            ],
+                        },
+                        "change": {
+                            "type": "string",
+                            "enum": ["decrease", "increase", "below", "above"],
+                        },
+                        "value": {
+                            "type": "number",
+                            "minimum": 0,
+                            "description": "Percentage for decrease/increase, or threshold value for below/above",
+                        },
+                        "label": {"type": "string", "description": "Optional sampler/endpoint label"},
+                        "threads": {"type": "integer", "minimum": 1, "description": "Optional target thread load"},
+                        "after": {"type": "string", "description": "Optional prerequisite change. A prediction with this field requires human settlement on the report page; start_verification_run rejects it."},
+                    },
+                    "required": ["metric", "change", "value"],
+                    "additionalProperties": False,
                 },
                 "replaces": {"type": "string", "description": "Optional existing open hypothesis ID or 8-char ref to deprecate"},
             },

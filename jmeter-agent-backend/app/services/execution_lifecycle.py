@@ -76,6 +76,7 @@ class ExecutionLifecycle:
         # In-memory only runtime headers & full target URLs for native engines; never persisted.
         self._runtime_headers: dict[str, dict[str, str]] = {}
         self._runtime_target_urls: dict[str, str] = {}
+        self._ticket_approved_executions: set[str] = set()
 
     def on(self, event, handler):
         """Call ``await handler(execution)`` on ``event`` for every run, whatever started it.
@@ -405,7 +406,7 @@ class ExecutionLifecycle:
             notifications.unregister_execution_callback(execution.id)
         try:
             await persist_execution(execution, create=True)
-        except Exception:
+        except BaseException:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
             shutil.rmtree(run_dir, ignore_errors=True)
@@ -445,6 +446,7 @@ class ExecutionLifecycle:
         git_context: dict | None = None,
         confirm_production: bool = False,
         purpose: dict | None = None,
+        approved_by_ticket: bool = False,
     ) -> TestExecutionInfo:
         """Prepare a zero-Java native workload snapshot; runtime credentials stay strictly in memory."""
         if self._closed:
@@ -624,11 +626,14 @@ class ExecutionLifecycle:
                 self._runtime_headers[execution.id] = {str(k): str(v) for k, v in runtime_headers.items()}
             if full_runtime_url:
                 self._runtime_target_urls[execution.id] = full_runtime_url
+            if approved_by_ticket:
+                self._ticket_approved_executions.add(execution.id)
             try:
                 await persist_execution(execution, create=True)
             except BaseException:
                 self._runtime_headers.pop(execution.id, None)
                 self._runtime_target_urls.pop(execution.id, None)
+                self._ticket_approved_executions.discard(execution.id)
                 if validated_callback_url:
                     notifications.unregister_execution_callback(execution.id)
                 if created_plan_id:
@@ -654,6 +659,7 @@ class ExecutionLifecycle:
         if self._closed:
             self._runtime_headers.pop(execution.id, None)
             self._runtime_target_urls.pop(execution.id, None)
+            self._ticket_approved_executions.discard(execution.id)
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
             execution.status = TestExecutionStatus.CANCELLED
@@ -681,6 +687,7 @@ class ExecutionLifecycle:
         git_context: dict | None = None,
         confirm_production: bool = False,
         purpose: dict | None = None,
+        approved_by_ticket: bool = False,
         **kwargs,
     ) -> TestExecutionInfo:
         execution = await self.prepare_native_workload(
@@ -697,6 +704,7 @@ class ExecutionLifecycle:
             git_context=git_context,
             confirm_production=confirm_production,
             purpose=purpose,
+            approved_by_ticket=approved_by_ticket,
         )
         self.submit_prepared(execution, **kwargs)
         return execution
@@ -761,6 +769,7 @@ class ExecutionLifecycle:
                 elif matched_window := _matches_deny_window(evaluator.config.deny_windows):
                     policy_denial = f'Execution blocked by policy deny_windows ({matched_window})'
                 elif is_native_engine and isinstance(workload_data, dict):
+                    ticket_approved = execution_id in self._ticket_approved_executions
                     raw_target = str(self._runtime_target_urls.get(execution_id) or workload_data.get('target_url') or '')
                     host = _normalize_host(raw_target)
                     staged_api_key_env = str(workload_data.get('api_key_env') or '').strip()
@@ -768,9 +777,9 @@ class ExecutionLifecycle:
                         policy_denial = 'Native workload target_url host could not be resolved'
                     elif _matches_patterns(host, evaluator.config.denied_hosts):
                         policy_denial = f"Target host '{host}' matches denied_hosts policy"
-                    elif evaluator.config.allowed_hosts and not _matches_patterns(host, evaluator.config.allowed_hosts):
+                    elif not ticket_approved and evaluator.config.allowed_hosts and not _matches_patterns(host, evaluator.config.allowed_hosts):
                         policy_denial = f"Target host '{host}' is not in allowed_hosts policy"
-                    elif staged_api_key_env and staged_api_key_env not in evaluator.config.allowed_api_key_envs:
+                    elif not ticket_approved and staged_api_key_env and staged_api_key_env not in evaluator.config.allowed_api_key_envs:
                         policy_denial = (
                             f"Environment credential '{staged_api_key_env}' is not in policy allowed_api_key_envs"
                         )
@@ -799,6 +808,7 @@ class ExecutionLifecycle:
                     if is_native_engine:
                         self._runtime_headers.pop(execution_id, None)
                         self._runtime_target_urls.pop(execution_id, None)
+                        self._ticket_approved_executions.discard(execution_id)
                     elif execution.jmx_path:
                         try:
                             await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
@@ -840,7 +850,8 @@ class ExecutionLifecycle:
             execution.resource_snapshot_pre = await sampler.start() or execution.resource_snapshot_pre
             machine = None
             runtime_headers = self._runtime_headers.pop(execution_id, None) if is_native_engine else None
-            runtime_target_url = self._runtime_target_urls.pop(execution_id, None) if is_native_engine else None
+            runtime_target_url = self._runtime_target_urls.pop(execution_id, None)
+            self._ticket_approved_executions.discard(execution_id) if is_native_engine else None
             try:
                 if is_native_engine:
                     result = await executor.execute(
@@ -859,6 +870,7 @@ class ExecutionLifecycle:
                 runtime_target_url = None
                 self._runtime_headers.pop(execution_id, None)
                 self._runtime_target_urls.pop(execution_id, None)
+                self._ticket_approved_executions.discard(execution_id)
                 guard.cancel()
                 await asyncio.gather(guard, return_exceptions=True)
                 live_stats.finish(execution_id)
@@ -964,6 +976,7 @@ class ExecutionLifecycle:
             # Also when the run failed before or while JMeter ran.
             self._runtime_headers.pop(execution_id, None)
             self._runtime_target_urls.pop(execution_id, None)
+            self._ticket_approved_executions.discard(execution_id)
             if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
                 await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
             self._prepared.discard(execution_id)
@@ -1090,6 +1103,7 @@ class ExecutionLifecycle:
             await self.emit('finished', execution)
         self._runtime_headers.pop(execution_id, None)
         self._runtime_target_urls.pop(execution_id, None)
+        self._ticket_approved_executions.discard(execution_id)
         self._prepared.discard(execution_id)
         return True
 
