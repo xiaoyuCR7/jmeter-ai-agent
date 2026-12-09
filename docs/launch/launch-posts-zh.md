@@ -21,7 +21,8 @@
 - **双引擎三类负载**：原生跑 Apache JMeter 5.6.3（HTTP/JMX），同时内置异步流式引擎，直接压 OpenAI / Anthropic 兼容的 **LLM SSE 网关**（产出 TTFT/TPOT/Tokens/s/断流率）和 **Streamable-HTTP MCP Server**（完整 `initialize -> initialized -> tools/call -> DELETE` 会话）。
 - **Policy-as-Code + SQLite 审批单**：通过 `policy.yaml` 控制域名白名单/黑名单、并发与时长上限；`auto_approve_tools` 默认空列表（严格 opt-in），超限或未授权工具自动生成 SQLite 审批单，审批通过后再放行；压测目标凭据仅通过 `BENCH_*` 环境变量名引用，不落盘、不回显。
 - **确定性证据链**：解析器把指标写入 `FactLedger`，`FactValidator` 自动核验 AI 报告中提取出的指标声明（P95/P99/TPS/TTFT 等），编造的指标直接拦下。
-- **闭环分发**：内置 GitHub Actions PR 性能门禁、单向只读 Slack / 飞书卡片推送（复用 SSRF / DNS Pinning / 禁 3xx 重定向），以及一个纯静态只读的证据与审批台（`docker compose --profile ui up -d`）。
+- **白盒记忆与假设闭环（v2.1/v2.2）**：内置 SQLite FTS5 trigram 中文/短词经验检索、可证伪假设台账与零内部 LLM Key 的外部助手协同循环，并针对真实大模型网关补齐推理模型 `max_completion_tokens`、HTTP/1.1 Keep-Alive 排空复用、显式代理/自定义 CA 与 Grok Bot 审批单互操作。
+- **闭环分发**：内置 GitHub Actions PR 性能门禁、单向只读 Slack / 飞书卡片推送（9 类默认生命周期事件，复用 SSRF / DNS Pinning / 禁 3xx 重定向）、跨平台 `scripts/init_env.py` 初始化脚本，以及纯静态只读证据与审批台（`docker compose --profile ui up -d`）。
 
 ### 90 秒本地体验（无需 Java / Docker / 外部 API Key）
 

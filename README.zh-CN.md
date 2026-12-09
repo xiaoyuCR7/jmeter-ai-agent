@@ -51,10 +51,9 @@ flowchart LR
 git clone https://github.com/xiaoyuCR7/jmeter-ai-agent.git
 cd jmeter-ai-agent
 
-# 1. 复制环境变量模板并生成两个独立的随机 Bearer 令牌（缺少 MCP_API_TOKENS 将 fail-closed 拒绝启动）
-cp .env.example .env
-openssl rand -hex 24   # 填入 MCP_API_TOKENS=["<token>"]
-openssl rand -hex 24   # 填入 APPROVAL_API_TOKEN=<token>
+# 1. 一键跨平台生成强随机 Bearer 令牌与 .env / .env.bench（兼容 Linux / macOS / Windows PowerShell）
+python scripts/init_env.py
+# 或手动初始化：cp .env.example .env && openssl rand -hex 24
 
 # 2. 启动无头执行后端（默认仅绑定本机 127.0.0.1:8000）
 docker compose up -d
@@ -76,8 +75,10 @@ claude mcp add --transport http jmeter-agent \
 无需 Java、无需 Docker、无需外部 API Key，即可对内置本地 Mock 靶场体验 LLM SSE 与 MCP Server 压测。请先在宿主机安装后端 Python 依赖：
 
 ```bash
+# 兼容 Bash 与 Windows PowerShell
 pip install -r jmeter-agent-backend/requirements.txt
-(cd jmeter-agent-backend && python ../benchmarks/run_ai_benchmark.py --mode demo)
+cd jmeter-agent-backend
+python ../benchmarks/run_ai_benchmark.py --mode demo
 ```
 
 ## 核心能力
@@ -90,7 +91,7 @@ pip install -r jmeter-agent-backend/requirements.txt
 
 ## MCP 工具速查表
 
-所有内置 MCP 工具均声明明确风险等级（`read` / `draft` / `write` / `execute`）。无头模式下，`write` 与 `execute` 工具除非显式配置在 `policy.yaml` 的 `auto_approve_tools` 且满足预算约束，否则一律进入审批单流程。
+下表列出核心无头与 MCP 压测工作流工具（完整实时工具清单与 JSON Schema 请通过 `/api/v1/mcp` 调用 `tools/list` 获取）。所有内置 MCP 工具均声明明确风险等级（`read` / `draft` / `write` / `execute`）；无头模式下，`write` 与 `execute` 工具除非显式配置在 `policy.yaml` 的 `auto_approve_tools` 且满足预算约束，否则一律进入审批单流程。
 
 | 工具名 | 风险等级 | 作用 |
 |---|---|---|
@@ -166,13 +167,22 @@ start.bat         # Windows（stop.bat 可同时关闭前后端）
 - **操作规范与架构文档**
   - [SKILL.md](SKILL.md) — 外部 AI 助手调用 MCP 的标准操作纪律
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 系统模块分工与确定性边界说明
-  - [.env.example](.env.example) 与 [docker-compose.yml](docker-compose.yml) — 生产级无头部署参考配置
+  - [.env.example](.env.example)、[docker-compose.yml](docker-compose.yml) 与 [scripts/init_env.py](scripts/init_env.py) — 生产级无头部署与跨平台令牌初始化
+  - [benchmarks/README.md](benchmarks/README.md) 与 [CHANGELOG.md](CHANGELOG.md) — LLM/MCP 压测基准套件与版本变更日志
 
 ## 开发与测试
 
 ```bash
-(cd jmeter-agent-backend && pip install -r requirements-dev.txt && pytest tests -q)
-(cd jmeter-agent-frontend && npm install && npm run test:run && npx vue-tsc --noEmit)
+# 后端测试（兼容 Bash / PowerShell）
+cd jmeter-agent-backend
+pip install -r requirements-dev.txt
+pytest tests -q
+
+# 前端测试与类型检查（从仓库根目录执行）
+cd jmeter-agent-frontend
+npm install
+npm run test:run
+npx vue-tsc --noEmit
 ```
 
 ## 许可证
