@@ -352,6 +352,46 @@ class HypothesisLedger(MemoryDatabase):
                         logger.warning('Skipping malformed hypothesis row: %s', type(error).__name__)
             return found
 
+    async def list_recent(self, limit: int = 50) -> list[Hypothesis]:
+        """List recent hypotheses across all projects under the ledger lock."""
+        if limit <= 0:
+            return []
+        await self._ensure_table()
+        async with self._get_lock():
+            db = await self._get_db()
+            found: list[Hypothesis] = []
+            async with db.execute(
+                'SELECT * FROM hypotheses ORDER BY updated_at DESC, hypothesis_id DESC LIMIT ?',
+                (limit,),
+            ) as cursor:
+                async for row in cursor:
+                    try:
+                        found.append(self._row_to_hypothesis(row))
+                    except (ValueError, TypeError) as error:
+                        logger.warning('Skipping malformed hypothesis row: %s', type(error).__name__)
+            return found
+
+    async def list_for_execution(self, execution_id: str, limit: int = 30) -> list[Hypothesis]:
+        """List hypotheses sourced from, verified by, or refuted by an execution under the ledger lock."""
+        if not execution_id or limit <= 0:
+            return []
+        await self._ensure_table()
+        async with self._get_lock():
+            db = await self._get_db()
+            found: list[Hypothesis] = []
+            async with db.execute(
+                'SELECT * FROM hypotheses '
+                'WHERE source_execution_id = ? OR verified_by_execution_id = ? OR refuted_by_execution_id = ? '
+                'ORDER BY updated_at DESC, hypothesis_id DESC LIMIT ?',
+                (execution_id, execution_id, execution_id, limit),
+            ) as cursor:
+                async for row in cursor:
+                    try:
+                        found.append(self._row_to_hypothesis(row))
+                    except (ValueError, TypeError) as error:
+                        logger.warning('Skipping malformed hypothesis row: %s', type(error).__name__)
+            return found
+
     async def without_project(self) -> set:
         """Runs with hypotheses recorded before projects were tracked."""
         await self._ensure_table()
