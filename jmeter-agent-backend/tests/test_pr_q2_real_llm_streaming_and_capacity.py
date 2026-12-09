@@ -103,13 +103,32 @@ async def test_pinned_network_backend_ipv4_first_and_per_ip_timeout_cap():
 
 
 def test_env_proxy_opt_in_and_strict_validation(monkeypatch):
-    monkeypatch.delenv("BENCH_USE_ENV_PROXY", raising=False)
+    for var in (
+        "BENCH_USE_ENV_PROXY",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
     assert resolve_validated_env_proxy("https://api.openai.com/v1/chat/completions") is None
 
     monkeypatch.setenv("BENCH_USE_ENV_PROXY", "true")
-    monkeypatch.setenv("NO_PROXY", "")
     assert resolve_validated_env_proxy("https://api.openai.com/v1/chat/completions") == "http://127.0.0.1:7890"
+
+    # NO_PROXY preserves port matching
+    monkeypatch.setenv("NO_PROXY", "api.example.com:8443")
+    assert resolve_validated_env_proxy("https://api.example.com:8443/v1") is None
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    # Reject HTTP proxy with credentials (cleartext Proxy-Authorization)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@127.0.0.1:7890")
+    with pytest.raises(ValueError, match="must use https"):
+        resolve_validated_env_proxy("https://api.openai.com/v1/chat/completions")
+
+    # Allow HTTPS proxy with credentials
+    monkeypatch.setenv("HTTPS_PROXY", "https://user:pass@127.0.0.1:7890")
+    assert resolve_validated_env_proxy("https://api.openai.com/v1/chat/completions") == "https://user:pass@127.0.0.1:7890"
 
     # Reject unsupported scheme
     monkeypatch.setenv("HTTPS_PROXY", "socks5://127.0.0.1:1080")
@@ -124,10 +143,15 @@ def test_env_proxy_opt_in_and_strict_validation(monkeypatch):
 
 def test_ssl_cert_file_validation(monkeypatch):
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     assert build_benchmark_ssl_verify() is True
 
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/nonexistent/requests-ca.pem")
+    with pytest.raises(ValueError, match="REQUESTS_CA_BUNDLE"):
+        build_benchmark_ssl_verify()
+
     monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/ca-bundle.pem")
-    with pytest.raises(ValueError, match="does not exist"):
+    with pytest.raises(ValueError, match="SSL_CERT_FILE"):
         build_benchmark_ssl_verify()
 
 
@@ -405,3 +429,69 @@ def test_run_ai_benchmark_detects_llm_error_rate_and_exits_nonzero_on_100pct_429
     with patch.object(rab, "run_benchmark", AsyncMock(return_value=fake_summary)):
         rc = rab.main(["--mode", "llm-sse", "--target-url", "https://api.example.com/v1/chat/completions"])
     assert rc == 2
+
+
+@pytest.mark.asyncio
+async def test_drain_response_bounded_reuses_started_raw_iter():
+    consumed = []
+
+    class _StreamResp:
+        is_closed = False
+        is_stream_consumed = True  # httpx sets this as soon as iteration begins
+
+        async def aiter_raw(self):
+            yield b"first\n"
+            yield b"tail\r\n"
+
+    resp = _StreamResp()
+    raw_iter = resp.aiter_raw()
+    first = await raw_iter.__anext__()
+    consumed.append(first)
+    await drain_response_bounded(resp, raw_iter=raw_iter)
+    # Iterator should now be exhausted
+    with pytest.raises(StopAsyncIteration):
+        await raw_iter.__anext__()
+
+
+@pytest.mark.asyncio
+async def test_gzip_zip_bomb_capped_and_basic_auth_redacted():
+    import gzip
+    from app.services.engines.sse_parser import read_bounded_error_summary
+
+    assert "dXNlcjpwYXNz" not in sanitize_error_snippet('{"authorization": "Basic dXNlcjpwYXNz"}')
+
+    bomb = gzip.compress(b"A" * 100_000)
+
+    class _RawGzipResp:
+        headers = httpx.Headers({"content-encoding": "gzip", "retry-after": "12"})
+        is_stream_consumed = False
+
+        async def aiter_raw(self):
+            yield bomb
+
+    summary = await read_bounded_error_summary(_RawGzipResp(), max_bytes=256)
+    assert "AAAA" not in summary
+    assert "retry_after=12" in summary
+
+
+def test_parse_cli_headers_does_not_leak_raw_secret_and_demo_total_requests():
+    import sys
+    from pathlib import Path as _Path
+
+    bench_dir = str(_Path(__file__).resolve().parents[2] / "benchmarks")
+    if bench_dir not in sys.path:
+        sys.path.insert(0, bench_dir)
+    import run_ai_benchmark as bench
+
+    with pytest.raises(ValueError) as exc_info:
+        bench._parse_cli_headers(["Authorization Bearer super-secret-value-12345"])
+    assert "super-secret-value-12345" not in str(exc_info.value)
+    assert "position 1" in str(exc_info.value)
+
+    # Record-level total_requests (as produced by demo_90s_runner.py) must not trigger false 0-request knee
+    records = [
+        {"concurrency": 1, "total_requests": 20, "metrics": {"ttft_p95": 100.0, "error_rate": 0.0, "stream_interruption_rate": 0.0}},
+        {"concurrency": 4, "total_requests": 40, "metrics": {"ttft_p95": 150.0, "error_rate": 0.0, "stream_interruption_rate": 0.0}},
+    ]
+    knee = bench.detect_ttft_knee(records, mode="demo")
+    assert knee["detected"] is False
