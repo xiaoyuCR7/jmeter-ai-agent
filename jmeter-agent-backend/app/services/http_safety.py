@@ -12,7 +12,7 @@ import os
 import socket
 import ssl
 import time
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
@@ -87,16 +87,20 @@ def env_proxy_enabled() -> bool:
 
 
 def build_benchmark_ssl_verify() -> ssl.SSLContext | bool:
-    """Return an SSLContext honoring SSL_CERT_FILE when configured, otherwise True."""
+    """Return an SSLContext honoring SSL_CERT_FILE (or REQUESTS_CA_BUNDLE fallback), otherwise True."""
+    env_var = "SSL_CERT_FILE"
     cert_file = os.environ.get("SSL_CERT_FILE", "").strip()
+    if not cert_file:
+        env_var = "REQUESTS_CA_BUNDLE"
+        cert_file = os.environ.get("REQUESTS_CA_BUNDLE", "").strip()
     if not cert_file:
         return True
     if not os.path.isfile(cert_file):
-        raise ValueError(f"Configured SSL_CERT_FILE does not exist: {cert_file}")
+        raise ValueError(f"Configured {env_var} does not exist: {cert_file}")
     try:
         return ssl.create_default_context(cafile=cert_file)
     except Exception as exc:
-        raise ValueError(f"Failed to load SSL_CERT_FILE '{cert_file}': {exc}") from exc
+        raise ValueError(f"Failed to load {env_var} '{cert_file}': {exc}") from exc
 
 
 def resolve_validated_env_proxy(target_url: str) -> Optional[str]:
@@ -113,7 +117,9 @@ def resolve_validated_env_proxy(target_url: str) -> Optional[str]:
     host = (parts.hostname or "").strip().lower().rstrip(".")
     if not scheme or not host:
         return None
-    if proxy_bypass(host):
+    host_for_bypass = f"[{host}]" if ":" in host else host
+    bypass_authority = f"{host_for_bypass}:{parts.port}" if parts.port is not None else host_for_bypass
+    if proxy_bypass(bypass_authority):
         return None
     proxies = getproxies()
     raw_proxy = proxies.get(scheme) or proxies.get("all") or ""
@@ -129,6 +135,8 @@ def resolve_validated_env_proxy(target_url: str) -> Optional[str]:
     p_scheme = (p_url.scheme or "").lower()
     if p_scheme not in ("http", "https"):
         raise ValueError(f"Unsupported proxy URL scheme '{p_scheme}'; only http and https are allowed")
+    if (p_url.username or p_url.password) and p_scheme != "https":
+        raise ValueError("Proxy URLs with credentials must use https to avoid cleartext Proxy-Authorization")
     p_host = (p_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
     if not p_host:
         raise ValueError("Configured proxy URL must include a valid hostname")
@@ -152,16 +160,25 @@ def resolve_validated_env_proxy(target_url: str) -> Optional[str]:
 async def drain_response_bounded(
     resp: Optional[httpx.Response],
     *,
+    raw_iter: Any = None,
     max_bytes: int = _DEFAULT_DRAIN_MAX_BYTES,
     timeout: float = _DEFAULT_DRAIN_TIMEOUT_SECONDS,
 ) -> None:
-    """Quickly drain a small response tail so HTTP/1.1 keep-alive connections return to IDLE."""
-    if resp is None or getattr(resp, "is_closed", False) or getattr(resp, "is_stream_consumed", False):
+    """Quickly drain a small response tail so HTTP/1.1 keep-alive connections return to IDLE.
+
+    Pass ``raw_iter`` when the caller already started ``resp.aiter_raw()`` (e.g. SSE parsing
+    that stopped at ``[DONE]``), because httpx sets ``is_stream_consumed=True`` before EOF.
+    """
+    if resp is None or getattr(resp, "is_closed", False):
         return
+    if raw_iter is None:
+        if getattr(resp, "is_stream_consumed", False):
+            return
+        raw_iter = resp.aiter_raw()
 
     async def _consume() -> None:
         consumed = 0
-        async for chunk in resp.aiter_raw():
+        async for chunk in raw_iter:
             if not chunk:
                 continue
             consumed += len(chunk)

@@ -21,9 +21,12 @@ MAX_ERROR_READ_BYTES = 4096
 ERROR_READ_TIMEOUT_SECONDS = 0.1
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"),
+    re.compile(r"(?i)\b((?:bearer|basic|token)\s+)[A-Za-z0-9._\-~+/=]{6,}"),
     re.compile(r"\b(sk-[A-Za-z0-9_\-]{10,})"),
-    re.compile(r"(?i)((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*['\"]?)([^'\"\s,;}{]{6,})"),
+    re.compile(
+        r"(?i)(['\"]?(?:proxy-authorization|authorization|x-api-key|api[_-]?key|access[_-]?token|token|secret|password)['\"]?\s*[:=]\s*['\"]?)"
+        r"(?:(?:bearer|basic|token)\s+)?([^'\"\s,;}{\]]{4,})"
+    ),
 )
 
 _ALLOWED_ANTHROPIC_ERROR_TYPES = frozenset({
@@ -107,14 +110,23 @@ async def read_bounded_error_summary(
         raw_bytes = bytes(buf)
         if encoding in ("gzip", "x-gzip"):
             try:
-                raw_bytes = zlib.decompress(raw_bytes, 16 + zlib.MAX_WBITS)
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out = decomp.decompress(raw_bytes, max_bytes)
+                raw_bytes = b"" if decomp.unconsumed_tail else out
             except zlib.error:
                 raw_bytes = b""
         elif encoding == "deflate":
             try:
-                raw_bytes = zlib.decompress(raw_bytes)
+                decomp = zlib.decompressobj()
+                out = decomp.decompress(raw_bytes, max_bytes)
+                raw_bytes = b"" if decomp.unconsumed_tail else out
             except zlib.error:
-                raw_bytes = b""
+                try:
+                    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = decomp.decompress(raw_bytes, max_bytes)
+                    raw_bytes = b"" if decomp.unconsumed_tail else out
+                except zlib.error:
+                    raw_bytes = b""
         elif encoding not in ("", "identity"):
             raw_bytes = b""
 
@@ -328,6 +340,7 @@ async def _iter_bounded_sse_lines(
     *,
     get_timeout: Callable[[], float],
     stop_event: asyncio.Event,
+    raw_iter: Any = None,
 ):
     """Yield bounded SSE lines (LF, CR, CRLF) with bounded decompression to prevent memory bombs."""
     encoding = (resp.headers.get("content-encoding") or "").strip().lower()
@@ -341,7 +354,7 @@ async def _iter_bounded_sse_lines(
 
     buf = bytearray()
     skip_next_lf = False
-    chunk_iter = resp.aiter_raw()
+    chunk_iter = raw_iter if raw_iter is not None else resp.aiter_raw()
 
     def _extract_lines():
         nonlocal skip_next_lf
