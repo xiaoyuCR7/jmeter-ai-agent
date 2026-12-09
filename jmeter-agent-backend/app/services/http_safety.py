@@ -12,7 +12,7 @@ import os
 import socket
 import ssl
 import time
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
@@ -269,7 +269,7 @@ def _build_pinned_transport(
     if limits is not None:
         transport_kwargs["limits"] = limits
     if proxy:
-        if isinstance(verify, ssl.SSLContext):
+        if isinstance(verify, ssl.SSLContext) and urlsplit(proxy).scheme.lower() == "https":
             try:
                 transport_kwargs["proxy"] = httpx.Proxy(url=proxy, ssl_context=verify)
             except TypeError:

@@ -568,6 +568,13 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         step.note = err_msg
         return False
     summary = execution.summary
+    if int(getattr(summary, 'total_requests', 0) or 0) <= 0:
+        step.status = 'failed'
+        step.note = tr(
+            '样本不足：该阶梯完成了 0 个请求（可能是 step_duration_seconds 过短导致截断），请增大步进持续时间后重试',
+            'Insufficient evidence: 0 requests completed in this step (step_duration_seconds may be too short); increase duration and retry',
+        )
+        return False
     effective_error_rate = summary.error_rate
     # Include MCP lifecycle initialization failures (e.g. mcp-lifecycle:initialize)
     # in capacity admission error-rate even when tool samples exist, while keeping
