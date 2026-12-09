@@ -369,7 +369,7 @@ def _check_step_policy(
     }
     if schedule_factor is not None:
         eval_args['factor'] = schedule_factor
-    if step_duration_seconds is not None:
+    if step_duration_seconds is not None and _is_native_plan(plan):
         eval_args['step_duration_seconds'] = int(step_duration_seconds)
     decision = evaluator.evaluate('start_capacity_search', eval_args)
     if decision.action == 'deny' or (
@@ -410,10 +410,11 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
     if not 0 <= refine_steps <= MAX_REFINE_STEPS:
         raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                             f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
-    if step_duration_seconds is not None and (
-        isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600
-    ):
-        raise ValueError('step_duration_seconds must be between 1 and 3600')
+    if step_duration_seconds is not None:
+        if not _is_native_plan(plan):
+            raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
+        if isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600:
+            raise ValueError('step_duration_seconds must be between 1 and 3600')
     if max_ttft_p95_ms is not None and (isinstance(max_ttft_p95_ms, bool) or float(max_ttft_p95_ms) <= 0):
         raise ValueError('max_ttft_p95_ms must be > 0')
     validated_callback_url: Optional[str] = None

@@ -735,11 +735,13 @@ def _inspect_plan_context(
         scaled_threads = max(cand_threads) if cand_threads else None
         start_t = _extract_int(arguments, ("start_threads",)) or (scaled_threads or 10)
         max_t = _extract_int(arguments, ("max_threads",)) or max(start_t, scaled_threads or start_t)
-        per_step_dur = (
+        is_native_cap = effective_content is None and bool(resolved_path and resolved_path.lower().endswith(".json"))
+        native_step_override = (
             _extract_int(arguments, ("step_duration_seconds", "hold_seconds", "duration_seconds", "duration"))
-            or ctx.duration_seconds
-            or 60
+            if is_native_cap
+            else None
         )
+        per_step_dur = native_step_override or ctx.duration_seconds or 60
         raw_factor = arguments.get("factor")
         raw_step_threads = arguments.get("step_threads")
         if raw_factor is not None or raw_step_threads is None:
@@ -768,7 +770,11 @@ def _inspect_plan_context(
             executed_runs = _extract_int(arguments, ("executed_runs",)) or 0
             planned_total_runs = max(int(num_steps) + confirm_runs + refine_runs, executed_runs + 1)
             cumulative_duration = int(planned_total_runs) * int(per_step_dur)
-            ctx.duration_seconds = max(ctx.duration_seconds or 0, cumulative_duration)
+            if is_native_cap and native_step_override is not None:
+                ctx.duration_seconds = cumulative_duration
+                ctx.has_unbounded_duration = False
+            else:
+                ctx.duration_seconds = max(ctx.duration_seconds or 0, cumulative_duration)
     elif tool_name == "start_verification_run" and isinstance(details, dict):
         scaled_threads = _extract_int(details, ("threads",))
 
