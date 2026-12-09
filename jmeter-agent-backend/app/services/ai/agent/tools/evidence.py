@@ -37,7 +37,8 @@ async def extract_performance_requirements(project_id: str, document_text: str, 
                 f'Internal LLM adapter is not configured ({exc}). '
                 'MCP_API_TOKENS cannot POST /api/v1/ai/model-configs; that route needs ADMIN_API_TOKENS. '
                 'Preset the server model with AI_MODEL_ID, AI_MODEL and AI_MODEL_API_KEY '
-                '(or AI_MODEL_API_KEY_ENV) so this tool can run without an admin token, '
+                '(or AI_MODEL_API_KEY_ENV, making sure Docker Compose also passes the named variable into the container via .env.bench or environment) '
+                'so this tool can run without an admin token, '
                 'or extract the structured performance requirements with your own LLM reasoning and call '
                 'save_performance_requirements(project_id, requirements).'
             ),
