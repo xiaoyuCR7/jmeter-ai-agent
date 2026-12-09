@@ -29,6 +29,10 @@ from app.services.http_safety import drain_response_bounded
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MAX_MCP_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB safety bound per discovery response
+
+
+class _MCPResponseSizeLimitError(ValueError):
+    """Raised when a local response byte-limit guard is exceeded during MCP reading."""
 MAX_MCP_DISCOVERY_TOTAL_BYTES = 4 * 1024 * 1024  # 4 MiB cumulative bound across paginated tools/list
 MAX_MCP_DISCOVERY_PAGES = 50
 
@@ -37,6 +41,7 @@ def resolve_and_validate_mcp_target_url(
     url: str,
     *,
     skip_host_allowlist: bool = False,
+    allow_proxy_resolution: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
     """Validate MCP target URL scheme, cloud-metadata IP block, and policy host rules.
 
@@ -44,7 +49,9 @@ def resolve_and_validate_mcp_target_url(
     When ``skip_host_allowlist=True`` (explicitly approved via an approval ticket), hard-deny
     redlines (cloud metadata IP, scheme, and ``denied_hosts``) are still enforced.
     """
-    cleaned, pinned_ips = resolve_and_validate_stream_target_url(url)
+    cleaned, pinned_ips = resolve_and_validate_stream_target_url(
+        url, allow_proxy_resolution=allow_proxy_resolution
+    )
 
     # Enforce policy.yaml denied_hosts / allowed_hosts when configured or in headless mode.
     policy_path = (settings.POLICY_FILE or "").strip()
@@ -194,11 +201,11 @@ async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
             except zlib.error as exc:
                 raise ValueError("MCP server response had malformed compression") from exc
             if len(buf) + len(decoded) > max_bytes or decompressor.unconsumed_tail:
-                raise ValueError("MCP server response exceeded maximum allowed size")
+                raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
             buf.extend(decoded)
         else:
             if len(buf) + len(raw_chunk) > max_bytes:
-                raise ValueError("MCP server response exceeded maximum allowed size")
+                raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
             buf.extend(raw_chunk)
     if decompressor is not None:
         remaining = max_bytes - len(buf) + 1
@@ -207,7 +214,7 @@ async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
         except zlib.error as exc:
             raise ValueError("MCP server response had malformed compression") from exc
         if len(buf) + len(tail) > max_bytes:
-            raise ValueError("MCP server response exceeded maximum allowed size")
+            raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
         buf.extend(tail)
     return bytes(buf)
 
@@ -226,6 +233,7 @@ async def _read_bounded_mcp_sse(
     *,
     max_bytes: int,
     expected_id: Any = None,
+    raw_iter: Any = None,
 ) -> tuple[dict[str, Any], int]:
     """Incrementally read a bounded MCP SSE stream and return as soon as a matching JSON-RPC reply arrives.
 
@@ -313,7 +321,8 @@ async def _read_bounded_mcp_sse(
                 i = j
         return None
 
-    async for raw_chunk in resp.aiter_raw():
+    chunk_iter = raw_iter if raw_iter is not None else resp.aiter_raw()
+    async for raw_chunk in chunk_iter:
         if not raw_chunk:
             continue
         if decompressor is not None:
@@ -323,10 +332,10 @@ async def _read_bounded_mcp_sse(
             except zlib.error as exc:
                 raise ValueError("MCP server response had malformed compression") from exc
             if total_bytes + len(decoded_bytes) > max_bytes or decompressor.unconsumed_tail:
-                raise ValueError("MCP server response exceeded maximum allowed size")
+                raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
         else:
             if total_bytes + len(raw_chunk) > max_bytes:
-                raise ValueError("MCP server response exceeded maximum allowed size")
+                raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
             decoded_bytes = raw_chunk
         total_bytes += len(decoded_bytes)
         matched = _process_text(decoder.decode(decoded_bytes, final=False))
@@ -340,7 +349,7 @@ async def _read_bounded_mcp_sse(
         except zlib.error as exc:
             raise ValueError("MCP server response had malformed compression") from exc
         if total_bytes + len(tail) > max_bytes:
-            raise ValueError("MCP server response exceeded maximum allowed size")
+            raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
         total_bytes += len(tail)
         matched = _process_text(decoder.decode(tail, final=False))
         if matched is not None:
@@ -425,10 +434,11 @@ async def _post_mcp_jsonrpc(
             return None, resp_headers, 0
         content_type = (resp_headers.get("content-type") or "").lower()
         if "text/event-stream" in content_type:
+            sse_raw_iter = resp.aiter_raw()
             parsed, recv_len = await _read_bounded_mcp_sse(
-                resp, max_bytes=max_bytes, expected_id=expected_id
+                resp, max_bytes=max_bytes, expected_id=expected_id, raw_iter=sse_raw_iter
             )
-            await drain_response_bounded(resp)
+            await drain_response_bounded(resp, raw_iter=sse_raw_iter)
             return parsed, resp_headers, recv_len
         raw_bytes = await _read_bounded_body(resp, max_bytes=max_bytes)
         recv_len = len(raw_bytes)
@@ -457,7 +467,11 @@ async def discover_mcp_server(
 
     Never executes any discovered tool and never echoes credentials or URL query parameters.
     """
-    cleaned_url, pinned_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    cleaned_url, pinned_ips = await asyncio.to_thread(
+        resolve_and_validate_mcp_target_url,
+        target_url,
+        allow_proxy_resolution=True,
+    )
     runtime_headers: dict[str, str] = {}
     if isinstance(headers, dict):
         for k, v in headers.items():
@@ -484,7 +498,18 @@ async def discover_mcp_server(
         runtime_headers,
     )
     limits = httpx.Limits(max_connections=4, max_keepalive_connections=2)
-    transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits, target_url=cleaned_url)
+    parsed_cleaned = urlsplit(cleaned_url)
+    skip_proxy_for_loopback_http = (
+        (parsed_cleaned.scheme or "").lower() == "http"
+        and (bool(runtime_headers) or bool(parsed_cleaned.query))
+    )
+    transport = _build_pinned_stream_transport(
+        target_host,
+        pinned_ips,
+        limits=limits,
+        target_url=cleaned_url,
+        allow_proxy=not skip_proxy_for_loopback_http,
+    )
     total_timeout = max(1.0, float(timeout_seconds))
     deadline = time.monotonic() + total_timeout
     timeout = httpx.Timeout(total_timeout, connect=min(10.0, total_timeout))
@@ -579,8 +604,8 @@ async def discover_mcp_server(
                     truncated = True
                     truncation_reason = "timeout_reached"
                     break
-                except ValueError as exc:
-                    if pages_fetched > 0 and "exceeded maximum allowed size" in str(exc):
+                except _MCPResponseSizeLimitError:
+                    if pages_fetched > 0:
                         truncated = True
                         truncation_reason = "max_bytes_reached"
                         break
