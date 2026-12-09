@@ -30,15 +30,21 @@ def _resolve_runtime_headers(
 ) -> dict[str, str]:
     """Build in-memory HTTP headers for a native benchmark run; never persisted to disk."""
     runtime_headers: dict[str, str] = {}
+    seen_lower: dict[str, str] = {}
     if isinstance(headers, dict):
         for k, v in headers.items():
             key_s = str(k).strip()
             val_s = str(v)
             if not key_s or "\n" in key_s or "\r" in key_s or "\n" in val_s or "\r" in val_s:
                 raise ValueError(f"Invalid header key/value for {key_s!r}")
-            if key_s.lower() == "host":
+            lk = key_s.lower()
+            if lk == "host":
                 raise ValueError("Custom Host header is not allowed")
+            prev_key = seen_lower.get(lk)
+            if prev_key is not None and prev_key != key_s:
+                runtime_headers.pop(prev_key, None)
             runtime_headers[key_s] = val_s
+            seen_lower[lk] = key_s
 
     resolved_key = (api_key or "").strip()
     if not resolved_key and api_key_env:
@@ -150,6 +156,8 @@ async def run_llm_benchmark(
     duration_seconds: int = 30,
     ramp_up_seconds: int = 0,
     max_tokens: int = 128,
+    include_usage: bool = True,
+    extra_body: Optional[dict[str, Any]] = None,
     first_token_timeout_seconds: float = 15.0,
     request_timeout_seconds: float = 60.0,
     api_key: Optional[str] = None,
@@ -195,7 +203,10 @@ async def run_llm_benchmark(
     if not clean_prompts:
         clean_prompts = ["Reply with a concise greeting."]
 
-    workload_spec = {
+    if extra_body is not None and not isinstance(extra_body, dict):
+        raise ValueError("extra_body must be a JSON object")
+
+    workload_spec: dict[str, Any] = {
         "workload_kind": "llm_sse",
         "target_url": validated_url,
         "model": model.strip(),
@@ -206,9 +217,12 @@ async def run_llm_benchmark(
         "duration_seconds": float(duration_seconds),
         "ramp_up_seconds": max(0.0, float(ramp_up_seconds or 0)),
         "max_tokens": max(1, int(max_tokens or 128)),
+        "include_usage": bool(include_usage),
         "first_token_timeout_seconds": max(0.5, float(first_token_timeout_seconds or 15.0)),
         "request_timeout_seconds": max(1.0, float(request_timeout_seconds or 60.0)),
     }
+    if extra_body:
+        workload_spec["extra_body"] = dict(extra_body)
     if api_key_env and str(api_key_env).strip():
         workload_spec["api_key_env"] = str(api_key_env).strip()
 
@@ -560,6 +574,8 @@ benchmark_tools = [
                 "duration_seconds": {"type": "integer", "minimum": 1, "default": 30, "description": "Required finite duration bound in seconds"},
                 "ramp_up_seconds": {"type": "integer", "minimum": 0, "default": 0},
                 "max_tokens": {"type": "integer", "minimum": 1, "default": 128},
+                "include_usage": {"type": "boolean", "default": True, "description": "Request stream_options.include_usage=true for OpenAI-compatible SSE (set False if gateway rejects stream_options)"},
+                "extra_body": {"type": "object", "description": "Optional extra JSON fields merged into the LLM request body (e.g. max_completion_tokens, reasoning_effort, temperature)"},
                 "first_token_timeout_seconds": {"type": "number", "minimum": 0.5, "default": 15},
                 "request_timeout_seconds": {"type": "number", "minimum": 1, "default": 60},
                 "api_key": {"type": "string", "description": "Optional API key (kept in memory only, redacted in approval tickets)"},
