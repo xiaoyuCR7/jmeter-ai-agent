@@ -657,3 +657,71 @@ async def test_all_of_preserves_root_properties_and_rejects_unexemplified_creden
     )
     body = json.loads(safe_sampler.find(".//stringProp[@name='Argument.value']").text)
     assert body == {'title': 'sample', 'id': 1}
+
+
+@pytest.mark.asyncio
+async def test_skipped_endpoints_do_not_exhaust_import_budget_and_oversized_int_is_local(imported):
+    document = spec()
+    # 9 endpoints that each synthesize ~60 KiB of strings before failing on a required password
+    for idx in range(9):
+        props = {f'f{k}': {'type': 'string', 'minLength': 1024} for k in range(60)}
+        props['password'] = {'type': 'string', 'format': 'password'}
+        document['paths'][f'/skipped-{idx}'] = {'post': {
+            'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+                'type': 'object', 'required': list(props.keys()), 'properties': props}}}},
+            'responses': {'200': {'description': 'ok'}}}}
+    # Oversized integer bound outside float range on both integer and number parameters
+    document['paths']['/huge-int'] = {'get': {
+        'parameters': [{'name': 'big', 'in': 'query', 'required': True,
+                        'schema': {'type': 'integer', 'minimum': 10**400}}],
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/huge-num'] = {'get': {
+        'parameters': [{'name': 'big', 'in': 'query', 'required': True,
+                        'schema': {'type': 'number', 'minimum': 10**400}}],
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/ok-after-skipped'] = {'get': {
+        'parameters': [{'name': 'q', 'in': 'query', 'required': True, 'schema': {'type': 'string'}}],
+        'responses': {'200': {'description': 'ok'}}}}
+
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert any(p == '/v1/ok-after-skipped?q=sample' for p in paths)
+    assert any(p.startswith('/v1/huge-int?big=') for p in paths)
+    assert not any(p.startswith('/v1/huge-num') for p in paths)
+    assert any('/huge-num' in w for w in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_all_of_merges_nested_object_properties_and_rejects_conflicting_scalars(imported):
+    document = spec()
+    document['paths']['/nested-allof'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {'type': 'object', 'required': ['a'], 'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {'type': 'object', 'required': ['b'], 'properties': {'b': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/conflict-allof'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['n'], 'properties': {'n': {'type': 'integer', 'minimum': 10}}},
+                {'type': 'object', 'required': ['n'], 'properties': {'n': {'type': 'integer', 'maximum': 5}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/nested-allof' in paths
+    assert '/v1/conflict-allof' not in paths
+    nested_sampler = next(
+        s for s in root.findall('.//HTTPSamplerProxy')
+        if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/nested-allof'
+    )
+    body = json.loads(nested_sampler.find(".//stringProp[@name='Argument.value']").text)
+    assert body == {'payload': {'a': 1, 'b': 1}}

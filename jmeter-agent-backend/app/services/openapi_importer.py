@@ -558,21 +558,29 @@ class OpenAPIImporter:
         if budget is None:
             return
         endpoint_used, import_used = budget
-        if endpoint_used[0] + amount > MAX_SYNTHESIZED_ENDPOINT_BYTES:
+        next_endpoint_used = endpoint_used[0] + amount
+        if next_endpoint_used > MAX_SYNTHESIZED_ENDPOINT_BYTES:
             raise ValueError('synthesized placeholder data exceeds endpoint size budget')
-        if import_used is not None and import_used[0] + amount > MAX_SYNTHESIZED_IMPORT_BYTES:
+        if import_used is not None and import_used[0] + next_endpoint_used > MAX_SYNTHESIZED_IMPORT_BYTES:
             raise ValueError('synthesized placeholder data exceeds import size budget')
-        endpoint_used[0] += amount
-        if import_used is not None:
-            import_used[0] += amount
+        endpoint_used[0] = next_endpoint_used
 
     @staticmethod
     def _bounded_number(schema, *, integer):
+        def is_finite_number(val):
+            if isinstance(val, bool):
+                return False
+            if isinstance(val, int):
+                return True
+            if isinstance(val, float):
+                return math.isfinite(val)
+            return False
+
         def numeric(key):
             value = schema.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return None
-            if not math.isfinite(value):
+            if not is_finite_number(value):
                 raise ValueError(f'{key} must be finite')
             return value
 
@@ -583,7 +591,7 @@ class OpenAPIImporter:
         if ex_min is True and minimum is not None:
             low_exclusive = True
         elif not isinstance(ex_min, bool) and isinstance(ex_min, (int, float)):
-            if not math.isfinite(ex_min):
+            if not is_finite_number(ex_min):
                 raise ValueError('exclusiveMinimum must be finite')
             if low is None or ex_min > low or (ex_min == low and not low_exclusive):
                 low, low_exclusive = ex_min, True
@@ -592,38 +600,51 @@ class OpenAPIImporter:
         if ex_max is True and maximum is not None:
             high_exclusive = True
         elif not isinstance(ex_max, bool) and isinstance(ex_max, (int, float)):
-            if not math.isfinite(ex_max):
+            if not is_finite_number(ex_max):
                 raise ValueError('exclusiveMaximum must be finite')
             if high is None or ex_max < high or (ex_max == high and not high_exclusive):
                 high, high_exclusive = ex_max, True
 
-        if integer:
-            lo_int = (math.floor(low) + 1 if low_exclusive else math.ceil(low)) if low is not None else None
-            hi_int = (math.ceil(high) - 1 if high_exclusive else math.floor(high)) if high is not None else None
-            if lo_int is not None and hi_int is not None and lo_int > hi_int:
-                raise ValueError('numeric bounds cannot be satisfied')
-            if lo_int is not None:
-                value = lo_int
-            elif hi_int is not None:
-                value = min(1, hi_int)
-            else:
-                value = 1
-        else:
-            if low is not None and high is not None:
-                if low > high or (low == high and (low_exclusive or high_exclusive)):
-                    raise ValueError('numeric bounds cannot be satisfied')
-                value = (low + high) / 2.0 if (low_exclusive or high_exclusive) else float(low)
-            elif low is not None:
-                value = float(low + 1.0) if low_exclusive else float(low)
-            elif high is not None:
-                if high_exclusive:
-                    value = 1.0 if 1.0 < high else float(high - 1.0)
+        try:
+            if integer:
+                if low is None:
+                    lo_int = None
+                elif isinstance(low, int):
+                    lo_int = low + 1 if low_exclusive else low
                 else:
-                    value = 1.0 if 1.0 <= high else float(high)
+                    lo_int = math.floor(low) + 1 if low_exclusive else math.ceil(low)
+                if high is None:
+                    hi_int = None
+                elif isinstance(high, int):
+                    hi_int = high - 1 if high_exclusive else high
+                else:
+                    hi_int = math.ceil(high) - 1 if high_exclusive else math.floor(high)
+                if lo_int is not None and hi_int is not None and lo_int > hi_int:
+                    raise ValueError('numeric bounds cannot be satisfied')
+                if lo_int is not None:
+                    value = lo_int
+                elif hi_int is not None:
+                    value = min(1, hi_int)
+                else:
+                    value = 1
             else:
-                value = 1.0
+                if low is not None and high is not None:
+                    if low > high or (low == high and (low_exclusive or high_exclusive)):
+                        raise ValueError('numeric bounds cannot be satisfied')
+                    value = (low + high) / 2.0 if (low_exclusive or high_exclusive) else float(low)
+                elif low is not None:
+                    value = float(low) + 1.0 if low_exclusive else float(low)
+                elif high is not None:
+                    if high_exclusive:
+                        value = 1.0 if 1.0 < high else float(high) - 1.0
+                    else:
+                        value = 1.0 if 1.0 <= high else float(high)
+                else:
+                    value = 1.0
+        except (OverflowError, TypeError) as exc:
+            raise ValueError('numeric bounds cannot be satisfied') from exc
 
-        if not math.isfinite(value):
+        if not is_finite_number(value):
             raise ValueError('numeric bounds cannot be satisfied')
         if low is not None and (value <= low if low_exclusive else value < low):
             raise ValueError('numeric bounds cannot be satisfied')
@@ -707,13 +728,34 @@ class OpenAPIImporter:
                 part_props = part.get('properties') or {}
                 part_req = part.get('required') or []
             for prop_name, prop_schema in part_props.items():
-                if prop_name in properties and isinstance(properties[prop_name], dict) and isinstance(prop_schema, dict):
-                    merged_prop = dict(properties[prop_name])
-                    merged_prop.update(prop_schema)
-                    # Preserve credential format if either branch marks it as password.
-                    if properties[prop_name].get('format') == 'password':
-                        merged_prop['format'] = 'password'
-                    properties[prop_name] = merged_prop
+                if prop_name in properties:
+                    existing_prop = properties[prop_name]
+                    if not isinstance(existing_prop, dict) or not isinstance(prop_schema, dict):
+                        raise ValueError('Provide an example/default for the parameter or request body')
+                    existing_is_obj = (
+                        existing_prop.get('type') == 'object'
+                        or 'properties' in existing_prop
+                        or 'required' in existing_prop
+                        or 'allOf' in existing_prop
+                    )
+                    incoming_is_obj = (
+                        prop_schema.get('type') == 'object'
+                        or 'properties' in prop_schema
+                        or 'required' in prop_schema
+                        or 'allOf' in prop_schema
+                    )
+                    if existing_is_obj and incoming_is_obj:
+                        nested_props, nested_req = self._merge_all_of(
+                            {'allOf': [existing_prop, prop_schema]}, depth=depth + 1
+                        )
+                        merged_prop = {'type': 'object', 'properties': nested_props, 'required': nested_req}
+                        if existing_prop.get('format') == 'password' or prop_schema.get('format') == 'password':
+                            merged_prop['format'] = 'password'
+                        properties[prop_name] = merged_prop
+                    elif existing_prop == prop_schema:
+                        properties[prop_name] = existing_prop
+                    else:
+                        raise ValueError('Provide an example/default for the parameter or request body')
                 else:
                     properties[prop_name] = prop_schema
             required.extend(part_req)
@@ -896,6 +938,8 @@ class OpenAPIImporter:
                 else:
                     raise ValueError(f"{ep.path}: security scheme {name} ({kind}) requires manual configuration")
         success_codes = sorted(int(code) for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300)
+        if import_budget is not None:
+            import_budget[0] += synth_budget[0][0]
         published.extend(warnings)
         return APIEndpoint(name=ep.name, method=ep.method, path=path, description=ep.description,
             headers=headers, query_params=query, body=body, content_type=content_type,
