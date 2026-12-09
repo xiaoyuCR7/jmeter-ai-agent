@@ -405,6 +405,8 @@ class StreamingMetricsSummary(BaseModel):
     total_output_tokens: int = 0
     tokens_per_sec: Optional[float] = None
     per_stream_tokens_per_sec_avg: float = 0.0
+    token_count_source: Optional[str] = None
+    token_count_source_counts: Dict[str, int] = Field(default_factory=dict)
     protocol_errors: Dict[str, int] = Field(default_factory=dict)
     per_label: Optional[Dict[str, Dict[str, Any]]] = None
     stream_metrics_sha256: str = ""

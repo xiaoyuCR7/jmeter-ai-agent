@@ -18,6 +18,8 @@ class CapacitySearchRequest(BaseModel):
     max_threads: int = Field(..., ge=1, le=100_000)
     factor: float = Field(1.5, ge=1.1, le=4)
     max_error_rate: float = Field(1.0, ge=0, le=100, description='错误率超过这个百分比就停止')
+    step_duration_seconds: Optional[int] = Field(None, ge=1, le=3600, description='原生负载每步持续时长（秒）')
+    max_ttft_p95_ms: Optional[float] = Field(None, gt=0, description='流式首字延迟 TTFT P95 上限（毫秒）')
     confirm_stop: bool = Field(True, description='在停止的负载上复测一次，排除偶然波动')
     refine_steps: int = Field(2, ge=0, le=experiments.MAX_REFINE_STEPS,
                               description='在最后通过和首次不通过的负载之间再试几步')
@@ -65,6 +67,10 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
             ticket_args['confirm_stop'] = request.confirm_stop
         if request.refine_steps != 2:
             ticket_args['refine_steps'] = request.refine_steps
+        if request.step_duration_seconds is not None:
+            ticket_args['step_duration_seconds'] = request.step_duration_seconds
+        if request.max_ttft_p95_ms is not None:
+            ticket_args['max_ttft_p95_ms'] = request.max_ttft_p95_ms
         details = await plan_run_preview(ticket_args)
         outcome = await confirmations.ask_with_policy(
             'start_capacity_search', ticket_args, details, approval_ticket_id=approval_ticket_id.strip()
@@ -84,7 +90,10 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
         return await experiments.start_capacity_search(
             plan_id, start_threads=request.start_threads, max_threads=request.max_threads, factor=request.factor,
             max_error_rate=request.max_error_rate, confirm_stop=request.confirm_stop,
-            refine_steps=request.refine_steps, approved_sha256=approved_sha256,
+            refine_steps=request.refine_steps,
+            step_duration_seconds=request.step_duration_seconds,
+            max_ttft_p95_ms=request.max_ttft_p95_ms,
+            approved_sha256=approved_sha256,
             confirm_production=confirm_production,
             expected_env_fingerprint=expected_env_fingerprint,
             via_ticket=via_ticket, approved_max_threads=approved_max_threads)
