@@ -28,11 +28,15 @@ from app.services.engines.sse_parser import (
     _ALLOWED_ANTHROPIC_ERROR_TYPES,
     _ALLOWED_FINISH_REASONS,
     _SSEFrameTooLarge,
+    _UnsupportedContentEncoding,
     _bound_finish_reason,
     _iter_bounded_sse_lines,
     _parse_anthropic_sse_chunk,
     _parse_openai_sse_chunk,
     _safe_http_reason,
+    merge_headers_ci,
+    read_bounded_error_summary,
+    sanitize_error_snippet,
 )
 from app.services.engines.stream_writer import (
     AsyncBufferedStreamWriter,
@@ -42,6 +46,9 @@ from app.services.http_safety import (
     _PinnedNetworkBackend,
     _build_pinned_transport,
     _ip_is_blocked,
+    build_benchmark_ssl_verify,
+    drain_response_bounded,
+    resolve_validated_env_proxy,
     sanitize_url,
 )
 
@@ -81,11 +88,23 @@ def resolve_and_validate_stream_target_url(url: str) -> tuple[str, tuple[str, ..
         raise ValueError("Target URL must include a valid hostname")
     port = httpx_url.port or (443 if scheme == "https" else 80)
 
+    # Block literal cloud metadata IPs even before DNS/proxy resolution.
+    try:
+        literal_ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and _ip_is_blocked(literal_ip, allow_private=True):
+        raise ValueError(f"Target host '{host}' resolved to a blocked cloud metadata IP address")
+
     try:
         addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
+        if resolve_validated_env_proxy(cleaned) is not None:
+            return cleaned, ()
         raise ValueError(f"Target host '{host}' could not be resolved") from exc
     if not addrinfos:
+        if resolve_validated_env_proxy(cleaned) is not None:
+            return cleaned, ()
         raise ValueError(f"Target host '{host}' resolved to no addresses")
 
     validated_ips: list[str] = []
@@ -115,9 +134,19 @@ def _build_pinned_stream_transport(
     pinned_ips: tuple[str, ...],
     *,
     limits: httpx.Limits,
+    target_url: Optional[str] = None,
 ) -> httpx.AsyncHTTPTransport:
-    """Pin TCP dialing to DNS-validated IPs so connections cannot rebind to metadata addresses."""
-    return _build_pinned_transport(expected_host, pinned_ips, limits=limits, fail_closed=False)
+    """Pin TCP dialing to DNS-validated IPs, or route via validated env proxy/custom CA when opted in."""
+    verify = build_benchmark_ssl_verify()
+    proxy = resolve_validated_env_proxy(target_url) if target_url else None
+    return _build_pinned_transport(
+        expected_host,
+        pinned_ips,
+        limits=limits,
+        fail_closed=False,
+        verify=verify,
+        proxy=proxy,
+    )
 
 
 class AsyncStreamEngine:
@@ -229,7 +258,7 @@ class AsyncStreamEngine:
             max_connections=max_connections,
             max_keepalive_connections=max_connections,
         )
-        transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits)
+        transport = _build_pinned_stream_transport(target_host, pinned_ips, limits=limits, target_url=target_url)
         client = httpx.AsyncClient(
             follow_redirects=False,
             trust_env=False,
@@ -441,10 +470,10 @@ class AsyncStreamEngine:
         label = str(spec.get("label") or model)
         thread_name = f"async-vu-{vu_idx + 1}"
 
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
+        base_headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Accept-Encoding": "identity"}
         if protocol == "anthropic_sse":
-            headers["anthropic-version"] = "2023-06-01"
-        headers.update({k: v for k, v in runtime_headers.items() if str(k).strip().lower() != "host"})
+            base_headers["anthropic-version"] = "2023-06-01"
+        headers = merge_headers_ci(base_headers, runtime_headers)
 
         entry["active_vus"] += 1
         completed_iters = 0
@@ -460,6 +489,8 @@ class AsyncStreamEngine:
                     "messages": [{"role": "user", "content": prompt}],
                     **extra_body,
                 }
+                if "max_completion_tokens" in extra_body:
+                    body.pop("max_tokens", None)
                 if protocol != "anthropic_sse" and include_usage and "stream_options" not in body:
                     body["stream_options"] = {"include_usage": True}
 
@@ -479,6 +510,7 @@ class AsyncStreamEngine:
                     "finish_reason": None,
                     "interrupted": False,
                     "protocol_error_code": None,
+                    "error_detail": "",
                 }
                 status_code = 0
                 response_msg = ""
@@ -521,66 +553,92 @@ class AsyncStreamEngine:
                     if 300 <= status_code < 400:
                         state["protocol_error_code"] = "redirect_blocked"
                         failure_msg = f"redirect_blocked (HTTP {status_code})"
+                        await drain_response_bounded(resp)
                     elif not (200 <= status_code < 300):
                         state["protocol_error_code"] = f"http_{status_code}"
-                        failure_msg = f"HTTP {status_code}"
+                        err_summary = await read_bounded_error_summary(resp)
+                        failure_msg = f"HTTP {status_code}: {err_summary}" if err_summary else f"HTTP {status_code}"
                     else:
-                        current_event = ""
-                        event_data_lines: list[str] = []
-                        event_bytes = 0
+                        ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                        if ctype and ctype != "text/event-stream":
+                            err_summary = await read_bounded_error_summary(resp)
+                            stream_end_mono = time.monotonic()
+                            state["interrupted"] = True
+                            state["protocol_error_code"] = "unexpected_content_type"
+                            failure_msg = (
+                                f"unexpected_content_type ({ctype}): {err_summary}"
+                                if err_summary
+                                else f"unexpected_content_type ({ctype})"
+                            )
+                        else:
+                            current_event = ""
+                            event_data_lines: list[str] = []
+                            event_bytes = 0
 
-                        def _next_timeout() -> float:
-                            now_t = time.monotonic()
-                            if state["ttft_ms"] is None:
-                                return min(ft_deadline, req_deadline) - now_t
-                            return req_deadline - now_t
+                            def _next_timeout() -> float:
+                                now_t = time.monotonic()
+                                if state["ttft_ms"] is None:
+                                    return min(ft_deadline, req_deadline) - now_t
+                                return req_deadline - now_t
 
-                        async for line in _iter_bounded_sse_lines(
-                            resp, get_timeout=_next_timeout, stop_event=stop_event
-                        ):
-                            recv_bytes += len(line.encode("utf-8")) + 1
-                            stripped = line.strip()
-                            if not stripped:
-                                done = _dispatch_event(current_event, event_data_lines)
-                                current_event = ""
-                                event_data_lines = []
-                                event_bytes = 0
-                                if done:
-                                    break
-                                continue
-                            if stripped.startswith(":"):
-                                continue
-                            if stripped.startswith("event:"):
-                                current_event = stripped[6:].strip()
-                                continue
-                            if stripped.startswith("data:"):
-                                data_part = stripped[5:].lstrip()
-                                event_bytes += len(data_part.encode("utf-8")) + 1
-                                if event_bytes > MAX_SSE_EVENT_BYTES:
-                                    raise _SSEFrameTooLarge()
-                                event_data_lines.append(data_part)
-                                if data_part == "[DONE]" and protocol != "anthropic_sse":
+                            async for line in _iter_bounded_sse_lines(
+                                resp, get_timeout=_next_timeout, stop_event=stop_event
+                            ):
+                                recv_bytes += len(line.encode("utf-8")) + 1
+                                stripped = line.strip()
+                                if not stripped:
                                     done = _dispatch_event(current_event, event_data_lines)
                                     current_event = ""
                                     event_data_lines = []
                                     event_bytes = 0
                                     if done:
                                         break
+                                    continue
+                                if stripped.startswith(":"):
+                                    continue
+                                if stripped.startswith("event:"):
+                                    current_event = stripped[6:].strip()
+                                    continue
+                                if stripped.startswith("data:"):
+                                    data_part = stripped[5:].lstrip()
+                                    event_bytes += len(data_part.encode("utf-8")) + 1
+                                    if event_bytes > MAX_SSE_EVENT_BYTES:
+                                        raise _SSEFrameTooLarge()
+                                    event_data_lines.append(data_part)
+                                    if data_part == "[DONE]" and protocol != "anthropic_sse":
+                                        done = _dispatch_event(current_event, event_data_lines)
+                                        current_event = ""
+                                        event_data_lines = []
+                                        event_bytes = 0
+                                        if done:
+                                            break
 
-                        stream_end_mono = time.monotonic()
-                        # Per SSE spec, discard any trailing unterminated frame at EOF without dispatching.
-                        if stop_event.is_set() and not (state["stream_completed"] or state["has_finish_reason"]):
-                            state["interrupted"] = True
-                            state["protocol_error_code"] = "cancelled"
-                            failure_msg = "cancelled"
-                        elif not state["interrupted"]:
-                            if state["stream_completed"] or state["has_finish_reason"]:
-                                state["stream_completed"] = True
-                                success = True
-                            else:
+                            stream_end_mono = time.monotonic()
+                            # Drain small trailing bytes (e.g. final CRLF / chunked 0-terminator) so
+                            # HTTP/1.1 Keep-Alive connections return to IDLE for pool reuse.
+                            await drain_response_bounded(resp)
+                            # Per SSE spec, discard any trailing unterminated frame at EOF without dispatching.
+                            if stop_event.is_set() and not (state["stream_completed"] or state["has_finish_reason"]):
                                 state["interrupted"] = True
-                                state["protocol_error_code"] = "stream_truncated"
-                                failure_msg = "stream_truncated"
+                                state["protocol_error_code"] = "cancelled"
+                                failure_msg = "cancelled"
+                            elif state["interrupted"]:
+                                err_code = state["protocol_error_code"] or "stream_error"
+                                err_detail = state.get("error_detail") or ""
+                                failure_msg = f"{err_code}: {err_detail}" if err_detail else err_code
+                            else:
+                                if state["stream_completed"] or state["has_finish_reason"]:
+                                    state["stream_completed"] = True
+                                    success = True
+                                else:
+                                    state["interrupted"] = True
+                                    state["protocol_error_code"] = "stream_truncated"
+                                    failure_msg = "stream_truncated"
+                except _UnsupportedContentEncoding as exc:
+                    state["interrupted"] = True
+                    state["protocol_error_code"] = "unsupported_content_encoding"
+                    failure_msg = f"unsupported_content_encoding: {exc.encoding}"
+                    await drain_response_bounded(resp)
                 except _SSEFrameTooLarge:
                     state["interrupted"] = True
                     state["protocol_error_code"] = "sse_frame_too_large"
@@ -764,13 +822,13 @@ class AsyncStreamEngine:
         max_resp_bytes = 2 * 1024 * 1024
         thread_name = f"async-mcp-vu-{vu_idx + 1}"
 
-        base_headers: dict[str, str] = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Accept-Encoding": "identity",
-        }
-        base_headers.update(
-            {k: v for k, v in runtime_headers.items() if str(k).strip().lower() != "host"}
+        base_headers = merge_headers_ci(
+            {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Accept-Encoding": "identity",
+            },
+            runtime_headers,
         )
 
         rpc_id_seq = vu_idx * 100000 + 1
@@ -794,8 +852,8 @@ class AsyncStreamEngine:
                 del_hdrs["MCP-Protocol-Version"] = negotiated_version
 
             async def _do_delete() -> None:
-                async with client.stream("DELETE", target_url, headers=del_hdrs):
-                    pass
+                async with client.stream("DELETE", target_url, headers=del_hdrs) as del_resp:
+                    await drain_response_bounded(del_resp)
 
             try:
                 await asyncio.wait_for(_do_delete(), timeout=min(2.0, req_timeout))
@@ -808,8 +866,8 @@ class AsyncStreamEngine:
             session_id: Optional[str],
             mcp_protocol_version: Optional[str] = None,
             expect_response: bool = True,
-        ) -> tuple[int, dict[str, Any] | None, Optional[str], int, Optional[str]]:
-            """Return (status_code, parsed_jsonrpc, new_session_id, recv_bytes, error_code)."""
+        ) -> tuple[int, dict[str, Any] | None, Optional[str], int, Optional[str], str]:
+            """Return (status_code, parsed_jsonrpc, new_session_id, recv_bytes, error_code, error_detail)."""
             hdrs = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
             if session_id:
                 hdrs["Mcp-Session-Id"] = session_id
@@ -824,13 +882,17 @@ class AsyncStreamEngine:
             resp = await asyncio.wait_for(stream_ctx.__aenter__(), timeout=budget)
             try:
                 status = resp.status_code
-                new_sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+                raw_sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+                new_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
                 if 300 <= status < 400:
-                    return status, None, new_sid, 0, "redirect_blocked"
+                    await drain_response_bounded(resp)
+                    return status, None, new_sid, 0, "redirect_blocked", ""
                 if not (200 <= status < 300):
-                    return status, None, new_sid, 0, f"http_{status}"
-                if not expect_response:
-                    return status, None, new_sid, 0, None
+                    err_detail = await read_bounded_error_summary(resp)
+                    return status, None, new_sid, 0, f"http_{status}", err_detail
+                if not expect_response or status in (202, 204):
+                    await drain_response_bounded(resp)
+                    return status, None, new_sid, 0, None, ""
                 rem = min(req_timeout, deadline - time.monotonic())
                 if rem <= 0:
                     raise asyncio.TimeoutError()
@@ -843,12 +905,16 @@ class AsyncStreamEngine:
                         )
                     except ValueError as exc:
                         msg = str(exc)
+                        await drain_response_bounded(resp)
+                        if "Unsupported MCP response Content-Encoding" in msg:
+                            return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg)
                         if "exceeded maximum allowed size" in msg:
-                            return status, None, new_sid, 0, "response_too_large"
+                            return status, None, new_sid, 0, "response_too_large", ""
                         if "malformed compression" in msg:
-                            return status, None, new_sid, 0, "malformed_compression"
-                        return status, None, new_sid, 0, "stream_truncated"
-                    return status, parsed, new_sid, recv_len, None
+                            return status, None, new_sid, 0, "malformed_compression", ""
+                        return status, None, new_sid, 0, "stream_truncated", ""
+                    await drain_response_bounded(resp)
+                    return status, parsed, new_sid, recv_len, None, ""
 
                 try:
                     raw_bytes = await asyncio.wait_for(
@@ -857,25 +923,28 @@ class AsyncStreamEngine:
                     )
                 except ValueError as exc:
                     msg = str(exc)
+                    await drain_response_bounded(resp)
+                    if "Unsupported MCP response Content-Encoding" in msg:
+                        return status, None, new_sid, 0, "unsupported_content_encoding", sanitize_error_snippet(msg)
                     if "exceeded maximum allowed size" in msg:
-                        return status, None, new_sid, 0, "response_too_large"
+                        return status, None, new_sid, 0, "response_too_large", ""
                     if "malformed compression" in msg:
-                        return status, None, new_sid, 0, "malformed_compression"
-                    return status, None, new_sid, 0, "invalid_response"
+                        return status, None, new_sid, 0, "malformed_compression", ""
+                    return status, None, new_sid, 0, "invalid_response", ""
                 recv_len = len(raw_bytes)
                 text = raw_bytes.decode("utf-8", errors="replace")
                 try:
                     parsed = json.loads(text)
                 except json.JSONDecodeError:
-                    return status, None, new_sid, recv_len, "invalid_json"
+                    return status, None, new_sid, recv_len, "invalid_json", ""
                 if not isinstance(parsed, dict):
-                    return status, None, new_sid, recv_len, "invalid_json"
+                    return status, None, new_sid, recv_len, "invalid_json", ""
                 if expected_id is not None:
                     if parsed.get("jsonrpc") != "2.0":
-                        return status, parsed, new_sid, recv_len, "invalid_jsonrpc_envelope"
+                        return status, parsed, new_sid, recv_len, "invalid_jsonrpc_envelope", ""
                     if "id" not in parsed or not _jsonrpc_ids_match(parsed.get("id"), expected_id):
-                        return status, parsed, new_sid, recv_len, "jsonrpc_id_mismatch"
-                return status, parsed, new_sid, recv_len, None
+                        return status, parsed, new_sid, recv_len, "jsonrpc_id_mismatch", ""
+                return status, parsed, new_sid, recv_len, None, ""
             finally:
                 try:
                     await stream_ctx.__aexit__(None, None, None)
@@ -906,7 +975,7 @@ class AsyncStreamEngine:
             negotiated_ver: Optional[str] = None
             handshake_ok = False
             try:
-                status, parsed, sid, _, err = await _send_mcp_rpc(init_payload, session_id=None, expect_response=True)
+                status, parsed, sid, _, err, _ = await _send_mcp_rpc(init_payload, session_id=None, expect_response=True)
                 owned_sid = sid
                 if err is not None:
                     return None, None, err, status
@@ -918,7 +987,7 @@ class AsyncStreamEngine:
                 negotiated_ver = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
                 notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
                 try:
-                    n_status, _, _, _, n_err = await _send_mcp_rpc(
+                    n_status, _, _, _, n_err, _ = await _send_mcp_rpc(
                         notif_payload,
                         session_id=owned_sid,
                         mcp_protocol_version=negotiated_ver,
@@ -1097,7 +1166,7 @@ class AsyncStreamEngine:
                             "params": {"name": tool_name, "arguments": tool_args},
                         }
                         sent_bytes = len(json.dumps(call_payload, ensure_ascii=False).encode("utf-8"))
-                        status_code, parsed, new_sid, recv_bytes, rpc_err_code = await _send_mcp_rpc(
+                        status_code, parsed, new_sid, recv_bytes, rpc_err_code, rpc_err_detail = await _send_mcp_rpc(
                             call_payload,
                             session_id=active_session_id,
                             mcp_protocol_version=active_protocol_version,
@@ -1110,7 +1179,7 @@ class AsyncStreamEngine:
                             active_session_id = new_sid
                         if rpc_err_code is not None:
                             protocol_error_code = rpc_err_code
-                            failure_msg = rpc_err_code
+                            failure_msg = f"{rpc_err_code}: {rpc_err_detail}" if rpc_err_detail else rpc_err_code
                             if rpc_err_code == "stream_truncated":
                                 interrupted = True
                             if status_code in (400, 404):
@@ -1127,7 +1196,17 @@ class AsyncStreamEngine:
                                 success = True
                             else:
                                 protocol_error_code = call_err or "invalid_jsonrpc_envelope"
-                                failure_msg = protocol_error_code
+                                detail_txt = ""
+                                if isinstance(parsed, dict):
+                                    if isinstance(parsed.get("error"), dict):
+                                        detail_txt = sanitize_error_snippet(parsed["error"].get("message") or "")
+                                    elif isinstance(parsed.get("result"), dict):
+                                        c_list = parsed["result"].get("content")
+                                        if isinstance(c_list, list) and c_list and isinstance(c_list[0], dict):
+                                            detail_txt = sanitize_error_snippet(c_list[0].get("text") or "")
+                                failure_msg = (
+                                    f"{protocol_error_code}: {detail_txt}" if detail_txt else protocol_error_code
+                                )
                 except asyncio.TimeoutError as exc:
                     req_end = getattr(exc, "occurred_at", time.monotonic())
                     if req_end >= deadline:
