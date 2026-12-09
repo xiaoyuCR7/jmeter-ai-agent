@@ -327,10 +327,19 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
     if existing is None:
         # Exact names only. A short name such as "quotes" can match more than one request,
         # and the caller retries with a name from this list.
-        shown = labels[:50]
+        needle = (sampler or "").strip().lower()
+        if needle and len(labels) > 50:
+            prioritized = [label for label in labels if needle in label.lower()]
+            rest = [label for label in labels if needle not in label.lower()]
+            shown = (prioritized + rest)[:50]
+        else:
+            shown = labels[:50]
         available = ", ".join(repr(label) for label in shown) if shown else "(none)"
         if len(labels) > len(shown):
-            available += f" (+{len(labels) - len(shown)} more)"
+            available += (
+                f" (+{len(labels) - len(shown)} more; call parse_jmx_tree or "
+                "get_jmx_content to inspect all requests)"
+            )
         return {
             "error": f"No request named {sampler!r} in the plan. Available requests: {available}",
             "available_requests": labels,

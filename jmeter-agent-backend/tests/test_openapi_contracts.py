@@ -566,3 +566,94 @@ async def test_bundled_reqres_yaml_imports_a_plan(imported):
     paths = [node.text or '' for node in ET.parse(result.jmx_paths[0]).getroot().findall(".//stringProp[@name='HTTPSampler.path']")]
     assert paths
     imported.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_placeholder_size_budget_blocks_huge_min_length_and_array_cardinality(imported):
+    document = spec()
+    document['paths']['/health'] = {'get': {'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/huge-string'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['bio'],
+            'properties': {'bio': {'type': 'string', 'minLength': 10**9}}}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/huge-array'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['tags'],
+            'properties': {'tags': {'type': 'array', 'minItems': 1000, 'items': {'type': 'integer'}}}}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/bounded'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['ratio', 'count', 'items', 'empty', 'note'],
+            'properties': {
+                'ratio': {'type': 'number', 'minimum': 0, 'maximum': 1,
+                          'exclusiveMinimum': True, 'exclusiveMaximum': True},
+                'count': {'type': 'integer', 'minimum': 1.5},
+                'items': {'type': 'array', 'minItems': 2, 'items': {'type': 'integer'}},
+                'empty': {'type': 'array', 'maxItems': 0, 'items': {'type': 'integer'}},
+                'note': {'type': 'string', 'minLength': 10, 'maxLength': 12},
+            }}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/impossible-int'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['n'],
+            'properties': {'n': {'type': 'integer', 'minimum': 0, 'maximum': 1,
+                                 'exclusiveMinimum': True, 'exclusiveMaximum': True}}}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/health' in paths and '/v1/bounded' in paths
+    assert not any(p.endswith(('/huge-string', '/huge-array', '/impossible-int')) for p in paths)
+    assert any('/huge-string' in w and 'budget' in w for w in result.warnings)
+    assert any('/huge-array' in w and 'budget' in w for w in result.warnings)
+    assert any('/impossible-int' in w for w in result.warnings)
+
+    bounded_sampler = next(
+        s for s in root.findall('.//HTTPSamplerProxy')
+        if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/bounded'
+    )
+    body = json.loads(bounded_sampler.find(".//stringProp[@name='Argument.value']").text)
+    assert 0 < body['ratio'] < 1
+    assert body['count'] == 2
+    assert body['items'] == [1, 1]
+    assert body['empty'] == []
+    assert 10 <= len(body['note']) <= 12
+
+
+@pytest.mark.asyncio
+async def test_all_of_preserves_root_properties_and_rejects_unexemplified_credentials(imported):
+    document = spec()
+    document['paths']['/auth-allof'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object',
+            'required': ['password'],
+            'properties': {'password': {'type': 'string', 'format': 'password'}},
+            'allOf': [{'type': 'object', 'properties': {'id': {'type': 'integer'}}}],
+        }}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/safe-allof'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object',
+            'required': ['title'],
+            'properties': {'title': {'type': 'string'}},
+            'allOf': [{'type': 'object', 'properties': {'id': {'type': 'integer'}}}],
+        }}}},
+        'responses': {'200': {'description': 'ok'}}}}
+
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/safe-allof' in paths
+    assert '/v1/auth-allof' not in paths
+    assert any('/auth-allof' in w and 'password' in w and 'not invented' in w for w in result.warnings)
+
+    safe_sampler = next(
+        s for s in root.findall('.//HTTPSamplerProxy')
+        if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/safe-allof'
+    )
+    body = json.loads(safe_sampler.find(".//stringProp[@name='Argument.value']").text)
+    assert body == {'title': 'sample', 'id': 1}
