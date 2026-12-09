@@ -446,11 +446,29 @@ def environment_model_preset() -> Optional[Dict[str, Any]]:
     }
 
 
+def _read_user_model_configs_file() -> tuple[List[Dict[str, Any]], bool]:
+    """Return (configs, readable). Distinguishes an empty/missing file from an unreadable/malformed one."""
+    if not os.path.exists(settings.AI_MODELS_CONFIG_FILE):
+        return [], True
+    try:
+        with open(settings.AI_MODELS_CONFIG_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            logger.warning("Ignoring non-list %s", settings.AI_MODELS_CONFIG_FILE)
+            return [], False
+        return data, True
+    except Exception as error:
+        logger.warning("Ignoring unreadable %s: %s", settings.AI_MODELS_CONFIG_FILE, error)
+        return [], False
+
+
 def get_all_model_configs() -> List[Dict[str, Any]]:
-    """File configs win. An empty file falls back to the environment preset, if complete."""
-    stored = load_user_model_configs()
+    """File configs win. An empty or missing file falls back to the environment preset, if complete."""
+    stored, readable = _read_user_model_configs_file()
     if stored:
         return stored
+    if not readable:
+        return []
     preset = environment_model_preset()
     return [preset] if preset else []
 
@@ -489,9 +507,14 @@ def ensure_sqlite_directory_writable() -> None:
         problem = PermissionError(database)
     if problem is None:
         return
-    uid = os.geteuid() if hasattr(os, 'geteuid') else os.getuid()
+    if hasattr(os, 'geteuid'):
+        actor = f'uid {os.geteuid()}'
+    elif hasattr(os, 'getuid'):
+        actor = f'uid {os.getuid()}'
+    else:
+        actor = 'the current user'
     raise RuntimeError(
-        f'Cannot open SQLite database {database}: {directory} is not writable by uid {uid}. '
+        f'Cannot open SQLite database {database}: {directory} is not writable by {actor}. '
         'The official container runs as non-root user jmeter (uid 10001) and does not switch to root. '
         'A bind-mounted host directory must be writable by that user, for example: '
         'sudo chown -R 10001:10001 <host-directory>. '
