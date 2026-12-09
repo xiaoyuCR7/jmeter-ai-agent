@@ -129,13 +129,22 @@ def _normalized_token_list(attr: str) -> list[str]:
     return [t.strip() for t in getattr(settings, attr, []) if isinstance(t, str) and t.strip()]
 
 
+def _legacy_approval_token() -> str:
+    return (getattr(settings, 'APPROVAL_API_TOKEN', '') or '').strip()
+
+
 def _effective_approval_tokens() -> list[str]:
+    """Tokens that may decide an approval ticket.
+
+    ``APPROVAL_API_TOKENS`` replaces the legacy single value. Setting ``ADMIN_API_TOKENS``
+    does not drop that single value: ``.env.example`` recommends ``APPROVAL_API_TOKEN``
+    for decisions and treats the admin list as a separate optional tier. The legacy value
+    never becomes an admin token once either explicit list is set (see ``_effective_admin_tokens``).
+    """
     explicit_approval = _normalized_token_list('APPROVAL_API_TOKENS')
-    explicit_admin = _normalized_token_list('ADMIN_API_TOKENS')
-    if explicit_approval or explicit_admin:
-        # Legacy single-token fallback is disabled once either split token list is configured.
+    if explicit_approval:
         return explicit_approval
-    legacy = (getattr(settings, 'APPROVAL_API_TOKEN', '') or '').strip()
+    legacy = _legacy_approval_token()
     return [legacy] if legacy else []
 
 
@@ -147,8 +156,28 @@ def _effective_admin_tokens() -> list[str]:
     if explicit_approval:
         # Explicit APPROVAL_API_TOKENS isolates approval from admin routes.
         return []
-    legacy = (getattr(settings, 'APPROVAL_API_TOKEN', '') or '').strip()
+    legacy = _legacy_approval_token()
     return [legacy] if legacy else []
+
+
+def ignored_legacy_approval_reason(scope) -> str | None:
+    """Why a presented legacy approval token cannot authenticate, or None.
+
+    The single ``APPROVAL_API_TOKEN`` is ignored only after ``APPROVAL_API_TOKENS`` is non-empty.
+    Callers that still send the old value otherwise see a generic 401 and cannot tell which
+    variable to fix.
+    """
+    if not _normalized_token_list('APPROVAL_API_TOKENS'):
+        return None
+    legacy = _legacy_approval_token()
+    bearer = _extract_bearer(HTTPConnection(scope))
+    if not legacy or not bearer or not hmac.compare_digest(bearer.encode(), legacy.encode()):
+        return None
+    return (
+        'APPROVAL_API_TOKEN is ignored because APPROVAL_API_TOKENS is set. '
+        'Decide approvals with a bearer token from APPROVAL_API_TOKENS. '
+        'ADMIN_API_TOKENS can also decide approvals; MCP_API_TOKENS cannot.'
+    )
 
 
 def is_authorized(scope) -> bool:

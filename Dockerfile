@@ -53,6 +53,7 @@ WORKDIR /app
 COPY --from=builder /opt/jmeter /opt/jmeter
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=jmeter:jmeter jmeter-agent-backend /app
+COPY --chmod=755 deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # /app itself stays root-owned. The non-root jmeter user must still be able to
 # create the rotating log and the model-config temp file (.ai_models_*).
@@ -65,6 +66,10 @@ VOLUME ["/app/data", "/app/reports", "/app/test_plans", "/app/test_data", "/app/
 USER jmeter
 
 EXPOSE 8000
+
+# Stay uid 10001. The entrypoint only checks that volume directories are writable
+# and exits with a chown hint; it does not switch to root.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3)" || exit 1

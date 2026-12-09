@@ -20,6 +20,16 @@ services:
       APPROVAL_API_TOKEN: ${APPROVAL_API_TOKEN:-}
       APPROVAL_API_TOKENS: ${APPROVAL_API_TOKENS:-[]}
       ADMIN_API_TOKENS: ${ADMIN_API_TOKENS:-[]}
+      # Optional server model. Used only when /app/data/ai_models_config.json is empty.
+      # AI_MODEL_API_KEY is the secret; the process references it as env:AI_MODEL_API_KEY and does not write it to the volume.
+      # If you set AI_MODEL_API_KEY_ENV to another variable name, also supply that variable to the container (e.g. via .env.bench or an explicit environment entry).
+      AI_MODEL_ID: ${AI_MODEL_ID:-}
+      AI_MODEL_NAME: ${AI_MODEL_NAME:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_MODEL_API_BASE: ${AI_MODEL_API_BASE:-}
+      AI_MODEL_API_KEY: ${AI_MODEL_API_KEY:-}
+      AI_MODEL_API_KEY_ENV: ${AI_MODEL_API_KEY_ENV:-}
+      AI_MODEL_ADAPTER: ${AI_MODEL_ADAPTER:-openai_compatible}
       # Include container service name "jmeter-agent" so evidence-console reverse proxy passes TrustedHostMiddleware.
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-["localhost","127.0.0.1","jmeter-agent"]}
       # Allow the optional local evidence-console origin for POST /api/v1/approvals/{id}/decide while keeping OriginGuardMiddleware active.
@@ -40,6 +50,9 @@ services:
       BENCH_MCP_TOKEN:
       BENCH_USE_ENV_PROXY:
     volumes:
+      # Named volumes inherit the image owner (uid 10001). A bind mount must be writable by that uid:
+      # sudo chown -R 10001:10001 <host-directory>
+      # The container stays non-root and exits with that hint when the directory is not writable.
       - jmeter_data:/app/data
       - jmeter_reports:/app/reports
       - jmeter_test_plans:/app/test_plans

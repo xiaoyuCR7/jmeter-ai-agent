@@ -20,7 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api import routes, shared
 from app.api.mcp_routes import init_mcp_server
 from app.core import local_access
-from app.core.config import settings, validate_deployment_security
+from app.core.config import ensure_sqlite_directory_writable, settings, validate_deployment_security
 from app.core.errors import ServiceError
 from app.core.logging_setup import configure_logging
 from app.core.text import RequestLanguageMiddleware
@@ -49,6 +49,7 @@ async def _stop_monitoring():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_deployment_security()
+    ensure_sqlite_directory_writable()
     configure_logging()
     if settings.DEPLOY_MODE == 'local':
         # On the console only: this link is a credential and must stay out of log files.

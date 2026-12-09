@@ -466,12 +466,15 @@ async def test_legacy_approval_token_disabled_on_split_and_approval_token_blocke
 
     transport = httpx.ASGITransport(app=fastapi_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-        # Legacy APPROVAL_API_TOKEN is rejected (401) once split lists are configured
+        # Legacy APPROVAL_API_TOKEN is rejected (401) once APPROVAL_API_TOKENS is set,
+        # and the body names the variable to use instead of a generic bearer failure.
         r_legacy = await client.get(
             "/api/v1/approvals",
             headers={"Authorization": "Bearer legacy-old-tok"},
         )
         assert r_legacy.status_code == 401
+        assert r_legacy.json()["code"] == "legacy_approval_token_ignored"
+        assert "APPROVAL_API_TOKENS" in r_legacy.json()["detail"]
 
         # Approval-only token is blocked (403) from executing MCP tools on /api/v1/mcp
         r_mcp = await client.post(
@@ -480,6 +483,115 @@ async def test_legacy_approval_token_disabled_on_split_and_approval_token_blocke
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         )
         assert r_mcp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_legacy_approval_token_decides_when_only_admin_list_is_set(monkeypatch, caplog):
+    """ADMIN_API_TOKENS must not silently drop the single approval token .env.example recommends.
+
+    The legacy value stays approval-only: it cannot call admin routes, and MCP tokens still cannot decide.
+    """
+    await init_db()
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "MCP_API_TOKENS", ["mcp-only-tok"])
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "legacy-approval-tok")
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKENS", [])
+    monkeypatch.setattr(settings, "ADMIN_API_TOKENS", ["admin-only-tok"])
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", ["localhost", "127.0.0.1"])
+    with caplog.at_level("WARNING"):
+        validate_deployment_security()
+    assert not any("APPROVAL_API_TOKEN is ignored" in rec.message for rec in caplog.records)
+
+    ticket_id = await confirmations._create_ticket(
+        tool_name="update_project_env",
+        arguments={"project_id": "default"},
+        details=None,
+        reason="admin list must not drop legacy approval",
+        ttl_seconds=3600,
+    )
+    try:
+        transport = httpx.ASGITransport(app=fastapi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            decided = await client.post(
+                f"/api/v1/approvals/{ticket_id}/decide",
+                headers={"Authorization": "Bearer legacy-approval-tok"},
+                json={"approved": False, "decided_by": "reviewer"},
+            )
+            assert decided.status_code == 200, decided.text
+
+            mcp_decide = await client.post(
+                "/api/v1/approvals/some-other-ticket/decide",
+                headers={"Authorization": "Bearer mcp-only-tok"},
+                json={"approved": True},
+            )
+            assert mcp_decide.status_code == 403
+            assert mcp_decide.json()["code"] == "privileged_token_required"
+
+            legacy_admin = await client.post(
+                "/api/v1/projects",
+                headers={"Authorization": "Bearer legacy-approval-tok"},
+                json={"name": "Legacy Must Not Create"},
+            )
+            assert legacy_admin.status_code == 403
+
+            model_denied = await client.post(
+                "/api/v1/ai/model-configs",
+                headers={"Authorization": "Bearer mcp-only-tok"},
+                json={"id": "qwen", "name": "Qwen", "model": "qwen-plus"},
+            )
+            assert model_denied.status_code == 403
+            body = model_denied.json()
+            assert body["code"] == "privileged_token_required"
+            assert "ADMIN_API_TOKENS" in body["detail"]
+            assert "AI_MODEL_ID" in body["detail"]
+
+            analysis_denied = await client.post(
+                "/api/v1/executions/exec-1/analysis",
+                headers={"Authorization": "Bearer mcp-only-tok"},
+            )
+            assert analysis_denied.status_code == 403
+            assert "ADMIN_API_TOKENS" in analysis_denied.json()["detail"]
+    finally:
+        try:
+            await confirmations.decide_ticket(ticket_id, approved=False, decided_by="cleanup")
+        except Exception:
+            pass
+
+
+def test_legacy_approval_overlapping_mcp_is_rejected_when_admin_list_is_set(monkeypatch):
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "MCP_API_TOKENS", ["shared-tok"])
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "shared-tok")
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKENS", [])
+    monkeypatch.setattr(settings, "ADMIN_API_TOKENS", ["admin-only-tok"])
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", ["localhost"])
+    with pytest.raises(RuntimeError, match="must not overlap"):
+        validate_deployment_security()
+
+
+def test_same_legacy_value_in_approval_list_is_not_reported_as_ignored(monkeypatch, caplog):
+    """scripts/init_env.py writes one approval secret to both variables."""
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "MCP_API_TOKENS", ["mcp-only-tok"])
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "same-approval-tok")
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKENS", ["same-approval-tok"])
+    monkeypatch.setattr(settings, "ADMIN_API_TOKENS", ["admin-split-tok"])
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", ["localhost"])
+    with caplog.at_level("WARNING"):
+        validate_deployment_security()
+    assert not any("APPROVAL_API_TOKEN is ignored" in rec.message for rec in caplog.records)
+
+
+def test_ignored_legacy_approval_token_warns_at_startup(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "DEPLOY_MODE", "headless")
+    monkeypatch.setattr(settings, "MCP_API_TOKENS", ["mcp-only-tok"])
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKEN", "legacy-old-tok")
+    monkeypatch.setattr(settings, "APPROVAL_API_TOKENS", ["appr-split-tok"])
+    monkeypatch.setattr(settings, "ADMIN_API_TOKENS", ["admin-split-tok"])
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", ["localhost"])
+    with caplog.at_level("WARNING"):
+        validate_deployment_security()
+    assert any("APPROVAL_API_TOKEN is ignored because APPROVAL_API_TOKENS is set" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio

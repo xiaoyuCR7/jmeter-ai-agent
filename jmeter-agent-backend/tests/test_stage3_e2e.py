@@ -414,7 +414,7 @@ async def test_stage3_full_chain_mcp_llm_goal_pr_comment_and_benchmark_cli(tmp_p
             },
         )
         is_err, verify_bad_data = _parse_mcp_tool_response(verify_bad_resp)
-        assert verify_bad_data["valid"] is False and len(verify_bad_data.get("mismatches") or []) >= 1
+        assert not is_err and verify_bad_data["valid"] is False and len(verify_bad_data.get("mismatches") or []) >= 1
 
         # ── Step 3: Read-only GoalRuntime watch_goal → WatchdogAgent + signed goal.alert ──
         # Attach deterministic streaming SLA requirements so WatchdogAgent fails the gate on TTFT / interruption

@@ -147,6 +147,125 @@ def test_headless_image_makes_logs_and_model_config_writable():
     assert 'AI_MODELS_CONFIG_FILE="/app/data/ai_models_config.json"' in dockerfile
     assert '/app/logs' in dockerfile
     assert 'chown -R jmeter:jmeter' in dockerfile
+    assert 'USER jmeter' in dockerfile
+    assert 'ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]' in dockerfile
+    script = (Path(__file__).resolve().parents[2] / 'deploy' / 'docker-entrypoint.sh').read_text(encoding='utf-8')
+    assert 'uid 10001' in script and 'chown -R 10001:10001' in script
+    assert 'does not switch to root' in script
+
+
+def test_environment_model_preset_is_used_only_when_the_file_is_empty(tmp_path, monkeypatch):
+    from app.core import config
+    secret = 'preset-secret-value'
+    monkeypatch.setattr(settings, 'AI_MODELS_CONFIG_FILE', str(tmp_path / 'ai_models_config.json'))
+    monkeypatch.setattr(settings, 'AI_MODEL_ID', 'qwen')
+    monkeypatch.setattr(settings, 'AI_MODEL_NAME', 'Qwen')
+    monkeypatch.setattr(settings, 'AI_MODEL', 'qwen-plus')
+    monkeypatch.setattr(settings, 'AI_MODEL_API_BASE', 'https://models.example/v1')
+    monkeypatch.setattr(settings, 'AI_MODEL_API_KEY', secret)
+    monkeypatch.setattr(settings, 'AI_MODEL_API_KEY_ENV', '')
+    monkeypatch.setattr(settings, 'AI_MODEL_ADAPTER', 'openai_compatible')
+    monkeypatch.setenv('AI_MODEL_API_KEY', secret)
+
+    preset = config.get_all_model_configs()
+    assert preset[0]['id'] == 'qwen'
+    assert preset[0]['api_key'] == 'env:AI_MODEL_API_KEY'
+    assert secret not in str(preset)
+    assert config.resolve_api_key(preset[0]['api_key']) == secret
+    assert not (tmp_path / 'ai_models_config.json').exists()
+
+    # A key loaded into settings but not yet exported still resolves, and still is not stored.
+    monkeypatch.delenv('AI_MODEL_API_KEY')
+    assert config.resolve_api_key('env:AI_MODEL_API_KEY') == ''
+    restored = config.get_all_model_configs()
+    assert restored[0]['api_key'] == 'env:AI_MODEL_API_KEY'
+    assert secret not in str(restored)
+    assert config.resolve_api_key(restored[0]['api_key']) == secret
+
+    # A malformed/unreadable config file must not silently fall back to the environment preset.
+    (tmp_path / 'ai_models_config.json').write_text('{not-json', encoding='utf-8')
+    assert config.get_all_model_configs() == []
+
+    config.save_user_model_configs([{'id': 'file-model', 'name': 'File', 'model': 'other', 'api_key': 'env:OTHER', 'enabled': True}])
+    assert config.get_all_model_configs()[0]['id'] == 'file-model'
+
+
+def test_incomplete_model_preset_names_variables_and_not_the_key(monkeypatch, caplog):
+    from app.core.config import model_preset_problem, validate_deployment_security
+    monkeypatch.setattr(settings, 'DEPLOY_MODE', 'local')
+    monkeypatch.setattr(settings, 'HOST', '127.0.0.1')
+    monkeypatch.setattr(settings, 'AI_MODEL_ID', 'qwen')
+    monkeypatch.setattr(settings, 'AI_MODEL', '')
+    monkeypatch.setattr(settings, 'AI_MODEL_API_KEY', 'do-not-log-this-key')
+    monkeypatch.setattr(settings, 'AI_MODEL_API_KEY_ENV', '')
+    monkeypatch.setenv('AI_MODEL_API_KEY', 'do-not-log-this-key')
+    problem = model_preset_problem()
+    assert 'AI_MODEL' in problem
+    assert 'do-not-log-this-key' not in problem
+    with caplog.at_level('WARNING'):
+        validate_deployment_security()
+    assert any('AI model preset is incomplete' in rec.message for rec in caplog.records)
+    assert all('do-not-log-this-key' not in rec.message for rec in caplog.records)
+
+
+def test_sqlite_directory_must_be_writable_before_startup(tmp_path, monkeypatch):
+    from app.core.config import ensure_sqlite_directory_writable
+    memory = 'sqlite+aiosqlite:///:memory:'
+    monkeypatch.setattr(settings, 'DATABASE_URL', memory)
+    ensure_sqlite_directory_writable()
+
+    database = tmp_path / 'data' / 'jmeter_agent.db'
+    monkeypatch.setattr(settings, 'DATABASE_URL', 'sqlite+aiosqlite:///' + database.as_posix())
+    ensure_sqlite_directory_writable()
+    assert database.parent.is_dir()
+
+    monkeypatch.setattr(os, 'access', lambda path, mode: False)
+    with pytest.raises(RuntimeError, match='uid 10001') as raised:
+        ensure_sqlite_directory_writable()
+    message = str(raised.value)
+    assert 'chown -R 10001:10001' in message
+    assert 'does not switch to root' in message
+    assert 'unable to open database file' not in message
+
+    # Windows-safe fallback when neither os.geteuid nor os.getuid exists.
+    monkeypatch.delattr(os, 'geteuid', raising=False)
+    monkeypatch.delattr(os, 'getuid', raising=False)
+    with pytest.raises(RuntimeError, match='the current user') as win_raised:
+        ensure_sqlite_directory_writable()
+    assert 'uid 10001' in str(win_raised.value)
+    assert 'chown -R 10001:10001' in str(win_raised.value)
+
+
+@pytest.mark.asyncio
+async def test_adding_first_stored_model_evicts_cached_preset_adapter(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.api.model_routes import add_model_config
+    from app.models.schemas import AIModelConfig
+    from app.services.ai.adapters.factory import AIAdapterFactory
+
+    monkeypatch.setattr(settings, 'AI_MODELS_CONFIG_FILE', str(tmp_path / 'ai_models_config.json'))
+    monkeypatch.setattr(settings, 'AI_MODEL_ID', 'preset-model')
+    monkeypatch.setattr(settings, 'AI_MODEL', 'qwen-plus')
+    monkeypatch.setattr(settings, 'AI_MODEL_API_KEY', 'preset-key')
+    monkeypatch.setattr(settings, 'AI_MODEL_API_KEY_ENV', '')
+    monkeypatch.setattr(settings, 'AI_MODEL_ADAPTER', 'openai_compatible')
+    monkeypatch.setenv('AI_MODEL_API_KEY', 'preset-key')
+
+    fake_preset = AsyncMock()
+    fake_preset._closed = True
+    monkeypatch.setitem(AIAdapterFactory._adapters, 'preset-model', fake_preset)
+    try:
+        await add_model_config(AIModelConfig(
+            id='stored-model',
+            name='Stored',
+            model='gpt-4o-mini',
+            api_key='env:STORED_KEY',
+            context_window=128000,
+        ))
+        assert 'preset-model' not in AIAdapterFactory._adapters
+        fake_preset.retire.assert_awaited_once()
+    finally:
+        await AIAdapterFactory.invalidate()
 
 
 def test_a_jmeter_left_running_is_stopped_only_if_it_is_the_recorded_process(tmp_path):

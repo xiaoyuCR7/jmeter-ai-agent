@@ -247,7 +247,7 @@ def load_check(content: str) -> dict:
     ``checked`` is False where JMeter is not installed locally, as in container mode:
     that is not a failure of the plan.
     """
-    from app.services.jmeter.executor import get_executor
+    from app.services.jmeter.executor import JMeterExecutor, get_executor
     try:
         command = get_executor().jmeter_path
     except (OSError, ValueError) as error:
@@ -260,6 +260,7 @@ def load_check(content: str) -> dict:
             done = subprocess.run([command, '-n', '-t', plan, '-l', os.path.join(folder, 'out.jtl'), '-j', log],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
                                   timeout=LOAD_CHECK_TIMEOUT_SECONDS,
+                                  env=JMeterExecutor._process_environment(),
                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except (OSError, subprocess.SubprocessError) as error:
             return {'checked': False, 'ok': None, 'error': type(error).__name__}

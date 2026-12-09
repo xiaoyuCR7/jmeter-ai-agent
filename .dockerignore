@@ -5,7 +5,8 @@
 **/.env.*
 **/.local_access_token
 **/policy.yaml
-deploy
+deploy/*
+!deploy/docker-entrypoint.sh
 **/ai_models_config.json
 **/paths_config.json
 jmeter-agent-frontend
