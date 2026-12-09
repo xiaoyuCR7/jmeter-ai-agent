@@ -2,6 +2,15 @@
 import hashlib
 import json
 
+_VOLATILE_SNAPSHOT_KEYS = frozenset({
+    'git',
+    'git_context',
+    'git_sha',
+    'callback',
+    'callback_url',
+    'purpose',
+})
+
 
 def execution_scope(execution_id: str) -> str:
     from app.services.storage import store
@@ -10,9 +19,10 @@ def execution_scope(execution_id: str) -> str:
 
 
 def snapshot_scope(snapshot) -> str:
-    if not snapshot or not snapshot.get('project_id') or not snapshot.get('environment_fingerprint'):
+    if not snapshot or not isinstance(snapshot, dict) or not snapshot.get('project_id') or not snapshot.get('environment_fingerprint'):
         return ''  # Legacy records remain unscoped; do not guess their ownership.
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    stable = {k: v for k, v in snapshot.items() if k not in _VOLATILE_SNAPSHOT_KEYS}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 async def load_execution_scope(execution_id: str) -> str:

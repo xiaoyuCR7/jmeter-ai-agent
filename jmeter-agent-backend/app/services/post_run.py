@@ -255,6 +255,8 @@ async def record_facts(execution: TestExecutionInfo):
 
 async def record_hypotheses(execution: TestExecutionInfo, fact):
     """Report explanations join the ledger as untested, so a later run can settle them."""
+    if not getattr(execution, 'ai_analysis', None):
+        return
     from app.models.schemas import Hypothesis, HypothesisCategory, HypothesisStatus
     from app.services.ai.memory import hypothesis_ledger, prediction
     from app.services.ai.memory.hypothesis_ledger import REF_LENGTH, HypothesisUpdateConflict

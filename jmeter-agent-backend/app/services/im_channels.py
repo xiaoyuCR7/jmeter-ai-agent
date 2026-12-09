@@ -93,6 +93,45 @@ def _fmt_num(val: Any, unit: str = "") -> str:
     return f"{rendered}{unit}"
 
 
+def _format_finding(finding: Any, *, limit: int = 160) -> str:
+    """Format a structured Watchdog regression finding dict without raw Python repr."""
+    if not isinstance(finding, dict):
+        return sanitize_im_text(finding, limit=limit)
+    kind = str(finding.get("kind") or "").strip().lower()
+    metric = sanitize_im_text(finding.get("metric") or "", limit=40)
+    if kind == "requirement_failure":
+        req_id = sanitize_im_text(finding.get("requirement_id") or "", limit=32)
+        txn = sanitize_im_text(finding.get("transaction") or "", limit=40)
+        op = sanitize_im_text(finding.get("operator") or "", limit=8)
+        actual = _fmt_num(finding.get("actual")) if isinstance(finding.get("actual"), (int, float)) else sanitize_im_text(finding.get("actual"), limit=24)
+        expected = _fmt_num(finding.get("expected")) if isinstance(finding.get("expected"), (int, float)) else sanitize_im_text(finding.get("expected"), limit=24)
+        scope = f"[{txn}] " if txn else ""
+        prefix = f"Req {req_id} " if req_id else "Req "
+        return sanitize_im_text(f"{prefix}{scope}{metric} actual={actual} vs {op} {expected}", limit=limit)
+    if kind in ("baseline_overall_regression", "baseline_transaction_regression"):
+        label = sanitize_im_text(finding.get("label") or "", limit=40)
+        base_val = _fmt_num(finding.get("baseline")) if isinstance(finding.get("baseline"), (int, float)) else sanitize_im_text(finding.get("baseline"), limit=24)
+        tgt_val = _fmt_num(finding.get("target")) if isinstance(finding.get("target"), (int, float)) else sanitize_im_text(finding.get("target"), limit=24)
+        delta_pct = finding.get("delta_pct")
+        delta_str = f" ({delta_pct:+.1f}%)" if isinstance(delta_pct, (int, float)) and not isinstance(delta_pct, bool) else ""
+        scope = f"[{label}] " if label else ""
+        return sanitize_im_text(f"Baseline {scope}{metric}: {base_val} -> {tgt_val}{delta_str}", limit=limit)
+    # Generic structured dict fallback: compact key=value pairs instead of raw dict repr.
+    parts: list[str] = []
+    for key in ("kind", "metric", "label", "transaction", "actual", "expected", "baseline", "target", "delta_pct", "message", "detail"):
+        val = finding.get(key)
+        if val is None or val == "" or val == []:
+            continue
+        rendered = _fmt_num(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else sanitize_im_text(val, limit=48)
+        parts.append(f"{key}={rendered}")
+    if parts:
+        return sanitize_im_text(", ".join(parts), limit=limit)
+    return sanitize_im_text(
+        ", ".join(f"{k}={sanitize_im_text(v, limit=32)}" for k, v in list(finding.items())[:5] if v is not None),
+        limit=limit,
+    )
+
+
 def compute_feishu_signature(timestamp: str, secret: str) -> str:
     """Official Feishu/Lark custom bot HMAC-SHA256 signature.
 
@@ -332,7 +371,7 @@ class SlackWebhookAdapter:
         if event == "goal.alert":
             narrative = sanitize_im_text(payload.get("narrative") or "", limit=280)
             findings = payload.get("regression_findings") if isinstance(payload.get("regression_findings"), list) else []
-            finding_lines = [f"• {sanitize_im_text(f, limit=140)}" for f in findings[:3] if f]
+            finding_lines = [f"• {_format_finding(f, limit=160)}" for f in findings[:3] if f]
             alert_parts: list[str] = []
             if narrative:
                 alert_parts.append(f"*Watchdog Summary:* {narrative}")
@@ -437,7 +476,7 @@ class FeishuWebhookAdapter:
         if event == "goal.alert":
             narrative = sanitize_im_text(payload.get("narrative") or "", limit=280)
             findings = payload.get("regression_findings") if isinstance(payload.get("regression_findings"), list) else []
-            finding_lines = [f"- {sanitize_im_text(f, limit=140)}" for f in findings[:3] if f]
+            finding_lines = [f"- {_format_finding(f, limit=160)}" for f in findings[:3] if f]
             parts: list[str] = []
             if narrative:
                 parts.append(f"**Watchdog 摘要**: {narrative}")

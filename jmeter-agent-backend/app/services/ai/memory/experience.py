@@ -70,6 +70,7 @@ class LessonStore:
         self._lock = threading.Lock()
         self._ready = False
         self._fts_enabled = False
+        self._fts_tokenizer = 'trigram'
         self._adopt = db_path is None  # Only the app's own database takes over the old LanceDB lessons.
 
     @contextmanager
@@ -102,14 +103,32 @@ class LessonStore:
                 db.execute(f"INSERT OR IGNORE INTO lessons ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
                            _row(lesson))
         try:
-            db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
-                lesson_id UNINDEXED,
-                project_id UNINDEXED,
-                title,
-                content,
-                keywords,
-                tokenize='unicode61'
-            )""")
+            # Migrate legacy unicode61 FTS5 table to trigram for CJK substring recall.
+            fts_meta = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='lessons_fts'"
+            ).fetchone()
+            if fts_meta and fts_meta[0] and 'trigram' not in str(fts_meta[0]).lower():
+                db.execute('DROP TABLE IF EXISTS lessons_fts')
+            try:
+                db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+                    lesson_id UNINDEXED,
+                    project_id UNINDEXED,
+                    title,
+                    content,
+                    keywords,
+                    tokenize='trigram'
+                )""")
+                self._fts_tokenizer = 'trigram'
+            except sqlite3.OperationalError:
+                db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+                    lesson_id UNINDEXED,
+                    project_id UNINDEXED,
+                    title,
+                    content,
+                    keywords,
+                    tokenize='unicode61'
+                )""")
+                self._fts_tokenizer = 'unicode61'
             self._fts_enabled = True
             # Backfill any existing rows missing from FTS5
             existing_ids = {row[0] for row in db.execute('SELECT lesson_id FROM lessons_fts').fetchall()}
@@ -174,44 +193,59 @@ class LessonStore:
             rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE module = ?", (project_id,)).fetchall()
         return [_lesson(row) for row in rows]
 
+    def project_ids(self) -> list[str]:
+        with self._db() as db:
+            rows = db.execute("SELECT DISTINCT module FROM lessons WHERE module != '' ORDER BY module").fetchall()
+        return [str(row[0]) for row in rows if row and row[0]]
+
     def fts_scores(self, project_id: str, query: str, limit: int = 50) -> dict[str, float]:
-        """Return {lesson_id: relevance_score} (> 0) using SQLite FTS5 BM25 (or substring fallback)."""
+        """Return {lesson_id: relevance_score} (> 0) using SQLite FTS5 BM25 + short-term substring merge."""
         q = (query or '').strip()
         if not q:
             return {}
+        raw_terms = [t.strip() for t in _FTS_TOKEN_RE.findall(q) if t.strip()]
+        if not raw_terms:
+            return {}
+        has_short_term = any(len(t) < 3 for t in raw_terms)
+        scores: dict[str, float] = {}
         with self._db() as db:
             if self._fts_enabled:
-                fts_q = _build_fts_query(q)
-                if not fts_q:
-                    return {}
-                try:
-                    rows = db.execute(
-                        'SELECT lesson_id, bm25(lessons_fts) AS rank '
-                        'FROM lessons_fts WHERE lessons_fts MATCH ? AND project_id = ? '
-                        'ORDER BY rank LIMIT ?',
-                        (fts_q, project_id, limit),
-                    ).fetchall()
-                    # SQLite bm25() is lower (more negative) for better matches; convert to positive score.
-                    scores: dict[str, float] = {}
-                    for lid, raw_bm25 in rows:
-                        val = float(raw_bm25) if raw_bm25 is not None else 0.0
-                        scores[lid] = max(0.2, 2.0 / (1.0 + math.exp(val)))
-                    return scores
-                except sqlite3.OperationalError:
-                    pass
-            # Substring fallback when FTS5 is unavailable or query has no indexable tokens
-            terms = [t.lower() for t in _FTS_TOKEN_RE.findall(q) if t.strip()]
-            if not terms:
-                return {}
-            rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE module = ?", (project_id,)).fetchall()
-            out: dict[str, float] = {}
-            for r in rows:
-                doc = _lesson(r)
-                haystack = f"{doc.title} {doc.content} {' '.join(doc.keywords)}".lower()
-                hits = sum(1 for t in terms if t in haystack)
-                if hits:
-                    out[doc.id] = float(hits) / len(terms)
-            return out
+                fts_terms = (
+                    [t for t in raw_terms if len(t) >= 3]
+                    if self._fts_tokenizer == 'trigram'
+                    else raw_terms
+                )
+                fts_q = _build_fts_query(' '.join(fts_terms)) if fts_terms else ''
+                if fts_q:
+                    try:
+                        rows = db.execute(
+                            'SELECT lesson_id, bm25(lessons_fts) AS rank '
+                            'FROM lessons_fts WHERE lessons_fts MATCH ? AND project_id = ? '
+                            'ORDER BY rank LIMIT ?',
+                            (fts_q, project_id, limit),
+                        ).fetchall()
+                        # SQLite bm25() is lower (more negative) for better matches; convert to positive score.
+                        for lid, raw_bm25 in rows:
+                            val = float(raw_bm25) if raw_bm25 is not None else 0.0
+                            scores[lid] = max(0.2, 2.0 / (1.0 + math.exp(val)))
+                    except sqlite3.OperationalError:
+                        pass
+            # Merge substring fallback when FTS5 is unavailable, returns empty, or query has <3-char terms.
+            if not scores or has_short_term:
+                lower_terms = [t.lower() for t in raw_terms]
+                rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE module = ?", (project_id,)).fetchall()
+                for r in rows:
+                    doc = _lesson(r)
+                    haystack = f"{doc.title} {doc.content} {' '.join(doc.keywords)}".lower()
+                    hits = sum(1 for t in lower_terms if t in haystack)
+                    if hits:
+                        sub_score = float(hits) / len(lower_terms)
+                        if sub_score > scores.get(doc.id, 0.0):
+                            scores[doc.id] = sub_score
+            if len(scores) > limit:
+                top_items = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+                return dict(top_items)
+            return scores
 
 
 def _row(lesson: Lesson) -> tuple:
@@ -344,6 +378,10 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
                  metadata={'status': 'active', 'cited_count': 0, 'created_by': 'user', 'reviewed_at': now})
     lesson_store.add(doc)
     return lesson_store.get(doc_id)
+
+
+def project_ids() -> list[str]:
+    return lesson_store.project_ids()
 
 
 def for_project(project_id: str, *, include_retired: bool = False, limit: int = 200) -> list[Lesson]:

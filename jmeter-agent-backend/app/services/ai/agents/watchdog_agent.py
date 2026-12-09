@@ -97,7 +97,7 @@ def build_watchdog_tools(execution=None, *, extra_tools: Optional[list[Tool]] = 
 
 def _extract_summary_metrics(summary) -> dict[str, Any]:
     percentiles = getattr(summary, 'percentiles', None) or {}
-    return {
+    out: dict[str, Any] = {
         'total_requests': summary.total_requests,
         'avg_response_time': summary.avg_response_time,
         'p50_response_time': percentiles.get('p50'),
@@ -108,6 +108,22 @@ def _extract_summary_metrics(summary) -> dict[str, Any]:
         'error_rate': summary.error_rate,
         'throughput': summary.throughput,
     }
+    sm = getattr(summary, 'streaming_metrics', None)
+    if sm is not None:
+        sm_dict = sm.model_dump() if hasattr(sm, 'model_dump') else (dict(sm) if isinstance(sm, dict) else {})
+        ttft_pct = sm_dict.get('ttft_percentiles') if isinstance(sm_dict.get('ttft_percentiles'), dict) else {}
+        ttft_p95 = sm_dict.get('ttft_p95_ms')
+        if ttft_p95 is None:
+            ttft_p95 = ttft_pct.get('p95')
+        if ttft_p95 is not None:
+            out['ttft_p95_ms'] = ttft_p95
+        if sm_dict.get('tpot_avg_ms') is not None:
+            out['tpot_avg_ms'] = sm_dict['tpot_avg_ms']
+        if sm_dict.get('tokens_per_sec') is not None:
+            out['tokens_per_sec'] = sm_dict['tokens_per_sec']
+        if sm_dict.get('stream_interruption_rate') is not None:
+            out['stream_interruption_rate'] = sm_dict['stream_interruption_rate']
+    return out
 
 
 def _compute_gate(ev: evidence_service.ExecutionEvidence) -> tuple[str, list[str]]:

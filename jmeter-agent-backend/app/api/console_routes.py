@@ -170,13 +170,24 @@ def _serialize_fact_sheet(fact: Any) -> Optional[dict[str, Any]]:
             "stream_interruption_rate": sm.stream_interruption_rate,
             "protocol_errors": dict(sm.protocol_errors or {}),
         }
+    failed_requests = getattr(fact, "failed_requests", None)
+    if failed_requests is None:
+        raw_sum = getattr(fact, "raw_summary", None)
+        if raw_sum is not None:
+            failed_requests = getattr(raw_sum, "error_count", None)
+        if failed_requests is None and fact.total_requests is not None and fact.error_rate is not None:
+            failed_requests = round(fact.total_requests * fact.error_rate / 100.0)
+        if failed_requests is None and getattr(fact, "error_details", None):
+            failed_requests = sum(int(getattr(d, "count", 0) or 0) for d in fact.error_details)
+    computed_iso = _iso(getattr(fact, "computed_at", None) or getattr(fact, "created_at", None))
     return {
         "execution_id": fact.execution_id,
         "module": _sanitize_text(fact.module, limit=80),
         "version": _sanitize_text(fact.version, limit=60) or None,
         "test_type": fact.test_type,
         "total_requests": fact.total_requests,
-        "failed_requests": getattr(fact, "failed_requests", None),
+        "error_count": failed_requests,
+        "failed_requests": failed_requests,
         "error_rate": fact.error_rate,
         "avg_response_time": fact.avg_response_time,
         "min_response_time": fact.min_response_time,
@@ -184,7 +195,8 @@ def _serialize_fact_sheet(fact: Any) -> Optional[dict[str, Any]]:
         "throughput": fact.throughput,
         "percentiles": dict(fact.percentiles or {}),
         "streaming_metrics": streaming_out,
-        "created_at": _iso(getattr(fact, "created_at", None)),
+        "computed_at": computed_iso,
+        "created_at": computed_iso,
     }
 
 
@@ -234,10 +246,12 @@ async def _load_console_experiences(
                     limit=limit,
                 )
             return [_serialize_experience(d) for d in docs]
-        # No project filter: aggregate across known projects (read-only)
+        # No project filter: aggregate across all known & persisted experience projects (read-only)
         all_docs = []
         clean_query = (query or "").strip()
-        for pid in list(store.projects.keys()):
+        persisted_pids = await asyncio.to_thread(experience_store.project_ids)
+        project_ids_all = sorted(set(store.projects.keys()) | set(persisted_pids))
+        for pid in project_ids_all:
             if clean_query:
                 docs = await asyncio.to_thread(
                     experience_store.search,
@@ -266,18 +280,9 @@ async def _load_recent_hypotheses(project_id: Optional[str], limit: int) -> list
     try:
         if project_id:
             items = await hypothesis_ledger.list_for_project(project_id, limit=limit)
-            return [_serialize_hypothesis(h) for h in items]
-        await hypothesis_ledger._ensure_table()
-        db = await hypothesis_ledger._get_db()
-        cursor = await db.execute(
-            "SELECT hypothesis_id, source_execution_id, module, version, test_type, category, "
-            "statement, confidence, status, supporting_facts, testable_prediction, falsification_design, "
-            "verified_by_execution_id, refuted_by_execution_id, verification_notes, created_at, updated_at, "
-            "project_id, prediction_json FROM hypotheses ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
-        )
-        rows = await cursor.fetchall()
-        return [_serialize_hypothesis(hypothesis_ledger._row_to_hypothesis(r)) for r in rows]
+        else:
+            items = await hypothesis_ledger.list_recent(limit=limit)
+        return [_serialize_hypothesis(h) for h in items]
     except Exception as exc:
         logger.warning("Console overview could not load recent hypotheses: %s", exc)
         return []
@@ -285,19 +290,8 @@ async def _load_recent_hypotheses(project_id: Optional[str], limit: int) -> list
 
 async def _load_execution_hypotheses(execution_id: str) -> list[dict[str, Any]]:
     try:
-        await hypothesis_ledger._ensure_table()
-        db = await hypothesis_ledger._get_db()
-        cursor = await db.execute(
-            "SELECT hypothesis_id, source_execution_id, module, version, test_type, category, "
-            "statement, confidence, status, supporting_facts, testable_prediction, falsification_design, "
-            "verified_by_execution_id, refuted_by_execution_id, verification_notes, created_at, updated_at, "
-            "project_id, prediction_json FROM hypotheses "
-            "WHERE source_execution_id = ? OR verified_by_execution_id = ? OR refuted_by_execution_id = ? "
-            "ORDER BY updated_at DESC LIMIT 30",
-            (execution_id, execution_id, execution_id),
-        )
-        rows = await cursor.fetchall()
-        return [_serialize_hypothesis(hypothesis_ledger._row_to_hypothesis(r)) for r in rows]
+        items = await hypothesis_ledger.list_for_execution(execution_id, limit=30)
+        return [_serialize_hypothesis(h) for h in items]
     except Exception as exc:
         logger.warning("Console execution detail could not load hypotheses for %s: %s", execution_id, exc)
         return []
@@ -404,7 +398,7 @@ async def get_console_overview(
 
     goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
     hypotheses = await _load_recent_hypotheses(clean_project, limit=limit)
-    experiences = await _load_console_experiences(clean_project, include_retired=False, limit=limit)
+    experiences = await _load_console_experiences(clean_project, include_retired=False, limit=max(limit, 30))
 
     return {
         "service": {
