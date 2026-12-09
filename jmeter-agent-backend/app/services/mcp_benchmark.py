@@ -268,7 +268,7 @@ async def _read_bounded_mcp_sse(
 
     def _consume_line(raw_line: str) -> Optional[dict[str, Any]]:
         if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
-            raise ValueError("MCP SSE line exceeded maximum allowed size")
+            raise _MCPResponseSizeLimitError("MCP SSE line exceeded maximum allowed size")
         # Per SSE specification, only a truly empty line dispatches the event (whitespace-only lines do not).
         if raw_line == "":
             return _try_flush_event()
@@ -317,7 +317,7 @@ async def _read_bounded_mcp_sse(
                     j += 1
                 line_buf += text_chunk[i:j]
                 if len(line_buf.encode("utf-8")) > MAX_SSE_LINE_BYTES:
-                    raise ValueError("MCP SSE line exceeded maximum allowed size")
+                    raise _MCPResponseSizeLimitError("MCP SSE line exceeded maximum allowed size")
                 i = j
         return None
 
@@ -386,7 +386,7 @@ def _extract_jsonrpc_from_sse(raw_text: str, *, expected_id: Optional[int] = Non
     # Only complete lines (terminated by a line break) participate; a trailing blank line dispatches the last event.
     for raw_line in lines[:-1]:
         if len(raw_line.encode("utf-8")) > MAX_SSE_LINE_BYTES:
-            raise ValueError("MCP SSE line exceeded maximum allowed size")
+            raise _MCPResponseSizeLimitError("MCP SSE line exceeded maximum allowed size")
         if raw_line == "":
             _flush()
             continue
