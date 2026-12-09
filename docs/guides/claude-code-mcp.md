@@ -42,7 +42,9 @@ If you prefer manual setup on Linux/macOS:
 ```bash
 cp .env.example .env
 openssl rand -hex 24   # paste into MCP_API_TOKENS=["<token>"]
-openssl rand -hex 24   # paste into APPROVAL_API_TOKEN=<token>
+openssl rand -hex 24   # paste into APPROVAL_API_TOKENS=["<token>"]
+# APPROVAL_API_TOKEN=<token> also decides approvals when APPROVAL_API_TOKENS is empty,
+# including after you set ADMIN_API_TOKENS. It is ignored once APPROVAL_API_TOKENS is non-empty.
 docker compose up -d
 ```
 

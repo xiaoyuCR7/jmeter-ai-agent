@@ -4,6 +4,7 @@ from typing import Optional, List, Dict, Any, Literal
 import os
 import json
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,17 @@ class Settings(BaseSettings):
     APPROVAL_API_TOKENS: List[str] = []
     ADMIN_API_TOKENS: List[str] = []
     POLICY_FILE: str = ""
+
+    # Headless model preset. Applied only when the model config file has no entries.
+    # AI_MODEL_API_KEY is the secret itself (kept in the environment). The preset references
+    # it as env:AI_MODEL_API_KEY, or as env:<AI_MODEL_API_KEY_ENV>, and never writes it to disk.
+    AI_MODEL_ID: str = ""
+    AI_MODEL_NAME: str = ""
+    AI_MODEL: str = ""
+    AI_MODEL_API_BASE: str = ""
+    AI_MODEL_API_KEY: str = ""
+    AI_MODEL_API_KEY_ENV: str = ""
+    AI_MODEL_ADAPTER: str = "openai_compatible"
 
     # Database
     # A relative SQLite path is taken from the backend folder, wherever the backend was started from.
@@ -234,18 +246,31 @@ os.makedirs(settings.TEST_PLANS_DIR, exist_ok=True)
 os.makedirs(settings.REPORTS_DIR, exist_ok=True)
 
 
+def _nonempty_token_list(values: List[str]) -> List[str]:
+    return [t.strip() for t in values if isinstance(t, str) and t.strip()]
+
+
 def validate_deployment_security():
     """Refuse unsafe bindings in both local and headless deployment modes."""
     if settings.DEPLOY_MODE == 'headless':
-        valid_tokens = [t.strip() for t in settings.MCP_API_TOKENS if isinstance(t, str) and t.strip()]
+        valid_tokens = _nonempty_token_list(settings.MCP_API_TOKENS)
         if not valid_tokens:
             raise RuntimeError('Headless mode requires at least one non-empty token in MCP_API_TOKENS')
-        approval_tokens = [t.strip() for t in settings.APPROVAL_API_TOKENS if isinstance(t, str) and t.strip()]
-        admin_tokens = [t.strip() for t in settings.ADMIN_API_TOKENS if isinstance(t, str) and t.strip()]
-        if not approval_tokens and not admin_tokens:
-            legacy_approval = settings.APPROVAL_API_TOKEN.strip()
-            if legacy_approval:
-                approval_tokens.append(legacy_approval)
+        approval_tokens = _nonempty_token_list(settings.APPROVAL_API_TOKENS)
+        admin_tokens = _nonempty_token_list(settings.ADMIN_API_TOKENS)
+        legacy_approval = (settings.APPROVAL_API_TOKEN or '').strip()
+        if approval_tokens and legacy_approval and legacy_approval not in approval_tokens:
+            # init_env.py writes the same value to both variables. That token is not ignored.
+            logger.warning(
+                'APPROVAL_API_TOKEN is ignored because APPROVAL_API_TOKENS is set. '
+                'Decide approvals with a token from APPROVAL_API_TOKENS '
+                '(ADMIN_API_TOKENS can also decide). '
+                'Unset APPROVAL_API_TOKEN or copy its value into APPROVAL_API_TOKENS.'
+            )
+        elif legacy_approval:
+            # Still an approval token when the explicit approval list is empty, even if
+            # ADMIN_API_TOKENS is set. It does not gain admin routes in that case.
+            approval_tokens.append(legacy_approval)
         if any(t in valid_tokens for t in approval_tokens):
             raise RuntimeError('APPROVAL_API_TOKEN / APPROVAL_API_TOKENS must not overlap with MCP_API_TOKENS')
         if any(t in valid_tokens for t in admin_tokens):
@@ -261,6 +286,9 @@ def validate_deployment_security():
         raise RuntimeError('No-login local mode: HOST must be a loopback address (127.0.0.1 / ::1)')
     if "*" in settings.CORS_ORIGINS:
         raise RuntimeError("CORS_ORIGINS must list trusted origins, not '*'")
+    preset_problem = model_preset_problem()
+    if preset_problem:
+        logger.warning('AI model preset is incomplete and will not be used: %s', preset_problem)
 
 
 def safe_path(user_path: str, allowed_dirs: list[str] = None) -> str:
@@ -338,9 +366,138 @@ def resolve_api_key(value: Optional[str]) -> str:
     return value
 
 
+_MODEL_ADAPTERS = ('openai_compatible', 'anthropic', 'azure_openai')
+_ENV_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+def _model_preset_requested() -> bool:
+    named = any(
+        (getattr(settings, name, '') or '').strip()
+        for name in (
+            'AI_MODEL_ID', 'AI_MODEL_NAME', 'AI_MODEL', 'AI_MODEL_API_BASE',
+            'AI_MODEL_API_KEY', 'AI_MODEL_API_KEY_ENV',
+        )
+    )
+    adapter = (settings.AI_MODEL_ADAPTER or '').strip()
+    return named or adapter not in ('', 'openai_compatible')
+
+
+def model_preset_problem() -> str:
+    """Empty when no preset was requested or the preset is complete enough to use.
+
+    The message names variables only. It never includes an API key.
+    """
+    if not _model_preset_requested():
+        return ''
+    missing = []
+    if not (settings.AI_MODEL_ID or '').strip():
+        missing.append('AI_MODEL_ID')
+    if not (settings.AI_MODEL or '').strip():
+        missing.append('AI_MODEL')
+    key_env = (settings.AI_MODEL_API_KEY_ENV or '').strip()
+    has_direct_key = bool((settings.AI_MODEL_API_KEY or '').strip())
+    if not key_env and not has_direct_key:
+        missing.append('AI_MODEL_API_KEY or AI_MODEL_API_KEY_ENV')
+    elif key_env and not _ENV_NAME.fullmatch(key_env):
+        return 'AI_MODEL_API_KEY_ENV must be an environment variable name, not the key itself'
+    adapter = (settings.AI_MODEL_ADAPTER or 'openai_compatible').strip() or 'openai_compatible'
+    if adapter not in _MODEL_ADAPTERS:
+        return f'AI_MODEL_ADAPTER must be one of: {", ".join(_MODEL_ADAPTERS)}'
+    if adapter == 'azure_openai' and not (settings.AI_MODEL_API_BASE or '').strip():
+        missing.append('AI_MODEL_API_BASE')
+    if missing:
+        return 'set ' + ', '.join(missing)
+    if key_env and not os.environ.get(key_env, '').strip():
+        return f'environment variable {key_env} is empty'
+    if not key_env and not (
+        os.environ.get('AI_MODEL_API_KEY', '').strip() or (settings.AI_MODEL_API_KEY or '').strip()
+    ):
+        return 'environment variable AI_MODEL_API_KEY is empty'
+    return ''
+
+
+def environment_model_preset() -> Optional[Dict[str, Any]]:
+    """One in-memory model for when the config file is empty.
+
+    The returned ``api_key`` is an ``env:NAME`` reference. The secret stays in the
+    process environment and is not written to ``ai_models_config.json``.
+    """
+    if model_preset_problem():
+        return None
+    if not _model_preset_requested():
+        return None
+    model_id = settings.AI_MODEL_ID.strip()
+    key_env = (settings.AI_MODEL_API_KEY_ENV or '').strip() or 'AI_MODEL_API_KEY'
+    # pydantic-settings loads .env into the field without exporting it. resolve_api_key
+    # reads the process environment, and the returned config keeps only the env: name.
+    if key_env == 'AI_MODEL_API_KEY':
+        direct = (settings.AI_MODEL_API_KEY or '').strip()
+        if direct and not os.environ.get('AI_MODEL_API_KEY', '').strip():
+            os.environ['AI_MODEL_API_KEY'] = direct
+    adapter = (settings.AI_MODEL_ADAPTER or 'openai_compatible').strip() or 'openai_compatible'
+    return {
+        'id': model_id,
+        'name': (settings.AI_MODEL_NAME or '').strip() or model_id,
+        'model': settings.AI_MODEL.strip(),
+        'api_key': f'env:{key_env}',
+        'api_base': (settings.AI_MODEL_API_BASE or '').strip() or None,
+        'adapter_type': adapter,
+        'enabled': True,
+    }
+
+
 def get_all_model_configs() -> List[Dict[str, Any]]:
-    """获取所有模型配置（仅用户自定义，本项目不内置模型）。"""
-    return load_user_model_configs()
+    """File configs win. An empty file falls back to the environment preset, if complete."""
+    stored = load_user_model_configs()
+    if stored:
+        return stored
+    preset = environment_model_preset()
+    return [preset] if preset else []
+
+
+def sqlite_database_path() -> Optional[str]:
+    """Filesystem path of the configured SQLite database, or None for memory / other engines."""
+    url = settings.DATABASE_URL
+    for prefix in ('sqlite+aiosqlite:///', 'sqlite:///'):
+        if url.startswith(prefix):
+            path = url[len(prefix):].split('?', 1)[0]
+            if not path or path.startswith(':memory:') or path == ':memory:':
+                return None
+            return path
+    return None
+
+
+def ensure_sqlite_directory_writable() -> None:
+    """Fail before SQLite with a message that names the uid and how to fix a bind mount.
+
+    The image runs as uid 10001. A host directory mounted on ``/app/data`` that some other
+    user owns otherwise dies inside ``init_db`` as ``sqlite3.OperationalError: unable to open database file``.
+    """
+    path = sqlite_database_path()
+    if path is None:
+        return
+    database = os.path.abspath(path)
+    directory = os.path.dirname(database) or '.'
+    problem: Optional[BaseException] = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as exc:
+        problem = exc
+    if problem is None and not (os.access(directory, os.W_OK) and os.access(directory, os.X_OK)):
+        problem = PermissionError(directory)
+    if problem is None and os.path.exists(database) and not os.access(database, os.W_OK):
+        problem = PermissionError(database)
+    if problem is None:
+        return
+    uid = os.geteuid() if hasattr(os, 'geteuid') else os.getuid()
+    raise RuntimeError(
+        f'Cannot open SQLite database {database}: {directory} is not writable by uid {uid}. '
+        'The official container runs as non-root user jmeter (uid 10001) and does not switch to root. '
+        'A bind-mounted host directory must be writable by that user, for example: '
+        'sudo chown -R 10001:10001 <host-directory>. '
+        "Named volumes created by 'docker compose up' inherit the image directory owner and do not need chown. "
+        f'Underlying error: {problem}'
+    ) from problem
 
 
 def sanitize_model_config(config: Dict[str, Any]) -> Dict[str, Any]:

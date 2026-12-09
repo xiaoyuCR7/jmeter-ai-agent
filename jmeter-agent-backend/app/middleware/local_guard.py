@@ -23,6 +23,19 @@ _HEADLESS_READONLY_PR_COMMENT_PATH = re.compile(r'^/api/v1/executions/[^/]+/pr-c
 _HEADLESS_READONLY_GOALS_PATH = re.compile(r'^/api/v1/goals(?:/[^/]+(?:/runs)?)?/?$')
 _HEADLESS_READONLY_CONSOLE_PATH = re.compile(r'^/api/v1/console/(?:overview|executions/[^/]+|experiences)/?$')
 _HEADLESS_READONLY_MEMORY_PATH = re.compile(r'^/api/v1/(?:executions/[^/]+/memory|memory/overview)/?$')
+# Management routes an MCP execution token must not grow into. The detail names the admin
+# variable and the deploy-time model preset so a 403 is actionable.
+_HEADLESS_ADMIN_MODEL_OR_ANALYSIS = re.compile(
+    r'^/api/v1/(?:ai/model-configs(?:/|$)|executions/[^/]+/(?:analysis|questions)(?:/|$))'
+)
+_ADMIN_MODEL_OR_ANALYSIS_DETAIL = (
+    'Privileged admin token required. MCP_API_TOKENS cannot add models or trigger stored-report '
+    'analysis and follow-up questions. Use ADMIN_API_TOKENS for POST /api/v1/ai/model-configs, '
+    'POST /api/v1/executions/{id}/analysis and POST /api/v1/executions/{id}/questions/stream. '
+    'To let MCP tools such as extract_performance_requirements run without an admin token, preset '
+    'a model with AI_MODEL_ID, AI_MODEL and AI_MODEL_API_KEY (or AI_MODEL_API_KEY_ENV) — see .env.example. '
+    'MCP clients can still analyse a run with get_execution_evidence and verify_report_claims.'
+)
 _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 # The rendered dashboard: metrics and labels only, reached by run ID. Its sandbox gives it an opaque
 # origin, so the browser leaves the same-site cookie off the page's own scripts and styles.
@@ -121,6 +134,13 @@ class LocalAccessMiddleware:
                     if is_local:
                         return await _deny(scope, receive, send, 401, 'Local access token required',
                                            code='local_access_required')
+                    ignored = local_access.ignored_legacy_approval_reason(scope)
+                    if ignored:
+                        return await _deny(
+                            scope, receive, send, 401, ignored,
+                            code='legacy_approval_token_ignored',
+                            headers={'WWW-Authenticate': 'Bearer'},
+                        )
                     return await _deny(
                         scope, receive, send, 401, 'Bearer token required',
                         code='bearer_token_required',
@@ -161,9 +181,14 @@ class LocalAccessMiddleware:
                                     code='privileged_token_required',
                                 )
                         elif not local_access.is_admin_authorized(scope):
+                            detail = (
+                                _ADMIN_MODEL_OR_ANALYSIS_DETAIL
+                                if _HEADLESS_ADMIN_MODEL_OR_ANALYSIS.match(path)
+                                else 'Privileged admin token required for management endpoints'
+                            )
                             return await _deny(
                                 scope, receive, send, 403,
-                                'Privileged admin token required for management endpoints',
+                                detail,
                                 code='privileged_token_required',
                             )
         return await self.app(scope, receive, send)

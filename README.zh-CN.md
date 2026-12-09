@@ -70,6 +70,12 @@ claude mcp add --transport http jmeter-agent \
   --header "Authorization: Bearer <YOUR_MCP_API_TOKEN>"
 ```
 
+`MCP_API_TOKENS` 用于工具调用和只读接口，不能审批，也不能调用管理接口（`POST /api/v1/ai/model-configs`、重新生成分析、追问）。审批用 `APPROVAL_API_TOKENS`；该列表为空时，单独的 `APPROVAL_API_TOKEN` 仍然可以审批，即使同时设置了 `ADMIN_API_TOKENS`。一旦 `APPROVAL_API_TOKENS` 非空，单值会被忽略，启动日志和 401 会说明应改用列表。管理接口需要 `ADMIN_API_TOKENS`。
+
+`extract_performance_requirements` 等工具使用服务端模型。不持有管理员令牌时，可在 `.env` 预置 `AI_MODEL_ID`、`AI_MODEL`、`AI_MODEL_API_KEY`（仅当 `ai_models_config.json` 为空时生效，密钥不会写入数据卷）。报告里的数字仍来自 `get_execution_evidence` 和 `verify_report_claims`（`valid: false` 表示校验完成但声明不符，不是工具调用失败）。
+
+`docker compose up` 的命名卷对容器用户 uid 10001 可写。把宿主机目录挂进容器时，目录也必须对该用户可写（`sudo chown -R 10001:10001 <宿主机目录>`）。镜像不以 root 运行；目录不可写时会在 SQLite 报错前退出，并给出上述提示。
+
 ### 本地压测演示
 
 无需 Java、无需 Docker、无需外部 API Key，即可对内置本地 Mock 靶场体验 LLM SSE 与 MCP Server 压测。请先在宿主机安装后端 Python 依赖：

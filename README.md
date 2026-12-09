@@ -70,6 +70,12 @@ claude mcp add --transport http jmeter-agent \
   --header "Authorization: Bearer <YOUR_MCP_API_TOKEN>"
 ```
 
+`MCP_API_TOKENS` runs tools and read-only routes. It cannot decide approvals or call admin routes (`POST /api/v1/ai/model-configs`, stored-report reanalysis, follow-up questions). Decide tickets with `APPROVAL_API_TOKENS`, or with `APPROVAL_API_TOKEN` when that list is empty — including when `ADMIN_API_TOKENS` is set. A non-empty `APPROVAL_API_TOKENS` ignores the single value and says so at startup and in the 401. Admin routes need `ADMIN_API_TOKENS`.
+
+MCP tools such as `extract_performance_requirements` use the server model. Preset one without an admin token (`AI_MODEL_ID`, `AI_MODEL`, `AI_MODEL_API_KEY` in `.env`); it applies only when `ai_models_config.json` is empty and the key is not written to the volume. Report numbers still come from `get_execution_evidence` and `verify_report_claims` (`valid: false` is a finished check, not a failed tool call).
+
+`docker compose up` named volumes are writable by container uid 10001. A bind-mounted host directory must be too (`sudo chown -R 10001:10001 <host-directory>`). The image stays non-root and exits with that hint when the directory is not writable.
+
 ### Local Benchmark Demo
 
 Try the LLM SSE and MCP Server load engines against built-in local mock targets (no Java, no Docker, no external API keys). Install the backend Python packages on the host first:

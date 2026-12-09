@@ -219,9 +219,10 @@ class ToolRegistry:
 
             # Explicit business failures must not become successful observations. A run's status is the
             # outcome of a tool that ran it; a read tool reporting a failed or cancelled run read it fine.
+            # verify_report_claims returns valid=false when the check itself finished and the draft
+            # disagrees with the evidence. That is the result, not a failed tool call.
             if isinstance(result, dict) and (
                 result.get("error") or result.get("success") is False
-                or result.get("valid") is False
                 or (tool.risk != 'read' and result.get("status") in ("failed", "cancelled"))
             ):
                 error_msg = str(result.get("error") or result.get("error_message")

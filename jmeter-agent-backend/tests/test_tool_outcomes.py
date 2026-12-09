@@ -30,6 +30,60 @@ async def test_reading_a_finished_run_succeeds_whatever_the_run_ended_as(runs, s
 
 
 @pytest.mark.asyncio
+async def test_verify_report_claims_mismatch_is_not_a_tool_error():
+    """A finished claim check with valid=false is the verdict. Missing executions stay errors."""
+    import json
+    from app.services.mcp_server import MCPServer
+
+    async def verify(execution_id: str, report_text: str):
+        if execution_id == 'missing':
+            return {'error': f'Execution not found: {execution_id}'}
+        return {
+            'execution_id': execution_id,
+            'valid': False,
+            'checked_claims': 2,
+            'mismatches': [{
+                'metric_name': 'throughput',
+                'claimed_value': 999999,
+                'actual_value': 1.06,
+            }],
+        }
+
+    server = MCPServer()
+    server.register_tool(
+        'verify_report_claims',
+        'Check claims',
+        {
+            'type': 'object',
+            'properties': {
+                'execution_id': {'type': 'string'},
+                'report_text': {'type': 'string'},
+            },
+            'required': ['execution_id', 'report_text'],
+        },
+        verify,
+    )
+    mismatch = await server._handle_tools_call({
+        'name': 'verify_report_claims',
+        'arguments': {'execution_id': 'exec-1', 'report_text': '999999 TPS'},
+    })
+    assert mismatch['isError'] is False
+    payload = json.loads(mismatch['content'][0]['text'])
+    assert payload['valid'] is False
+    assert payload['mismatches'][0]['claimed_value'] == 999999
+    assert 'status' not in payload
+
+    missing = await server._handle_tools_call({
+        'name': 'verify_report_claims',
+        'arguments': {'execution_id': 'missing', 'report_text': '1 TPS'},
+    })
+    assert missing['isError'] is True
+    failed = json.loads(missing['content'][0]['text'])
+    assert failed['status'] == 'tool_error'
+    assert 'Execution not found' in failed['error']
+
+
+@pytest.mark.asyncio
 async def test_a_run_the_tool_itself_ran_still_reports_its_cancellation():
     async def run():
         return {'execution_id': 'x', 'status': 'cancelled'}
