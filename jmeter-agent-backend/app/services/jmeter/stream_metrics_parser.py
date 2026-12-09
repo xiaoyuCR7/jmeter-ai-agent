@@ -47,6 +47,7 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             "max_end_ts": None,
             "elapsed_sum_ms": 0.0,
             "protocol_errors": Counter(),
+            "token_sources": Counter(),
         }
 
     def _num(val: Any) -> Optional[float]:
@@ -82,6 +83,10 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
         if out_tokens < 0:
             out_tokens = 0
         b["tokens"] += out_tokens
+
+        tok_src = str(rec.get("token_count_source") or "").strip().lower()
+        if tok_src in ("usage", "chunk_estimate"):
+            b["token_sources"][tok_src] += 1
 
         elapsed_ms = _num(rec.get("total_ms"))
         if elapsed_ms is None:
@@ -175,6 +180,19 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             else 0.0
         )
         interruption_rate = round((b["interrupted"] / total) * 100.0, 2) if total > 0 else 0.0
+
+        sources = b["token_sources"]
+        has_usage = sources.get("usage", 0) > 0
+        has_est = sources.get("chunk_estimate", 0) > 0
+        if has_usage and has_est:
+            token_count_source: Optional[str] = "mixed"
+        elif has_usage:
+            token_count_source = "usage"
+        elif has_est:
+            token_count_source = "chunk_estimate"
+        else:
+            token_count_source = None
+
         return {
             "total_streams": total,
             "completed_streams": b["completed"],
@@ -190,6 +208,8 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             "total_output_tokens": b["tokens"],
             "tokens_per_sec": tokens_per_sec,
             "per_stream_tokens_per_sec_avg": per_stream_tps_avg,
+            "token_count_source": token_count_source,
+            "token_count_source_counts": dict(sources),
             "protocol_errors": dict(b["protocol_errors"]),
         }
 
@@ -258,6 +278,8 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             "total_output_tokens": lbl_agg["total_output_tokens"],
             "tokens_per_sec": lbl_agg["tokens_per_sec"],
             "per_stream_tokens_per_sec_avg": lbl_agg["per_stream_tokens_per_sec_avg"],
+            "token_count_source": lbl_agg["token_count_source"],
+            "token_count_source_counts": lbl_agg["token_count_source_counts"],
             "protocol_errors": lbl_agg["protocol_errors"],
         }
 

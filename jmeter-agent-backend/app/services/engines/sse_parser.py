@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import http
 import json
+import re
 import zlib
 from typing import Any, Callable, Optional
 
@@ -15,6 +16,15 @@ import httpx
 
 MAX_SSE_LINE_BYTES = 256 * 1024
 MAX_SSE_EVENT_BYTES = 512 * 1024
+MAX_ERROR_SNIPPET_CHARS = 200
+MAX_ERROR_READ_BYTES = 4096
+ERROR_READ_TIMEOUT_SECONDS = 0.1
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"),
+    re.compile(r"\b(sk-[A-Za-z0-9_\-]{10,})"),
+    re.compile(r"(?i)((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*['\"]?)([^'\"\s,;}{]{6,})"),
+)
 
 _ALLOWED_ANTHROPIC_ERROR_TYPES = frozenset({
     "invalid_request_error",
@@ -42,6 +52,126 @@ _ALLOWED_FINISH_REASONS = frozenset({
 })
 
 
+def sanitize_error_snippet(raw: Any, *, max_len: int = MAX_ERROR_SNIPPET_CHARS) -> str:
+    """Return a single-line, secret-redacted, length-bounded diagnostic snippet."""
+    if raw is None:
+        return ""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw))
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    text = _SECRET_PATTERNS[0].sub(r"\1[REDACTED]", text)
+    text = _SECRET_PATTERNS[1].sub("[REDACTED]", text)
+    text = _SECRET_PATTERNS[2].sub(r"\1[REDACTED]", text)
+    if len(text) > max_len:
+        return text[: max_len - 3].rstrip() + "..."
+    return text
+
+
+async def read_bounded_error_summary(
+    resp: httpx.Response,
+    *,
+    max_bytes: int = MAX_ERROR_READ_BYTES,
+    timeout: float = ERROR_READ_TIMEOUT_SECONDS,
+) -> str:
+    """Read a bounded, sanitized error summary from an HTTP response (also draining Keep-Alive tail)."""
+    buf = bytearray()
+
+    async def _read_chunked() -> None:
+        async for chunk in resp.aiter_raw():
+            if not chunk:
+                continue
+            remaining = max_bytes - len(buf)
+            if remaining <= 0:
+                break
+            buf.extend(chunk[:remaining])
+            if len(buf) >= max_bytes:
+                break
+
+    if getattr(resp, "is_stream_consumed", False):
+        try:
+            raw_loaded = resp.content
+            if raw_loaded:
+                buf.extend(raw_loaded[:max_bytes])
+        except Exception:
+            pass
+    else:
+        try:
+            await asyncio.wait_for(_read_chunked(), timeout=timeout)
+        except Exception:
+            pass
+
+    snippet = ""
+    if buf:
+        encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+        raw_bytes = bytes(buf)
+        if encoding in ("gzip", "x-gzip"):
+            try:
+                raw_bytes = zlib.decompress(raw_bytes, 16 + zlib.MAX_WBITS)
+            except zlib.error:
+                raw_bytes = b""
+        elif encoding == "deflate":
+            try:
+                raw_bytes = zlib.decompress(raw_bytes)
+            except zlib.error:
+                raw_bytes = b""
+        elif encoding not in ("", "identity"):
+            raw_bytes = b""
+
+        if raw_bytes:
+            text = raw_bytes.decode("utf-8", errors="replace").strip()
+            extracted = text
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        err_obj = parsed.get("error")
+                        if isinstance(err_obj, dict):
+                            err_msg = err_obj.get("message") or err_obj.get("type") or err_obj.get("code")
+                            if err_msg:
+                                extracted = str(err_msg)
+                        elif isinstance(err_obj, str) and err_obj.strip():
+                            extracted = err_obj
+                        elif parsed.get("message"):
+                            extracted = str(parsed["message"])
+                        elif parsed.get("detail"):
+                            extracted = str(parsed["detail"])
+                except json.JSONDecodeError:
+                    pass
+            snippet = sanitize_error_snippet(extracted)
+
+    retry_after = sanitize_error_snippet(resp.headers.get("retry-after") or "", max_len=32)
+    parts: list[str] = []
+    if snippet:
+        parts.append(snippet)
+    if retry_after:
+        parts.append(f"retry_after={retry_after}")
+    return "; ".join(parts)
+
+
+def merge_headers_ci(base: dict[str, str], overrides: dict[str, str]) -> dict[str, str]:
+    """Merge HTTP headers case-insensitively, dropping any Host header."""
+    merged: dict[str, str] = {}
+    lower_to_key: dict[str, str] = {}
+    for k, v in base.items():
+        ks = str(k).strip()
+        if not ks or ks.lower() == "host":
+            continue
+        merged[ks] = str(v)
+        lower_to_key[ks.lower()] = ks
+    for k, v in overrides.items():
+        ks = str(k).strip()
+        if not ks or ks.lower() == "host":
+            continue
+        lk = ks.lower()
+        existing = lower_to_key.get(lk)
+        if existing is not None and existing != ks:
+            merged.pop(existing, None)
+        merged[ks] = str(v)
+        lower_to_key[lk] = ks
+    return merged
+
+
 def _bound_finish_reason(raw: Any) -> Optional[str]:
     if not isinstance(raw, str):
         return None
@@ -58,7 +188,7 @@ def _parse_openai_sse_chunk(
     req_start_mono: float,
     state: dict[str, Any],
 ) -> bool:
-    """Parse one assembled OpenAI SSE event payload. Returns True if stream reached [DONE]."""
+    """Parse one assembled OpenAI SSE event payload. Returns True if stream reached [DONE] or mid-stream error."""
     if data_str == "[DONE]":
         state["stream_completed"] = True
         return True
@@ -68,6 +198,21 @@ def _parse_openai_sse_chunk(
         return False
     if not isinstance(payload, dict):
         return False
+
+    err_obj = payload.get("error")
+    if err_obj is not None:
+        if isinstance(err_obj, dict):
+            raw_type = str(err_obj.get("type") or err_obj.get("code") or "").strip().lower()
+            raw_msg = str(err_obj.get("message") or "").strip()
+        else:
+            raw_type = ""
+            raw_msg = str(err_obj).strip()
+        safe_type = re.sub(r"[^a-z0-9_.-]+", "_", raw_type)[:48].strip("_") if raw_type else ""
+        state["protocol_error_code"] = safe_type or "openai_stream_error"
+        if raw_msg:
+            state["error_detail"] = sanitize_error_snippet(raw_msg)
+        state["interrupted"] = True
+        return True
 
     usage = payload.get("usage")
     if isinstance(usage, dict):
@@ -151,6 +296,9 @@ def _parse_anthropic_sse_chunk(
         state["protocol_error_code"] = (
             raw_err_type if raw_err_type in _ALLOWED_ANTHROPIC_ERROR_TYPES else "anthropic_stream_error"
         )
+        raw_msg = str(err.get("message") or "").strip()
+        if raw_msg:
+            state["error_detail"] = sanitize_error_snippet(raw_msg)
         state["interrupted"] = True
         return True
     return False
@@ -158,6 +306,14 @@ def _parse_anthropic_sse_chunk(
 
 class _SSEFrameTooLarge(Exception):
     """Raised when an SSE line or assembled event exceeds safety limits."""
+
+
+class _UnsupportedContentEncoding(Exception):
+    """Raised when an SSE response uses an unsupported Content-Encoding such as br or zstd."""
+
+    def __init__(self, encoding: str):
+        super().__init__(f"Unsupported SSE Content-Encoding: {encoding}")
+        self.encoding = encoding
 
 
 def _safe_http_reason(status_code: int) -> str:
@@ -181,7 +337,7 @@ async def _iter_bounded_sse_lines(
     elif encoding == "deflate":
         decomp = zlib.decompressobj()
     elif encoding not in ("", "identity"):
-        raise _SSEFrameTooLarge()
+        raise _UnsupportedContentEncoding(encoding)
 
     buf = bytearray()
     skip_next_lf = False
