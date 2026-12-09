@@ -9,6 +9,7 @@ from typing import Optional
 
 from app.core.config import settings
 from app.services.ai.agent.tool_registry import Tool
+from app.models.schemas import SECRET_MASK
 from app.services.storage import store
 
 
@@ -187,10 +188,18 @@ async def update_project_env(
     if hasattr(proj, 'environment') and proj.environment:
         if base_url is not None:
             proj.environment.base_url = base_url
+        def _merge_preserving_masked(existing: dict | None, incoming: dict) -> dict[str, str]:
+            merged = dict(existing or {})
+            for k, v in _as_strings(incoming).items():
+                if v == SECRET_MASK and k in merged:
+                    continue
+                merged[k] = v
+            return merged
+
         if headers is not None:
-            proj.environment.headers = {**(proj.environment.headers or {}), **_as_strings(headers)}
+            proj.environment.headers = _merge_preserving_masked(proj.environment.headers, headers)
         if variables is not None:
-            proj.environment.variables = {**(proj.environment.variables or {}), **_as_strings(variables)}
+            proj.environment.variables = _merge_preserving_masked(proj.environment.variables, variables)
         # Runs apply the active environment, so that is where the change has to land too.
         from app.services.execution_lifecycle import active_environment
         _, active = active_environment(proj)
@@ -198,9 +207,9 @@ async def update_project_env(
             if base_url is not None:
                 active.base_url = base_url
             if headers is not None:
-                active.headers = {**active.headers, **_as_strings(headers)}
+                active.headers = _merge_preserving_masked(active.headers, headers)
             if variables is not None:
-                active.variables = {**active.variables, **_as_strings(variables)}
+                active.variables = _merge_preserving_masked(active.variables, variables)
         proj.updated_at = datetime.now()
         from app.services.db_store import db_store as _db
         env_data = proj.environment.model_dump()

@@ -94,11 +94,14 @@ def normalize_arguments_for_hash(tool_name: str, arguments: dict) -> dict:
     tool = _get_builtin_tool(tool_name)
     if tool is None:
         return normalized
+    numeric_fields: set[str] = set()
     try:
         sig = inspect.signature(tool.handler)
         for param_name, param in sig.parameters.items():
             if param_name == 'approval_ticket_id':
                 continue
+            if isinstance(param.default, (int, float)) and not isinstance(param.default, bool):
+                numeric_fields.add(param_name)
             if param_name not in normalized and param.default is not inspect.Parameter.empty:
                 normalized[param_name] = copy.deepcopy(param.default)
     except (TypeError, ValueError):
@@ -108,21 +111,19 @@ def normalize_arguments_for_hash(tool_name: str, arguments: dict) -> dict:
         for prop_name, prop_schema in props.items():
             if prop_name == 'approval_ticket_id':
                 continue
-            if prop_name not in normalized and isinstance(prop_schema, dict) and 'default' in prop_schema:
-                normalized[prop_name] = copy.deepcopy(prop_schema['default'])
-    return _canonicalize_for_hash(normalized)
-
-
-def _canonicalize_for_hash(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, dict):
-        return {k: _canonicalize_for_hash(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_canonicalize_for_hash(item) for item in value]
-    return value
+            if isinstance(prop_schema, dict):
+                schema_type = prop_schema.get('type')
+                if schema_type in ('number', 'integer') or (
+                    isinstance(schema_type, list) and any(t in ('number', 'integer') for t in schema_type)
+                ):
+                    numeric_fields.add(prop_name)
+                if prop_name not in normalized and 'default' in prop_schema:
+                    normalized[prop_name] = copy.deepcopy(prop_schema['default'])
+    for field_name in numeric_fields:
+        val = normalized.get(field_name)
+        if not isinstance(val, bool) and isinstance(val, float) and val.is_integer():
+            normalized[field_name] = int(val)
+    return normalized
 
 
 def compute_request_hash(

@@ -824,6 +824,19 @@ def _inspect_plan_context(
     return ctx
 
 
+def _ipv6_match_candidates(host: str) -> tuple[str, ...]:
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return (host,)
+    if not isinstance(ip_obj, ipaddress.IPv6Address):
+        return (host,)
+    compressed = ip_obj.compressed.lower()
+    exploded = ip_obj.exploded.lower()
+    unpadded = ":".join(f"{int(part, 16):x}" for part in exploded.split(":"))
+    return tuple(dict.fromkeys((compressed, unpadded, exploded)))
+
+
 def _normalize_pattern(pattern: str) -> str:
     pat = pattern.strip()
     if not pat:
@@ -836,11 +849,15 @@ def _normalize_pattern(pattern: str) -> str:
         inner = pat[1:close_idx]
         rest = pat[close_idx + 1:]
         v6 = _try_parse_ipv6(inner)
-        if v6 is not None and (
-            not rest
-            or (rest.startswith(":") and (rest[1:].isdigit() or rest[1:] == "*"))
-        ):
+        valid_port_rest = not rest or (rest.startswith(":") and (rest[1:].isdigit() or rest[1:] == "*"))
+        if v6 is not None and valid_port_rest:
             return v6
+        if ":" in inner and valid_port_rest:
+            return inner.strip().lower().rstrip(".")
+        if ":" in rest:
+            head, tail = pat.rsplit(":", 1)
+            if tail.isdigit() or tail == "*":
+                pat = head
     else:
         bare_v6 = _try_parse_ipv6(pat)
         if bare_v6 is not None:
@@ -856,11 +873,12 @@ def _matches_patterns(host: str, patterns: list[str]) -> bool:
     norm_host = _normalize_host(host) or _normalize_pattern(host)
     if not norm_host:
         return False
+    candidates = _ipv6_match_candidates(norm_host)
     for pat in patterns:
         if not isinstance(pat, str):
             continue
         norm_pat = _normalize_pattern(pat)
-        if norm_pat and fnmatch.fnmatch(norm_host, norm_pat):
+        if norm_pat and any(fnmatch.fnmatch(cand, norm_pat) for cand in candidates):
             return True
     return False
 

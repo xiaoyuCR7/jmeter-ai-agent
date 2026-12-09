@@ -598,3 +598,99 @@ def test_prepare_native_spec_rejects_tampered_sha256(tmp_path):
     plan = SimpleNamespace(jmx_path=str(spec_file))
     with pytest.raises(ValueError, match="changed after approval"):
         _prepare_native_spec_and_headers(plan, approved_by_ticket=True, expected_sha256="0" * 64)
+
+
+def test_matches_patterns_preserves_char_class_with_port_and_ipv6_wildcards():
+    from app.services.policy import _matches_patterns
+
+    # Character class + port must still match normalized target host
+    assert _matches_patterns("https://prod.example.com:443", ["[p]rod.example.com:443"]) is True
+    assert _matches_patterns("https://staging.example.com:443", ["[p]rod.example.com:443"]) is False
+
+    # IPv6 wildcard patterns (uncompressed and exploded) must match compressed/expanded targets
+    assert _matches_patterns(
+        "https://[2001:4860:4860:0:0:0:0:8888]/v1",
+        ["2001:4860:4860:0:*"],
+    ) is True
+    assert _matches_patterns(
+        "2001:4860:4860::8888",
+        ["2001:4860:4860:0:*"],
+    ) is True
+    assert _matches_patterns(
+        "https://[2001:4860:4860::8888]:443/",
+        ["[2001:4860:4860:0000:*]:443"],
+    ) is True
+    assert _matches_patterns(
+        "https://[2001:4860:4860::8888]/",
+        ["2001:4860:4860::8888"],
+    ) is True
+
+
+@pytest.mark.asyncio
+async def test_update_project_env_preserves_secret_mask_values(monkeypatch):
+    from app.models.schemas import SECRET_MASK
+    from app.services.ai.agent.tools.project import update_project_env
+    from app.services import db_store as db_mod
+
+    proj = ProjectInfo(
+        id="proj-mask-keep",
+        name="MaskKeep",
+        environment=ProjectEnvironment(
+            base_url="https://api.example.com",
+            headers={"Authorization": "Bearer real-token"},
+            variables={"DOCKER_AUTH_CONFIG": "super-secret-json", "NORMAL": "old"},
+        ),
+        environments=ProjectEnvironments(
+            active_id="env-prod",
+            environments=[
+                EnvironmentConfig(
+                    id="env-prod",
+                    name="Prod",
+                    kind="production",
+                    base_url="https://api.example.com",
+                    headers={"Authorization": "Bearer real-token"},
+                    variables={"DOCKER_AUTH_CONFIG": "super-secret-json", "NORMAL": "old"},
+                )
+            ],
+        ),
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+    )
+    store.set_project(proj.id, proj)
+
+    async def fake_update_project(pid, data):
+        return {"storage_version": 2}
+
+    monkeypatch.setattr(db_mod.db_store, "update_project", fake_update_project)
+    try:
+        res = await update_project_env(
+            project_id=proj.id,
+            headers={"Authorization": SECRET_MASK, "X-Trace": "1"},
+            variables={"DOCKER_AUTH_CONFIG": SECRET_MASK, "NORMAL": "new"},
+        )
+        assert res["project_id"] == proj.id
+        updated = store.projects[proj.id]
+        assert updated.environment.variables["DOCKER_AUTH_CONFIG"] == "super-secret-json"
+        assert updated.environment.variables["NORMAL"] == "new"
+        assert updated.environment.headers["Authorization"] == "Bearer real-token"
+        assert updated.environment.headers["X-Trace"] == "1"
+        active = updated.environments.environments[0]
+        assert active.variables["DOCKER_AUTH_CONFIG"] == "super-secret-json"
+        assert active.variables["NORMAL"] == "new"
+        assert active.headers["Authorization"] == "Bearer real-token"
+    finally:
+        store.projects.pop(proj.id, None)
+
+
+def test_request_hash_preserves_opaque_map_numeric_representations():
+    from app.services.confirmations import compute_request_hash
+
+    h_float = compute_request_hash(
+        "update_project_env",
+        {"project_id": "p1", "variables": {"API_VERSION": 1.0}},
+    )
+    h_int = compute_request_hash(
+        "update_project_env",
+        {"project_id": "p1", "variables": {"API_VERSION": 1}},
+    )
+    assert h_float != h_int
