@@ -351,6 +351,7 @@ def _check_step_policy(
     confirm_stop: bool = True,
     refine_steps: int = 2,
     executed_runs: int = 0,
+    step_duration_seconds: Optional[int] = None,
 ) -> Optional[str]:
     """Re-evaluate policy.yaml before every capacity step when headless or policy mode is active."""
     if not (settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())):
@@ -368,6 +369,8 @@ def _check_step_policy(
     }
     if schedule_factor is not None:
         eval_args['factor'] = schedule_factor
+    if step_duration_seconds is not None:
+        eval_args['step_duration_seconds'] = int(step_duration_seconds)
     decision = evaluator.evaluate('start_capacity_search', eval_args)
     if decision.action == 'deny' or (
         bool(settings.POLICY_FILE.strip()) and decision.matched_rule == 'policy_unavailable'
@@ -438,6 +441,7 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         confirm_stop=confirm_stop,
         refine_steps=refine_steps,
         executed_runs=0,
+        step_duration_seconds=int(step_duration_seconds) if step_duration_seconds is not None else None,
     )
     if step0_violation:
         raise ValueError(step0_violation)
@@ -508,6 +512,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
         confirm_stop=search.confirm_stop,
         refine_steps=search.refine_steps,
         executed_runs=executed_so_far,
+        step_duration_seconds=search.step_duration_seconds,
     )
     if policy_violation:
         if prepared is not None:
