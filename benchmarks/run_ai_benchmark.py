@@ -160,15 +160,15 @@ def _parse_cli_headers(raw_headers: Optional[list[str]]) -> dict[str, str]:
     """Parse repeated ``--header 'Key: Value'`` flags with case-insensitive deduplication."""
     parsed: dict[str, str] = {}
     seen_lower: dict[str, str] = {}
-    for entry in raw_headers or []:
+    for idx, entry in enumerate(raw_headers or [], start=1):
         raw = str(entry or "")
         if ":" not in raw:
-            raise ValueError(f"Invalid --header format (expected 'Key: Value'): {raw!r}")
+            raise ValueError(f"Invalid --header at position {idx}: expected 'Key: Value' syntax")
         key, val = raw.split(":", 1)
         ks = key.strip()
         vs = val.strip()
         if not ks or "\n" in ks or "\r" in ks or "\n" in vs or "\r" in vs:
-            raise ValueError(f"Invalid --header key/value for {ks!r}")
+            raise ValueError(f"Invalid --header at position {idx}: empty or malformed key/value")
         lk = ks.lower()
         if lk == "host":
             raise ValueError("Custom Host header is not allowed")
@@ -278,7 +278,10 @@ def detect_ttft_knee(step_records: list[dict[str, Any]], *, mode: str) -> dict[s
     base_val = baseline["metrics"].get(metric_name)
     base_err = float(baseline["metrics"].get("error_rate") or 0.0)
     base_interrupt = float(baseline["metrics"].get("stream_interruption_rate") or 0.0)
-    base_total = int(baseline["metrics"].get("total_requests") or 0)
+    raw_base_total = baseline["metrics"].get("total_requests")
+    if raw_base_total is None:
+        raw_base_total = baseline.get("total_requests")
+    base_total = int(raw_base_total or 0)
     if base_total == 0 or base_err > 1.0 or base_interrupt > 1.0:
         base_reasons: list[str] = []
         if base_total == 0:
@@ -753,13 +756,11 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 and engine_report_dir != step_dir.resolve()
                 and engine_report_dir.name == step_exec_id
             ):
-                try:
-                    for fname in ("result.jtl", STREAM_METRICS_FILE, "async_stream.log"):
-                        src = engine_report_dir / fname
-                        if src.is_file():
-                            shutil.copy2(src, step_dir / fname)
-                finally:
-                    shutil.rmtree(engine_report_dir, ignore_errors=True)
+                for fname in ("result.jtl", STREAM_METRICS_FILE, "async_stream.log"):
+                    src = engine_report_dir / fname
+                    if src.is_file():
+                        shutil.copy2(src, step_dir / fname)
+                shutil.rmtree(engine_report_dir, ignore_errors=True)
 
             jtl_path = step_dir / "result.jtl"
             _sanitize_jtl_urls(jtl_path)
