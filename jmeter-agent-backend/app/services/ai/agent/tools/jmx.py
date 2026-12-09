@@ -321,9 +321,30 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
             before = f.read()
     except OSError as e:
         return {"error": f"JMX file not found: {e}", "error_category": "input_error"}
-    existing = next((item for item in trial_run.outline(before)['samplers'] if item['label'] == sampler), None)
+    samplers = trial_run.outline(before)['samplers']
+    labels = [item['label'] for item in samplers]
+    existing = next((item for item in samplers if item['label'] == sampler), None)
     if existing is None:
-        return {"error": f"No request named {sampler!r} in the plan", "error_category": "input_error"}
+        # Exact names only. A short name such as "quotes" can match more than one request,
+        # and the caller retries with a name from this list.
+        needle = (sampler or "").strip().lower()
+        if needle and len(labels) > 50:
+            prioritized = [label for label in labels if needle in label.lower()]
+            rest = [label for label in labels if needle not in label.lower()]
+            shown = (prioritized + rest)[:50]
+        else:
+            shown = labels[:50]
+        available = ", ".join(repr(label) for label in shown) if shown else "(none)"
+        if len(labels) > len(shown):
+            available += (
+                f" (+{len(labels) - len(shown)} more; call parse_jmx_tree or "
+                "get_jmx_content to inspect all requests)"
+            )
+        return {
+            "error": f"No request named {sampler!r} in the plan. Available requests: {available}",
+            "available_requests": labels,
+            "error_category": "input_error",
+        }
     replaced = next((item for item in existing['extractors'] if item['variable'] == variable), None)
     try:
         content = trial_run.with_json_extractor(before, sampler, variable, json_path, replace=replaced is not None)
@@ -772,7 +793,7 @@ jmx_tools = [
             "type": "object",
             "properties": {
                 "jmx_path": {"type": "string", "description": "Path to the .jmx file"},
-                "sampler": {"type": "string", "description": "Exact name of the request whose response holds the value"},
+                "sampler": {"type": "string", "description": "Exact request name from create_jmx, such as GET /api/quotes. A partial name is rejected; the error lists the plan's request names"},
                 "variable": {"type": "string", "description": "Variable name later requests use as ${name}"},
                 "json_path": {"type": "string", "description": "Plain JSON path in that response, e.g. $.data.token"},
             },
