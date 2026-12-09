@@ -22,7 +22,7 @@ allowed_hosts:
   - "*.staging.internal"
   - "localhost"
   - "127.0.0.1"
-  # Optional port-scoped local LLM gateway example:
+  # Optional host-scoped local LLM gateway example (ports are not enforced; matches every port on the host):
   # - "localhost:11434"
 
 denied_hosts:

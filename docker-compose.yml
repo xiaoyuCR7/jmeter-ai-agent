@@ -35,9 +35,10 @@ services:
       FEISHU_WEBHOOK_SECRET: ${FEISHU_WEBHOOK_SECRET:-}
       IM_NOTIFY_EVENTS: ${IM_NOTIFY_EVENTS:-["test.completed","test.failed","test.cancelled","capacity.completed","capacity.failed","goal.alert","goal.recovered","approval.required","approval.decided"]}
       # Optional runtime benchmark credentials & proxy opt-in (in-memory only; never written to disk or tickets).
-      BENCH_LLM_API_KEY: ${BENCH_LLM_API_KEY:-}
-      BENCH_MCP_TOKEN: ${BENCH_MCP_TOKEN:-}
-      BENCH_USE_ENV_PROXY: ${BENCH_USE_ENV_PROXY:-false}
+      # Key-only passthrough forwards values from shell/.env only when explicitly set, preserving .env.bench otherwise.
+      BENCH_LLM_API_KEY:
+      BENCH_MCP_TOKEN:
+      BENCH_USE_ENV_PROXY:
     volumes:
       - jmeter_data:/app/data
       - jmeter_reports:/app/reports

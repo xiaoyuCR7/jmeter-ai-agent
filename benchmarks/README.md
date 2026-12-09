@@ -20,7 +20,7 @@ python3 benchmarks/run_ai_benchmark.py \
   --output-dir benchmarks/output/demo
 ```
 
-> Note: In `llm-sse` and `demo` modes, the CLI exits with a non-zero status code if any step's error rate exceeds `1.0%` (for example, HTTP 429 rate-limit storms) so CI gates never mistake failed runs for passing benchmarks.
+> Note: In `llm-sse` and `demo` modes, the CLI exits with a non-zero status code (`2`) if any step records zero requests or `>= 100%` error rate (for example, a 100% HTTP 429 rate-limit storm) or fails `FactValidator` self-checking. Steps with partial errors (`> 1.0%`) are flagged as a knee in `benchmark_summary.json` (`knee_detection.detected`); for strict CI error-budget gates, additionally assert `max(s["metrics"]["error_rate"] for s in summary["steps"]) <= 1.0`.
 
 ---
 

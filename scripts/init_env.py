@@ -17,6 +17,7 @@ import argparse
 import os
 import secrets
 import stat
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,12 +35,25 @@ BENCH_USE_ENV_PROXY=false
 """
 
 
-def _chmod_owner_only(path: Path) -> None:
-    if os.name == "posix":
+def _write_secret_file(path: Path, content: str) -> None:
+    """Write sensitive file atomically with owner-only (0600) permissions before writing bytes."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp.")
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+        if os.name == "posix":
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except Exception:
         try:
-            path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+        raise
 
 
 def _render_env_content(
@@ -55,6 +69,8 @@ def _render_env_content(
             lines.append(f'MCP_API_TOKENS=["{mcp_token}"]')
         elif line.startswith("APPROVAL_API_TOKEN="):
             lines.append(f"APPROVAL_API_TOKEN={approval_token}")
+        elif line.startswith("APPROVAL_API_TOKENS="):
+            lines.append(f'APPROVAL_API_TOKENS=["{approval_token}"]')
         elif admin_token and line.startswith("ADMIN_API_TOKENS="):
             lines.append(f'ADMIN_API_TOKENS=["{admin_token}"]')
         else:
@@ -117,20 +133,18 @@ def main(argv: list[str] | None = None) -> int:
             approval_token=approval_token,
             admin_token=admin_token,
         )
-        env_path.write_text(rendered, encoding="utf-8")
-        _chmod_owner_only(env_path)
+        _write_secret_file(env_path, rendered)
         print(f"[ok]   Wrote {env_path}")
-        print(f"       MCP_API_TOKENS[0]  = {_mask(mcp_token)} (48 hex chars)")
-        print(f"       APPROVAL_API_TOKEN = {_mask(approval_token)} (48 hex chars)")
+        print(f"       MCP_API_TOKENS[0]     = {_mask(mcp_token)} (48 hex chars)")
+        print(f"       APPROVAL_API_TOKENS[0]= {_mask(approval_token)} (48 hex chars)")
         if admin_token:
-            print(f"       ADMIN_API_TOKENS[0]= {_mask(admin_token)} (48 hex chars)")
+            print(f"       ADMIN_API_TOKENS[0]   = {_mask(admin_token)} (48 hex chars)")
 
     if not args.no_bench_file:
         if bench_path.exists() and not args.force:
             print(f"[skip] {bench_path} already exists (pass --force to overwrite).")
         else:
-            bench_path.write_text(_BENCH_TEMPLATE, encoding="utf-8")
-            _chmod_owner_only(bench_path)
+            _write_secret_file(bench_path, _BENCH_TEMPLATE)
             print(f"[ok]   Wrote {bench_path} (populate BENCH_LLM_API_KEY / BENCH_MCP_TOKEN as needed)")
 
     print("\nNext steps:")
