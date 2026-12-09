@@ -67,10 +67,12 @@ async def add_model_config(model: AIModelConfig):
             save_user_model_configs(configs)
             await AIAdapterFactory.invalidate(model.id)
             return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(config)}
+    was_empty = not configs
     data = await _fill_context_window(data)
     configs.append(data)
     save_user_model_configs(configs)
-    await AIAdapterFactory.invalidate(model.id)
+    # Adding the first stored model supersedes any environment preset, so evict all cached adapters.
+    await AIAdapterFactory.invalidate(None if was_empty else model.id)
     return {"success": True, "message": tr("模型配置已添加", "Model added"), "config": sanitize_model_config(data)}
 
 

@@ -27,7 +27,7 @@ require_writable() {
 
 require_writable /app/data
 require_writable /app/reports
-require_writable /app/test_plans
+# /app/test_plans may be mounted read-only or host-owned in CI for pre-existing .jmx plans.
 require_writable /app/test_data
 require_writable /app/capacity_searches
 require_writable /app/logs

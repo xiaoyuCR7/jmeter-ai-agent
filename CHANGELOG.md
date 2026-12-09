@@ -4,7 +4,7 @@ All notable changes to **jmeter-ai-agent** are documented in this file.
 
 ## [Unreleased]
 
-- **Approval token**: `APPROVAL_API_TOKEN` still decides tickets when `APPROVAL_API_TOKENS` is empty, even if `ADMIN_API_TOKENS` is set. It does not gain admin routes in that case. A non-empty `APPROVAL_API_TOKENS` still ignores the single value, now with a startup warning and `401 legacy_approval_token_ignored`.
+- **Approval token**: `APPROVAL_API_TOKEN` still decides tickets when `APPROVAL_API_TOKENS` is empty, even if `ADMIN_API_TOKENS` is set. It does not gain admin routes in that case. A non-empty `APPROVAL_API_TOKENS` still ignores a distinct single value not in that list, now with a startup warning and `401 legacy_approval_token_ignored` (matching values written by `scripts/init_env.py` do not warn and stay valid via `APPROVAL_API_TOKENS`).
 - **Server model preset**: `AI_MODEL_ID` / `AI_MODEL` / `AI_MODEL_API_KEY` (or `AI_MODEL_API_KEY_ENV`) supplies an in-memory model when `ai_models_config.json` is empty, so MCP tools can call the internal model without an admin token. `MCP_API_TOKENS` still cannot `POST /api/v1/ai/model-configs` or trigger stored-report reanalysis.
 - **`verify_report_claims`**: a finished check with `valid: false` is a successful MCP result. Parameter and lookup failures stay `isError: true`.
 - **Data volumes**: the non-root image (uid 10001) checks that SQLite and volume directories are writable and exits with a `chown` hint instead of `sqlite3.OperationalError: unable to open database file`.

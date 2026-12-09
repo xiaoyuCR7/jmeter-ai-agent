@@ -22,6 +22,7 @@ services:
       ADMIN_API_TOKENS: ${ADMIN_API_TOKENS:-[]}
       # Optional server model. Used only when /app/data/ai_models_config.json is empty.
       # AI_MODEL_API_KEY is the secret; the process references it as env:AI_MODEL_API_KEY and does not write it to the volume.
+      # If you set AI_MODEL_API_KEY_ENV to another variable name, also supply that variable to the container (e.g. via .env.bench or an explicit environment entry).
       AI_MODEL_ID: ${AI_MODEL_ID:-}
       AI_MODEL_NAME: ${AI_MODEL_NAME:-}
       AI_MODEL: ${AI_MODEL:-}
