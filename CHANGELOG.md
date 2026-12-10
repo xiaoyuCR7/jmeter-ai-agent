@@ -4,6 +4,7 @@ All notable changes to **jmeter-ai-agent** are documented in this file.
 
 ## [Unreleased]
 
+- **Local desktop start**: `start.sh` is executable, so `./start.sh` from a fresh clone runs on Linux and macOS.
 - **Local desktop start**: the Vite dev proxy resolves the backend target from `HOST`/`PORT` (falling back to `jmeter-agent-backend/.env`, defaulting to `127.0.0.1:8000`, and bracketing IPv6 literals such as `::1`) while preserving the browser's `Host` header (`changeOrigin: false`) for `TrustedHostMiddleware`. Proxying to `localhost` fails when that name resolves to `::1` first, because Node does not retry IPv4, so the opened page cannot sign in or import a spec.
 - **OpenAPI import**: an integral float such as `1.0` counts as a JSON Schema integer in a merged `allOf` example, default, or enum. Fractional numbers and booleans still do not. Enum candidates are not scanned a second time against the enum they were taken from.
 - **Local desktop start**: `./start.sh` treats only a listening TCP socket as “port in use”, and it does not print success if the backend or Vite exits after its probe but before both are still running.

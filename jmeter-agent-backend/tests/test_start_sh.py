@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parents[2]
 START = ROOT / 'start.sh'
 
 
+def test_start_sh_is_executable_in_git():
+    """README tells Linux and macOS to run ./start.sh. A 644 blob fails that with Permission denied."""
+    completed = subprocess.run(
+        ['git', 'ls-files', '-s', 'start.sh'], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert completed.stdout.startswith('100755 '), completed.stdout
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='start.sh is POSIX; Windows starts from start.bat')
 def test_port_preflight_asks_lsof_for_listening_tcp_only(tmp_path):
     fake_bin = tmp_path / 'bin'
