@@ -834,13 +834,59 @@ async def test_invalid_operation_fields_skip_one_endpoint_instead_of_the_spec(im
             'requestBody': {'required': True, 'content': {'application/json': {'schema': {
                 'type': 'object', 'required': list(properties), 'properties': properties}}}},
             'responses': {'200': {'description': 'ok'}}}}
-    document['paths']['/health'] = {'get': {'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/health'] = {'get': {
+        'parameters': [{'name': 'probe', 'in': 'query', 'required': True, 'schema': {'type': 'string'}}],
+        'responses': {'200': {'description': 'ok'}}}}
     result = await OpenAPIImporter().import_from_dict(document)
     assert result.success, result.error
     root = ET.parse(result.jmx_paths[0]).getroot()
     paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
-    assert '/v1/health' in paths
+    assert '/v1/health?probe=sample' in paths
     assert not any('/broken-' in path for path in paths)
     assert any('Skipped' in warning and '/broken-0' in warning for warning in result.warnings)
-    assert not any('using placeholder' in warning for warning in result.warnings)
+    assert not any('/broken-' in warning and 'using placeholder' in warning for warning in result.warnings)
     assert result.endpoints_built >= 1
+
+
+@pytest.mark.asyncio
+async def test_all_of_validates_preserved_enum_candidates_against_both_branches(imported):
+    document = spec()
+    document['paths']['/enum-second-valid'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['a'],
+                        'enum': [{'a': 1}, {'a': 1, 'b': 2}],
+                        'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['b'],
+                        'properties': {'b': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/enum-none-valid'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['a'],
+                        'enum': [{'a': 1}, {'a': 1, 'b': 'wrong-type'}],
+                        'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['b'],
+                        'properties': {'b': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/enum-second-valid' in paths
+    assert '/v1/enum-none-valid' not in paths
+    valid_sampler = next(s for s in root.findall('.//HTTPSamplerProxy')
+                         if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/enum-second-valid')
+    body = json.loads(valid_sampler.find(".//stringProp[@name='Argument.value']").text)
+    assert body == {'payload': {'a': 1, 'b': 2}}
+    assert any('Skipped' in warning and '/enum-none-valid' in warning for warning in result.warnings)
