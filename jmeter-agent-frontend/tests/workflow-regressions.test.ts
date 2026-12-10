@@ -68,6 +68,43 @@ describe('workflow SSE', () => {
   })
 })
 
+describe('openapi import result', () => {
+  function outcome(data: Record<string, unknown>, lang: 'en' | 'zh') {
+    const context = {
+      workflowResult: ref(null), importResult: ref(data),
+      L: (zh: string, en: string) => lang === 'zh' ? zh : en, computed: (getter: () => unknown) => ({ get value() { return getter() } }),
+    }
+    return setupFunctions('StartFromDocument', ['result'], context).result.value
+  }
+
+  it('counts operations written into the plan and keeps skip and placeholder warnings', () => {
+    const warnings = [
+      'Skipped POST /login: password has no example/default; a credential was not invented',
+      'GET /users: parameter id has no example/default; using placeholder \'sample\'',
+    ]
+    const data = { success: true, project_id: 'p1', project_name: 'Petstore', endpoints_found: 19, endpoints_built: 9, warnings }
+    const en = outcome(data, 'en')
+    const zh = outcome(data, 'zh')
+    expect(en.title).toBe('Partial import')
+    expect(zh.title).toBe('部分导入')
+    expect(en.detail).toContain('Wrote 9 of 19')
+    expect(en.detail).toContain('skipped 10')
+    expect(en.detail).not.toBe('Project "Petstore", 19 endpoints')
+    expect(zh.detail).toContain('19')
+    expect(zh.detail).toContain('9')
+    expect(zh.detail).toContain('10')
+    expect(en.warnings).toEqual(warnings)
+    expect(zh.warnings).toEqual(warnings)
+  })
+
+  it('says every parsed operation was written only when none were skipped', () => {
+    const en = outcome({ success: true, project_id: 'p1', project_name: 'Clock', endpoints_found: 2, endpoints_built: 2, warnings: [] }, 'en')
+    expect(en.title).toBe('Import complete')
+    expect(en.detail).toContain('Wrote 2 of 2')
+    expect(en.detail).toContain('skipped 0')
+  })
+})
+
 function workflowContext(response: any) {
   return { api: { runAIWorkflowStream: vi.fn().mockResolvedValue(response) },
     workflowApiDoc: ref('api doc'), workflowRequirements: ref('test'), selectedModel: ref(''),

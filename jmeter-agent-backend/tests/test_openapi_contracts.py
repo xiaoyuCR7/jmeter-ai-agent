@@ -259,8 +259,13 @@ async def imported(tmp_path, monkeypatch):
     await db.init_db()
     execute = AsyncMock(return_value=SimpleNamespace(id='fake-run', status=SimpleNamespace(value='completed'), error_message=None))
     monkeypatch.setattr(lifecycle.execution_lifecycle, 'execute', execute)
-    yield SimpleNamespace(execute=execute, store=store)
-    await engine.dispose()
+    from app.core import text
+    lang = text.set_lang('en')
+    try:
+        yield SimpleNamespace(execute=execute, store=store)
+    finally:
+        text.reset_lang(lang)
+        await engine.dispose()
 
 
 def test_standard_http_bearer_and_local_refs_are_parsed():
@@ -725,3 +730,163 @@ async def test_all_of_merges_nested_object_properties_and_rejects_conflicting_sc
     )
     body = json.loads(nested_sampler.find(".//stringProp[@name='Argument.value']").text)
     assert body == {'payload': {'a': 1, 'b': 1}}
+
+
+@pytest.mark.asyncio
+async def test_import_counts_written_operations_separately_from_parsed_ones(imported):
+    document = spec()
+    document['paths']['/health'] = {'get': {'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/login'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['password'],
+            'properties': {'password': {'type': 'string', 'format': 'password'}}}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    assert result.endpoints_found == 3
+    assert result.endpoints_built == 2
+    assert result.endpoints_found - result.endpoints_built == 1
+    dumped = result.model_dump()
+    assert dumped['endpoints_built'] == 2
+    assert any('Skipped' in warning and '/login' in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_all_of_keeps_object_example_and_refuses_extra_properties(imported):
+    document = spec()
+    document['paths']['/kept-example'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'additionalProperties': False,
+                        'required': ['password'],
+                        'example': {'password': 'from-spec', 'id': 7},
+                        'properties': {
+                            'password': {'type': 'string', 'format': 'password'},
+                            'id': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {'type': 'object', 'required': ['id'],
+                                'properties': {'id': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/closed-allof'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {'type': 'object', 'additionalProperties': False, 'required': ['a'],
+                                'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {'type': 'object', 'required': ['b'],
+                                'properties': {'b': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/kept-example' in paths
+    assert '/v1/closed-allof' not in paths
+    kept = next(s for s in root.findall('.//HTTPSamplerProxy')
+                if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/kept-example')
+    body = json.loads(kept.find(".//stringProp[@name='Argument.value']").text)
+    assert body['payload'] == {'password': 'from-spec', 'id': 7}
+    assert 'sample' not in json.dumps(body)
+
+
+@pytest.mark.asyncio
+async def test_password_format_on_a_composed_string_is_not_replaced_with_sample(imported):
+    document = spec()
+    document['paths']['/pin'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['pin'],
+            'properties': {'pin': {'format': 'password', 'oneOf': [{'type': 'string'}]}}}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/known-pin'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'type': 'object', 'required': ['pin'],
+            'properties': {'pin': {'format': 'password', 'oneOf': [
+                {'type': 'string', 'example': 'from-spec'}]}}}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/known-pin' in paths
+    assert not any(path.startswith('/v1/pin') for path in paths)
+    known = next(s for s in root.findall('.//HTTPSamplerProxy')
+                 if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/known-pin')
+    body = json.loads(known.find(".//stringProp[@name='Argument.value']").text)
+    assert body['pin'] == 'from-spec'
+    assert any('/pin' in warning and 'not invented' in warning for warning in result.warnings)
+    assert not any("placeholder 'sample'" in warning or 'placeholder "sample"' in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_invalid_operation_fields_skip_one_endpoint_instead_of_the_spec(imported):
+    document = spec()
+    # Each of these synthesizes about 60 KiB and then fails request validation.
+    # That work must not be charged to the import budget, or the healthy sibling is skipped too.
+    for idx in range(9):
+        properties = {f'field{n}': {'type': 'string', 'minLength': 1024} for n in range(60)}
+        document['paths'][f'/broken-{idx}'] = {'post': {
+            'summary': ['not-a-name'],
+            'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+                'type': 'object', 'required': list(properties), 'properties': properties}}}},
+            'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/health'] = {'get': {
+        'parameters': [{'name': 'probe', 'in': 'query', 'required': True, 'schema': {'type': 'string'}}],
+        'responses': {'200': {'description': 'ok'}}}}
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/health?probe=sample' in paths
+    assert not any('/broken-' in path for path in paths)
+    assert any('Skipped' in warning and '/broken-0' in warning for warning in result.warnings)
+    assert not any('/broken-' in warning and 'using placeholder' in warning for warning in result.warnings)
+    assert result.endpoints_built >= 1
+
+
+@pytest.mark.asyncio
+async def test_all_of_validates_preserved_enum_candidates_against_both_branches(imported):
+    document = spec()
+    document['paths']['/enum-second-valid'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['a'],
+                        'enum': [{'a': 1}, {'a': 1, 'b': 2}],
+                        'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['b'],
+                        'properties': {'b': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/enum-none-valid'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['a'],
+                        'enum': [{'a': 1}, {'a': 1, 'b': 'wrong-type'}],
+                        'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {
+                    'payload': {
+                        'type': 'object', 'required': ['b'],
+                        'properties': {'b': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    paths = [node.text or '' for node in root.findall(".//stringProp[@name='HTTPSampler.path']")]
+    assert '/v1/enum-second-valid' in paths
+    assert '/v1/enum-none-valid' not in paths
+    valid_sampler = next(s for s in root.findall('.//HTTPSamplerProxy')
+                         if s.find("stringProp[@name='HTTPSampler.path']").text == '/v1/enum-second-valid')
+    body = json.loads(valid_sampler.find(".//stringProp[@name='Argument.value']").text)
+    assert body == {'payload': {'a': 1, 'b': 2}}
+    assert any('Skipped' in warning and '/enum-none-valid' in warning for warning in result.warnings)

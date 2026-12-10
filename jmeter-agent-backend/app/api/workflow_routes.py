@@ -77,7 +77,9 @@ async def openapi_import(request: dict):
     - {"spec": {...}} — parses spec dict directly
     - {"url": "...", "project_name": "..."}
 
-    Returns ImportResult with project_id, endpoints_found, auth_detected, jmx_paths. Nothing runs.
+    Returns ImportResult with project_id, endpoints_found, endpoints_built, warnings, auth_detected, jmx_paths.
+    endpoints_found is how many operations were in the spec. endpoints_built is how many were written.
+    Nothing runs.
     """
     url = request.get("url", "")
     spec_dict = request.get("spec")
