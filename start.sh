@@ -79,13 +79,32 @@ FRONTEND_PID=$!
 
 listening() {
     python3 - "$1" "$2" "$3" <<'PY'
-import sys, urllib.request
+import signal, sys, time, urllib.request
 url, needle, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+if timeout <= 0:
+    sys.exit(1)
+probe_deadline = time.monotonic() + timeout
+def _on_timeout(_signum, _frame):
+    raise TimeoutError()
+signal.signal(signal.SIGALRM, _on_timeout)
+signal.setitimer(signal.ITIMER_REAL, timeout)
 try:
     with urllib.request.urlopen(url, timeout=timeout) as response:
-        body = response.read().decode("utf-8", "replace")
+        chunks = []
+        while True:
+            if time.monotonic() >= probe_deadline:
+                sys.exit(1)
+            chunk = response.read(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        if time.monotonic() >= probe_deadline:
+            sys.exit(1)
+        body = b"".join(chunks).decode("utf-8", "replace")
 except Exception:
     sys.exit(1)
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
 sys.exit(0 if needle in body else 1)
 PY
 }
@@ -120,7 +139,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
             frontend_ok=1
         fi
     fi
-    if [ "$backend_ok" -eq 1 ] && [ "$frontend_ok" -eq 1 ]; then
+    if [ "$backend_ok" -eq 1 ] && [ "$frontend_ok" -eq 1 ] && [ "$SECONDS" -le "$deadline" ]; then
         ready=1
         break
     fi
