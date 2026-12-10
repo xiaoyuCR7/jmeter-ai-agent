@@ -38,9 +38,14 @@ def test_port_preflight_asks_lsof_for_listening_tcp_only(tmp_path):
 
 def test_vite_dev_proxy_targets_the_ipv4_loopback_the_backend_binds():
     text = (ROOT / 'jmeter-agent-frontend' / 'vite.config.ts').read_text(encoding='utf-8')
-    # start.sh probes 127.0.0.1 and the backend binds that address. A localhost target
-    # follows Node's first lookup, which can be ::1 with no IPv4 retry.
-    assert 'http://127.0.0.1:${process.env.PORT || 8000}' in text
+    # Default to 127.0.0.1 rather than localhost (which can resolve to ::1 with no IPv4 retry),
+    # while still honoring HOST/PORT from process.env or jmeter-agent-backend/.env (including ::1)
+    # and preserving the browser's Host header for TrustedHostMiddleware.
+    assert "backendEnv.HOST?.trim() || '127.0.0.1'" in text
+    assert "loadEnv(mode, resolve(__dirname, '../jmeter-agent-backend'), '')" in text
+    assert 'targetHost.includes(\':\') ? `[${targetHost}]` : targetHost' in text
+    assert 'changeOrigin: false' in text
+    assert 'changeOrigin: true' not in text
     assert 'http://localhost:' not in text
 
 
