@@ -216,12 +216,13 @@ async def delete_test_plan(plan_id: str):
     if plan_id not in store.test_plans:
         raise HTTPException(status_code=404, detail="Test plan not found")
     
-    plan = store.test_plans[plan_id]
-    await _delete_test_plan_from_db(plan_id)
-    # Delete JMX file
-    if os.path.exists(plan.jmx_path):
-        os.remove(plan.jmx_path)
-    
+    async with await _plan_save_lock(plan_id):
+        plan = store.test_plans.get(plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Test plan not found")
+        await _delete_test_plan_from_db(plan_id)
+        if os.path.exists(plan.jmx_path):
+            os.remove(plan.jmx_path)
     return {"success": True}
 
 
@@ -246,7 +247,9 @@ async def _update_jmx_tree_locked(plan, request):
     that a failed save would have to take back. The bytes are written in binary so a platform
     newline translation cannot disagree with the bytes just produced.
     """
-    temp_path = plan.jmx_path + ".tmp"
+    # Not plan.jmx.tmp: a trial fix publishes that same name and does not take this lock.
+    temp_path = f'{plan.jmx_path}.{uuid.uuid4().hex}.tmp'
+    published = False
     try:
         jmx_content = build_jmx(request.tree.model_dump() if hasattr(request.tree, "model_dump") else request.tree)
         written = jmx_content.encode('utf-8')
@@ -256,23 +259,37 @@ async def _update_jmx_tree_locked(plan, request):
         executed = jmx_lint.executed_load(written)
         unresolved = set(executed.pop('_unresolved', ()) or ())
         executed.pop('open_loop', None)
+        # An unreadable count stays out of the stored plan. Writing null would make a later
+        # suggestion treat "unknown" as the default of 10 users. Analysis still reads the file.
         for key in unresolved:
-            executed[key] = None
-        load_fields = {key: value for key, value in executed.items() if key in plan.test_config.model_fields}
+            executed.pop(key, None)
+        load_fields = {key: value for key, value in executed.items()
+                       if key in plan.test_config.model_fields and value is not None}
         config = plan.test_config.model_copy(update=load_fields) if load_fields else plan.test_config
         fields = {}
         if request.name and request.name != plan.name:
             fields['name'] = request.name
         if config.model_dump() != plan.test_config.model_dump():
             fields['test_config'] = config
+        if store.test_plans.get(plan.id) is None:
+            raise HTTPException(status_code=404, detail="Test plan not found")
         if fields:
             await _persist_test_plan(plan.model_copy(update=fields))
-        os.replace(temp_path, plan.jmx_path)
+        try:
+            os.replace(temp_path, plan.jmx_path)
+            published = True
+        except Exception:
+            if fields:
+                current = store.test_plans.get(plan.id)
+                if current is not None:
+                    await _persist_test_plan(current.model_copy(update={
+                        'name': plan.name, 'test_config': plan.test_config}))
+            raise
         return {"success": True, "message": "JMX updated successfully"}
     except Exception as error:
-        if os.path.exists(temp_path):
+        if not published and os.path.exists(temp_path):
             os.remove(temp_path)
-        if isinstance(error, ServiceError):
+        if isinstance(error, (ServiceError, HTTPException)):
             raise
         raise HTTPException(status_code=500, detail=f"Failed to update JMX: {error}") from error
 

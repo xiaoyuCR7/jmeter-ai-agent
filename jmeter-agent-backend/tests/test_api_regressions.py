@@ -181,6 +181,46 @@ async def test_saving_an_edited_thread_group_updates_the_recorded_load(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_a_failed_publish_restores_the_stored_load(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import APIEndpoint, TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    content = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /api/unknown', method='GET', path='/api/unknown')],
+        TestConfig(test_type='baseline', concurrent_users=10, duration_seconds=300),
+        'https://reqres.in')
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_bytes(content.encode('utf-8'))
+    original = jmx.read_bytes()
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Imported', jmx_path=str(jmx),
+                        created_at=datetime.now(),
+                        test_config=TestConfig(test_type='baseline', concurrent_users=10, duration_seconds=300),
+                        endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    saved = []
+
+    async def persist(updated):
+        plan_routes.store.test_plans[updated.id] = updated
+        saved.append(updated)
+
+    def fail_replace(src, dst):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', persist)
+    monkeypatch.setattr(plan_routes.os, 'replace', fail_replace)
+    tree = plan_routes.parse_jmx(str(jmx))
+    group = next(child for child in tree['children'] if child.get('testclass') == 'ThreadGroup')
+    group['properties']['ThreadGroup.num_threads'] = '1'
+    group['properties']['loops'] = 1
+    group['properties']['ThreadGroup.scheduler'] = False
+    with pytest.raises(HTTPException):
+        await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree))
+    assert [item.test_config.concurrent_users for item in saved] == [1, 10]
+    assert jmx.read_bytes() == original
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.asyncio
 async def test_a_failed_save_does_not_restore_over_a_newer_file(monkeypatch, tmp_path):
     from app.api import plan_routes
     from app.models.schemas import TestConfig, TestPlanInfo, UpdateJMXTreeRequest
