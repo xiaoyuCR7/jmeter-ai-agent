@@ -15,7 +15,8 @@ FRONTEND_PORT=3000
 port_in_use() {
     local port="$1"
     if command -v lsof >/dev/null 2>&1; then
-        lsof -i ":$port" >/dev/null 2>&1 && return 0
+        # Listening TCP only. A UDP socket, or a connection whose remote port is this number, is not a bind conflict.
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
     elif command -v ss >/dev/null 2>&1; then
         ss -tlnp 2>/dev/null | grep -q ":$port " && return 0
     fi
@@ -140,6 +141,12 @@ while [ "$SECONDS" -lt "$deadline" ]; do
         fi
     fi
     if [ "$backend_ok" -eq 1 ] && [ "$frontend_ok" -eq 1 ] && [ "$SECONDS" -le "$deadline" ]; then
+        # The backend can exit after its health response while the frontend probe is still running.
+        if ! kill -0 "$BACKEND_PID" 2>/dev/null || ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
+            echo "ERROR: A service exited while startup was being checked. See the messages above."
+            cleanup
+            exit 1
+        fi
         ready=1
         break
     fi

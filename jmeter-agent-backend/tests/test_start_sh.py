@@ -1,0 +1,42 @@
+"""start.sh preflight and readiness guards used by the local desktop demo."""
+import os
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+START = ROOT / 'start.sh'
+
+
+def test_port_preflight_asks_lsof_for_listening_tcp_only(tmp_path):
+    fake_bin = tmp_path / 'bin'
+    fake_bin.mkdir()
+    log = tmp_path / 'lsof-args'
+    lsof = fake_bin / 'lsof'
+    lsof.write_text(
+        '#!/bin/sh\n'
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        'exit 0\n',
+        encoding='utf-8')
+    lsof.chmod(0o755)
+    script = START.read_text(encoding='utf-8')
+    start = script.index('port_in_use()')
+    end = script.index('echo "Checking backend port')
+    probe = script[start:end] + 'port_in_use 3000\n'
+    env = os.environ.copy()
+    env['PATH'] = str(fake_bin) + os.pathsep + env.get('PATH', '')
+    completed = subprocess.run(['bash', '-c', probe], env=env, capture_output=True, text=True)
+    assert completed.returncode == 0
+    recorded = log.read_text(encoding='utf-8')
+    assert '-iTCP:3000' in recorded
+    assert '-sTCP:LISTEN' in recorded
+    assert '-i :3000' not in recorded and '-i:3000' not in recorded
+
+
+def test_readiness_rechecks_both_processes_before_the_success_banner():
+    text = START.read_text(encoding='utf-8')
+    gate = text.index('A service exited while startup was being checked')
+    ready = text.index('ready=1', gate)
+    banner = text.index('Services started successfully!')
+    assert gate < ready < banner
+    assert 'kill -0 "$BACKEND_PID"' in text[gate - 400:ready]
+    assert 'kill -0 "$FRONTEND_PID"' in text[gate - 400:ready]

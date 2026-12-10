@@ -890,3 +890,49 @@ async def test_all_of_validates_preserved_enum_candidates_against_both_branches(
     body = json.loads(valid_sampler.find(".//stringProp[@name='Argument.value']").text)
     assert body == {'payload': {'a': 1, 'b': 2}}
     assert any('Skipped' in warning and '/enum-none-valid' in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_all_of_accepts_integral_floats_and_rejects_fractions_and_booleans(imported):
+    document = spec()
+    def payload(example):
+        return {'post': {
+            'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+                'allOf': [
+                    {'type': 'object', 'required': ['payload'], 'properties': {'payload': {
+                        'type': 'object', 'required': ['a'], 'example': example,
+                        'properties': {'a': {'type': 'integer'}}}}},
+                    {'type': 'object', 'required': ['payload'], 'properties': {'payload': {
+                        'type': 'object', 'required': ['a'],
+                        'properties': {'a': {'type': 'integer'}}}}},
+                ]}}}},
+            'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/integral'] = payload({'a': 1.0})
+    document['paths']['/integral-enum'] = {'post': {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+            'allOf': [
+                {'type': 'object', 'required': ['payload'], 'properties': {'payload': {
+                    'type': 'object', 'required': ['a'], 'enum': [{'a': 1.0}],
+                    'properties': {'a': {'type': 'integer'}}}}},
+                {'type': 'object', 'required': ['payload'], 'properties': {'payload': {
+                    'type': 'object', 'required': ['a'],
+                    'properties': {'a': {'type': 'integer'}}}}},
+            ]}}}},
+        'responses': {'200': {'description': 'ok'}}}}
+    document['paths']['/fraction'] = payload({'a': 1.5})
+    document['paths']['/bool-int'] = payload({'a': True})
+    result = await OpenAPIImporter().import_from_dict(document)
+    assert result.success, result.error
+    root = ET.parse(result.jmx_paths[0]).getroot()
+    bodies = {}
+    for sampler in root.findall('.//HTTPSamplerProxy'):
+        path = sampler.find("stringProp[@name='HTTPSampler.path']").text or ''
+        raw = sampler.find(".//stringProp[@name='Argument.value']")
+        if raw is not None and raw.text:
+            bodies[path] = json.loads(raw.text)
+    assert bodies['/v1/integral']['payload']['a'] == 1
+    assert bodies['/v1/integral-enum']['payload']['a'] == 1
+    assert '/v1/fraction' not in bodies
+    assert '/v1/bool-int' not in bodies
+    assert any('/fraction' in warning for warning in result.warnings)
+    assert any('/bool-int' in warning for warning in result.warnings)
