@@ -97,6 +97,65 @@ async def test_stream_writer_close_cancellation_does_not_race_or_block_event_loo
 
 
 @pytest.mark.asyncio
+async def test_stream_writer_close_waits_for_handles_when_cancelled_during_finally(tmp_path):
+    jtl_path = tmp_path / "result.jtl"
+    stream_path = tmp_path / "stream.jsonl"
+    writer = AsyncBufferedStreamWriter(jtl_path, stream_path, asyncio.Event())
+    writer.start()
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_io_lock():
+        with writer._io_lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=2.0)
+
+    # Drain writer task first so close() enters finally directly and blocks on _io_lock.
+    assert writer._task is not None
+    await writer._queue.put(None)
+    await writer._task
+
+    holder = threading.Thread(target=hold_io_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=1.0)
+
+    close_task = asyncio.create_task(writer.close())
+    await asyncio.sleep(0.02)
+    # Cancel while close() is awaiting the shielded _close_handles executor future.
+    close_task.cancel()
+    await asyncio.sleep(0.02)
+    assert not close_task.done(), "close() must not return while handles are still open"
+
+    unblock_timer = threading.Timer(0.12, release_lock.set)
+    unblock_timer.start()
+
+    ticks = 0
+    stop_ticker = asyncio.Event()
+
+    async def _ticker():
+        nonlocal ticks
+        while not stop_ticker.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+    finally:
+        stop_ticker.set()
+        await ticker_task
+        unblock_timer.cancel()
+        holder.join(timeout=1.0)
+
+    assert ticks >= 2, f"Event loop stalled during cancelled finally cleanup (ticks={ticks})"
+    assert writer._jtl_file is None
+    assert writer._stream_file is None
+    assert writer._jtl_writer is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "field,bad_value,expected_msg",
     [

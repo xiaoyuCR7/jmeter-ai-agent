@@ -176,5 +176,15 @@ class AsyncBufferedStreamWriter:
         finally:
             # Offload _close_handles to a worker thread so waiting for an in-flight
             # _flush_batch to release _io_lock never blocks the asyncio event loop.
+            # Keep awaiting completion even if additional cancellation arrives during
+            # shutdown, then re-raise the cancellation once handles are safely closed.
             close_future = asyncio.get_running_loop().run_in_executor(None, self._close_handles)
-            await asyncio.shield(close_future)
+            cancelled_exc: Optional[asyncio.CancelledError] = None
+            while not close_future.done():
+                try:
+                    await asyncio.shield(close_future)
+                except asyncio.CancelledError as exc:
+                    if cancelled_exc is None:
+                        cancelled_exc = exc
+            if cancelled_exc is not None:
+                raise cancelled_exc
