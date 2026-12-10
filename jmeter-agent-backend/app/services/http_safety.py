@@ -22,12 +22,29 @@ LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 CLOUD_METADATA_IPS = {
     ipaddress.ip_address("169.254.169.254"),
     ipaddress.ip_address("169.254.170.2"),
+    ipaddress.ip_address("100.100.100.200"),
     ipaddress.ip_address("fd00:ec2::254"),
 }
 
 _DEFAULT_PER_IP_CONNECT_CAP_SECONDS = 3.0
 _DEFAULT_DRAIN_MAX_BYTES = 4096
 _DEFAULT_DRAIN_TIMEOUT_SECONDS = 0.1
+
+
+def _normalize_host(host: str) -> str:
+    """Normalize a hostname to lowercase ASCII/IDNA without trailing dot (preserving IP literals)."""
+    cleaned = (host or "").strip().lower().rstrip(".")
+    if not cleaned:
+        return ""
+    try:
+        ipaddress.ip_address(cleaned)
+        return cleaned
+    except ValueError:
+        pass
+    try:
+        return cleaned.encode("idna").decode("ascii")
+    except UnicodeError:
+        return cleaned
 
 
 def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
@@ -208,12 +225,12 @@ class _PinnedNetworkBackend:
         per_ip_connect_cap: float = _DEFAULT_PER_IP_CONNECT_CAP_SECONDS,
     ):
         self._inner = inner
-        self._expected_host = expected_host.strip().lower().rstrip(".")
+        self._expected_host = _normalize_host(expected_host)
         self._pinned_ips = _order_ips_ipv4_first(pinned_ips)
         self._per_ip_connect_cap = max(0.2, float(per_ip_connect_cap))
 
     async def connect_tcp(self, host: str, port: int, timeout=None, local_address=None, **kwargs):
-        normalized = (host or "").strip().lower().rstrip(".")
+        normalized = _normalize_host(host)
         if normalized != self._expected_host:
             raise httpx.ConnectError(f"Unexpected callback host during connect: {host}")
         last_error: Exception | None = None
