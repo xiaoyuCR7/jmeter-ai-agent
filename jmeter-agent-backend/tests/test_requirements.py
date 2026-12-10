@@ -63,6 +63,24 @@ def test_exact_label_match_wins_over_substring_and_p90_is_supported():
     assert result.items[0].actual == 150 and result.verdict == 'pass'
 
 
+def test_a_plan_with_fewer_loops_than_required_is_incomplete(tmp_path):
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    from app.models.schemas import APIEndpoint, TestConfig
+    path = tmp_path / 'once.jmx'
+    path.write_text(JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /items', method='GET', path='/items')],
+        TestConfig(test_type='baseline', concurrent_users=1, ramp_up_seconds=0, duration_seconds=0, iterations=1),
+        'https://example.invalid'), encoding='utf-8')
+    requirements = req.PerformanceRequirements(
+        items=[item(value=1000)],
+        load_profile=req.LoadProfile(iterations=100, source='100 loops'))
+    result = req.evaluate_run(requirements, summary(), str(path))
+    assert result.verdict == 'incomplete'
+    assert [(gap.field, gap.expected, gap.actual) for gap in result.load_gaps] == [('iterations', 100, 1)]
+    # The same latency with no loop limit to compare still passes. A matching loop limit is not a gap.
+    assert req.evaluate(requirements, summary()).verdict == 'pass'
+
+
 def test_unmatched_transaction_or_empty_run_is_missing_not_passing():
     requirements = req.PerformanceRequirements(items=[item(scope='transaction', transaction='checkout')])
     assert req.evaluate(requirements, summary()).verdict == 'incomplete'

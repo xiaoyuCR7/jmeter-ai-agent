@@ -642,6 +642,32 @@ async def test_a_run_stopped_by_the_guard_says_why(env):
 
 
 @pytest.mark.asyncio
+async def test_prepare_records_the_edited_jmx_load(env):
+    from app.models.schemas import TestPlanInfo
+    env.path.write_text(
+        '<?xml version="1.0"?><jmeterTestPlan><hashTree>'
+        '<ThreadGroup testname="g" enabled="true">'
+        '<stringProp name="ThreadGroup.num_threads">1</stringProp>'
+        '<stringProp name="ThreadGroup.ramp_time">0</stringProp>'
+        '<boolProp name="ThreadGroup.scheduler">false</boolProp>'
+        '<stringProp name="ThreadGroup.duration">300</stringProp>'
+        '<elementProp name="ThreadGroup.main_controller" elementType="LoopController">'
+        '<boolProp name="LoopController.continue_forever">false</boolProp>'
+        '<stringProp name="LoopController.loops">1</stringProp>'
+        '</elementProp></ThreadGroup><hashTree/></hashTree></jmeterTestPlan>', encoding='utf-8')
+    lifecycle, _ = service()
+    await lifecycle.register_plan(TestPlanInfo(
+        id='editedplan', project_id='default', name='Edited', jmx_path=str(env.path),
+        created_at=datetime.now(), endpoints_count=1,
+        test_config=Config(test_type='baseline', concurrent_users=10, duration_seconds=300, ramp_up_seconds=60)))
+    prepared = await lifecycle.prepare(str(env.path), 'edited', test_plan_id='editedplan')
+    config = prepared.context_snapshot['test_config']
+    assert config['concurrent_users'] == 1 and config['iterations'] == 1 and config['duration_seconds'] == 0
+    assert store.get_test_plan('editedplan').test_config.concurrent_users == 10
+    await lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_run_can_use_another_thread_count_without_changing_the_plan(env):
     lifecycle, _ = service()
     env.path.write_bytes(b'<?xml version="1.0"?><jmeterTestPlan><hashTree><ThreadGroup testname="g">'

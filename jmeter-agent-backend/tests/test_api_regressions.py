@@ -153,6 +153,125 @@ async def test_saving_tree_with_new_name_persists_the_rename(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_saving_an_edited_thread_group_updates_the_recorded_load(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import APIEndpoint, TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    content = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /api/unknown', method='GET', path='/api/unknown')],
+        TestConfig(test_type='baseline', concurrent_users=10, duration_seconds=300),
+        'https://reqres.in')
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_text(content, encoding='utf-8')
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Imported', jmx_path=str(jmx),
+                        created_at=datetime.now(),
+                        test_config=TestConfig(test_type='baseline', concurrent_users=10, duration_seconds=300),
+                        endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    persisted = []
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', AsyncMock(side_effect=persisted.append))
+    tree = plan_routes.parse_jmx(str(jmx))
+    group = next(child for child in tree['children'] if child.get('testclass') == 'ThreadGroup')
+    group['properties']['ThreadGroup.num_threads'] = '1'
+    group['properties']['loops'] = 1
+    group['properties']['ThreadGroup.scheduler'] = False
+    await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree))
+    saved = persisted[-1].test_config
+    assert saved.concurrent_users == 1 and saved.iterations == 1 and saved.duration_seconds == 0
+
+
+@pytest.mark.asyncio
+async def test_an_open_loop_clears_the_stored_iteration_limit(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import APIEndpoint, TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    content = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /api/unknown', method='GET', path='/api/unknown')],
+        TestConfig(test_type='baseline', concurrent_users=1, ramp_up_seconds=0, duration_seconds=0, iterations=1),
+        'https://reqres.in')
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_text(content, encoding='utf-8')
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Once', jmx_path=str(jmx),
+                        created_at=datetime.now(),
+                        test_config=TestConfig(test_type='baseline', concurrent_users=1, duration_seconds=0, iterations=1),
+                        endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    persisted = []
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', AsyncMock(side_effect=persisted.append))
+    tree = plan_routes.parse_jmx(str(jmx))
+    group = next(child for child in tree['children'] if child.get('testclass') == 'ThreadGroup')
+    group['properties']['loops'] = -1
+    group['properties']['ThreadGroup.scheduler'] = True
+    group['properties']['ThreadGroup.duration'] = '300'
+    await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree))
+    assert persisted[-1].test_config.iterations is None
+    assert persisted[-1].test_config.duration_seconds == 300
+
+
+@pytest.mark.asyncio
+async def test_a_failed_publish_restores_the_stored_load(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import APIEndpoint, TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    content = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /api/unknown', method='GET', path='/api/unknown')],
+        TestConfig(test_type='baseline', concurrent_users=10, duration_seconds=300),
+        'https://reqres.in')
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_bytes(content.encode('utf-8'))
+    original = jmx.read_bytes()
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Imported', jmx_path=str(jmx),
+                        created_at=datetime.now(),
+                        test_config=TestConfig(test_type='baseline', concurrent_users=10, duration_seconds=300),
+                        endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    saved = []
+
+    async def persist(updated):
+        plan_routes.store.test_plans[updated.id] = updated
+        saved.append(updated)
+
+    def fail_replace(src, dst):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', persist)
+    monkeypatch.setattr(plan_routes.os, 'replace', fail_replace)
+    tree = plan_routes.parse_jmx(str(jmx))
+    group = next(child for child in tree['children'] if child.get('testclass') == 'ThreadGroup')
+    group['properties']['ThreadGroup.num_threads'] = '1'
+    group['properties']['loops'] = 1
+    group['properties']['ThreadGroup.scheduler'] = False
+    with pytest.raises(HTTPException):
+        await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree))
+    assert [item.test_config.concurrent_users for item in saved] == [1, 10]
+    assert jmx.read_bytes() == original
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_save_does_not_restore_over_a_newer_file(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_text('<jmeterTestPlan><hashTree><TestPlan testclass="TestPlan" testname="P"/><hashTree/></hashTree></jmeterTestPlan>',
+                   encoding='utf-8')
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Old', jmx_path=str(jmx),
+                        created_at=datetime.now(), test_config=TestConfig(test_type='baseline'), endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    newer = b'<jmeterTestPlan><hashTree><TestPlan testclass="TestPlan" testname="Newer"/><hashTree/></hashTree></jmeterTestPlan>'
+
+    async def lose_the_race(_plan):
+        jmx.write_bytes(newer)
+        raise RuntimeError('version conflict')
+
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', lose_the_race)
+    tree = plan_routes.parse_jmx(str(jmx))
+    with pytest.raises(HTTPException):
+        await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree, name='Renamed'))
+    assert jmx.read_bytes() == newer
+
+
+@pytest.mark.asyncio
 async def test_failed_tree_save_keeps_the_old_file(monkeypatch, tmp_path):
     from app.api import plan_routes
     from app.models.schemas import TestConfig, TestPlanInfo, UpdateJMXTreeRequest

@@ -156,6 +156,105 @@ def test_every_analysis_path_reads_the_same_block():
     assert '运行诊断' in text and '配置负载' in text and 'slowest_samples' in text
 
 
+def test_utf16_jmx_and_an_unreadable_loop_stay_distinct():
+    from app.services.evidence import resolve_run_load, _rate_limit_note
+    from app.services.jmeter.jmx_lint import executed_load
+    body = '''<?xml version="1.0" encoding="UTF-16"?>
+<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+  <stringProp name="ThreadGroup.num_threads">3</stringProp>
+  <boolProp name="ThreadGroup.scheduler">false</boolProp>
+  <elementProp name="ThreadGroup.main_controller" elementType="LoopController">
+    <boolProp name="LoopController.continue_forever">false</boolProp>
+    <stringProp name="LoopController.loops">${__P(loops,2)}</stringProp>
+  </elementProp>
+</ThreadGroup><hashTree/></hashTree></jmeterTestPlan>'''
+    raw = body.encode('utf-16')
+    assert executed_load(raw)['concurrent_users'] == 3
+    merged, _note = resolve_run_load(raw, {'concurrent_users': 10, 'iterations': 9})
+    assert merged['concurrent_users'] == 3 and merged['iterations'] is None
+    assert 'open_loop' not in merged
+    note = _rate_limit_note(
+        {'errors': [{'error_type': '429: Too Many Requests', 'count': 4}]}, merged, None)
+    assert '未知' in note and '无限' not in note
+
+
+def test_a_confirmed_open_loop_stays_open_in_the_rate_limit_note():
+    from app.services.evidence import configured_load_view, _rate_limit_note
+    errors = {'errors': [{'error_type': '429: Too Many Requests', 'count': 4}]}
+    open_note = _rate_limit_note(errors, configured_load_view({'iterations': None, 'open_loop': True}), None)
+    unknown_note = _rate_limit_note(errors, configured_load_view({'iterations': None}), None)
+    assert '无限' in open_note
+    assert '未知' in unknown_note and '无限' not in unknown_note
+
+
+def test_an_unresolved_thread_count_does_not_keep_the_recorded_number():
+    from app.services.evidence import resolve_run_load
+    body = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+      <stringProp name="ThreadGroup.num_threads">${users}</stringProp>
+      </ThreadGroup><hashTree/></hashTree></jmeterTestPlan>'''
+    merged, _note = resolve_run_load(body, {'concurrent_users': 10})
+    assert merged['concurrent_users'] is None
+
+
+def test_a_variable_thread_count_is_not_reported_as_zero_users():
+    from app.services.jmeter.jmx_lint import executed_load
+    one = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+      <stringProp name="ThreadGroup.num_threads">${users}</stringProp></ThreadGroup><hashTree/></hashTree></jmeterTestPlan>'''
+    assert 'concurrent_users' not in executed_load(one)
+    stacked = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+      <stringProp name="ThreadGroup.num_threads">1</stringProp></ThreadGroup><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="A"/><hashTree>
+        <ConstantTimer enabled="true"><stringProp name="ConstantTimer.delay">1000</stringProp></ConstantTimer><hashTree/>
+        <ConstantTimer enabled="true"><stringProp name="ConstantTimer.delay">1000</stringProp></ConstantTimer><hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree></jmeterTestPlan>'''
+    assert executed_load(stacked)['think_time_ms'] == 2000
+
+
+def test_a_small_label_does_not_hide_the_overall_p95():
+    summary = run_with_ramp()
+    run = run_diagnostics.build(summary)
+    assert run['overall_p95_response_time'] == summary.p95_response_time
+    assert run['overall_percentiles']['p95'] == summary.percentiles['p95']
+    small = next(row for row in run['labels'] if (row.get('count') or 0) < 20)
+    assert small['percentiles_omitted'] == 'under_20_samples' and small['p95_response_time'] is None
+    text = run_diagnostics.format_for_prompt(run)
+    assert 'under_20_samples' in text and '整体 P95' in text
+    prompt = build_analysis_prompt(summary.model_dump(), {}, 'baseline')
+    assert '不能写成整体 P95 缺失' in prompt and 'percentiles.p95' in prompt
+
+
+def test_analysis_uses_the_jmx_that_ran_and_treats_429_as_plan_rate():
+    from app.models.schemas import APIEndpoint, TestConfig
+    from app.services.evidence import resolve_run_load
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    jmx = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /api/unknown', method='GET', path='/api/unknown')],
+        TestConfig(test_type='baseline', concurrent_users=1, ramp_up_seconds=0, duration_seconds=0,
+                   iterations=1, think_time_ms=0),
+        'https://reqres.in')
+    recorded = {'test_type': 'baseline', 'concurrent_users': 10, 'duration_seconds': 300,
+                'ramp_up_seconds': 60, 'think_time_ms': 0, 'iterations': None}
+    merged, note = resolve_run_load(jmx, recorded)
+    assert merged['concurrent_users'] == 1 and merged['iterations'] == 1 and merged['duration_seconds'] == 0
+    assert '不是执行失败' in note and '10' in note
+    evidence = ExecutionEvidence(
+        execution_id='x', project_id='p', requirements=rq.evaluate(None, run_with_ramp()),
+        run={'errors': [{'error_type': '429: Too Many Requests', 'count': 488, 'percentage': 92.42}]},
+        configured_load=merged, recorded_load=recorded, load_note=note)
+    text = format_for_prompt(evidence)
+    assert 'HTTP 429' in text and '/api/unknown' not in text
+    assert '非法路径' in text and '降低并发' in text and '不是执行失败' in text
+    prompt = build_analysis_prompt(
+        {'total_requests': 3, 'percentiles': {'p95': 570.5}, 'per_label': {'GET /api/unknown': {'count': 1}}},
+        merged, 'baseline', evidence_text=text)
+    assert '"concurrent_users":1' in prompt and '"iterations":1' in prompt
+    assert '不能写成整体 P95 缺失' in prompt
+    numbers = comparison_values(evidence)
+    assert 10 in numbers and 1 in numbers
+
+
 def test_report_prompt_asks_for_each_finding_once():
     summary = run_with_ramp()
     prompt = build_analysis_prompt(summary.model_dump(), {}, 'baseline')

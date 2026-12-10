@@ -51,6 +51,56 @@ def test_documented_responses_reach_the_model_so_it_extracts_real_fields():
     assert endpoints['/items']['response']['json'] == {'items': [{'id': 1}], 'total': 1}
 
 
+def test_a_stated_loop_stops_the_plan_instead_of_an_open_30_second_run():
+    goal = 'cover the 3 ReqRes GET endpoints, 1 concurrent user, 1 loop or a very short duration, assert 200'
+    stated = workflow_agent.stated_load(goal, {'concurrency': 1, 'duration_seconds': 30, 'quote': 'duration=30s'})
+    assert stated['concurrent_users'] == 1 and stated['iterations'] == 1 and 'duration_seconds' not in stated
+    plan, notes = workflow_agent.shape_plan(
+        {'test_type': 'baseline', 'concurrent_users': 1, 'duration_seconds': 30, 'think_time_ms': 0}, stated)
+    assert plan['iterations'] == 1 and plan['duration_seconds'] == 0 and plan['ramp_up_seconds'] == 0
+    assert plan['think_time_ms'] == 0 and notes
+
+
+def test_an_unstated_load_is_one_user_and_one_loop():
+    plan, notes = workflow_agent.shape_plan(
+        {'test_type': 'baseline', 'concurrent_users': 10, 'duration_seconds': 30, 'think_time_ms': 0},
+        workflow_agent.stated_load('请覆盖这三个 GET'))
+    assert plan['concurrent_users'] == 1 and plan['iterations'] == 1 and plan['duration_seconds'] == 0
+    assert '连通试跑' in notes[0]
+
+
+def test_a_timed_baseline_keeps_think_time_and_a_heavy_plan_is_left_alone():
+    timed, notes = workflow_agent.shape_plan(
+        {'test_type': 'baseline', 'concurrent_users': 5, 'duration_seconds': 30, 'think_time_ms': 0},
+        workflow_agent.stated_load('5 并发 1 分钟'))
+    assert timed['concurrent_users'] == 5 and timed['duration_seconds'] == 60 and timed['think_time_ms'] == 1000
+    assert 'iterations' not in timed and notes
+    heavy, _ = workflow_agent.shape_plan(
+        {'test_type': 'stress', 'concurrent_users': 200, 'duration_seconds': 120, 'think_time_ms': 0},
+        workflow_agent.stated_load('高并发压力测试'))
+    assert heavy['concurrent_users'] == 200 and heavy['duration_seconds'] == 120 and 'iterations' not in heavy
+
+
+def test_a_response_time_in_seconds_is_not_the_run_length():
+    stated = workflow_agent.stated_load('5 users for 1 minute, response time below 2 seconds')
+    assert stated['duration_seconds'] == 60 and stated['concurrent_users'] == 5
+    assert workflow_agent.stated_load('1 minute 30 seconds')['duration_seconds'] == 90
+    assert workflow_agent.stated_load('5 并发 1 分钟')['duration_seconds'] == 60
+
+
+def test_a_named_concurrency_test_keeps_the_model_load():
+    stated = workflow_agent.stated_load('Create a concurrency test')
+    assert stated['heavy']
+    plan, _notes = workflow_agent.shape_plan(
+        {'test_type': 'concurrency', 'concurrent_users': 50, 'duration_seconds': 120, 'think_time_ms': 0}, stated)
+    assert plan['concurrent_users'] == 50 and plan['duration_seconds'] == 120 and 'iterations' not in plan
+
+
+def test_an_extracted_duration_is_ignored_when_its_quote_is_not_in_the_goal():
+    stated = workflow_agent.stated_load('just test it', {'duration_seconds': 30, 'concurrency': 10, 'quote': '10 users for 30 seconds'})
+    assert stated['concurrent_users'] is None and 'duration_seconds' not in stated
+
+
 def test_the_plan_summary_gives_short_tests_in_seconds():
     """A 30 s plan read "0.5 分钟"."""
     from unittest.mock import MagicMock

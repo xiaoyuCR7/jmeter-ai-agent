@@ -179,7 +179,7 @@ start.bat         # Windows (stop.bat stops both processes)
 
    It has three public ReqRes GET endpoints and needs no API key.
 5. Click **Import**. This builds the test plan from the spec and does not call AI.
-6. Open the generated plan, set threads to 1 and loops to 1, then run it. The imported default is 10 concurrent users for 300 seconds, which is long for a first try.
+6. Run the generated plan. Import saves a connectivity pass: 1 user, 1 loop, no open-ended duration. Raise the thread count after that pass succeeds. A 10-user, 300-second open loop is enough to trip a public API's rate limit.
 7. When the run finishes, open the in-app report. The Apache JMeter HTML dashboard is available from there too.
 
 The full `reqres-openapi.yaml` in the repository root is larger. It includes endpoints that require authentication and path templates such as `/{resource}`, so it is a poor first run.

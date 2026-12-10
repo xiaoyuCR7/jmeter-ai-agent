@@ -380,6 +380,14 @@ class ExecutionLifecycle:
                 context_snapshot['policy_source_hosts_unparsed'] = True
         if threads is not None:
             context_snapshot['test_config']['concurrent_users'] = threads
+        # The bytes about to run win over the plan record. A tree edit does not rewrite test_config,
+        # and analysis must not treat that stale record as the load that failed to arrive.
+        from app.services.evidence import resolve_run_load
+        try:
+            resolved, _load_note = resolve_run_load(run_content, context_snapshot['test_config'])
+        except (ValueError, OverflowError, TypeError):
+            resolved = context_snapshot['test_config']
+        context_snapshot['test_config'] = resolved
         if purpose:
             context_snapshot['purpose'] = purpose
         if validated_callback_url:

@@ -4,6 +4,8 @@ All notable changes to **jmeter-ai-agent** are documented in this file.
 
 ## [Unreleased]
 
+- **First-run load**: OpenAPI import saves 1 user and 1 loop instead of 10 users for 300 seconds with an open loop. The document workflow applies a loop count or concurrency written in the requirement, and uses that same 1-user, 1-loop pass when the requirement states no load. A timed baseline with no requested rate keeps a 1000 ms think time.
+- **Post-run analysis**: configured load is read from the JMX that ran, including after a tree edit. A label with fewer than 20 samples no longer reads as a missing overall P95. HTTP 429 is attributed to the plan's send rate, and a path is not called illegal because of a word in its name.
 - **Local desktop start**: `start.sh` is executable, so `./start.sh` from a fresh clone runs on Linux and macOS.
 - **Local desktop start**: the Vite dev proxy resolves the backend target from `HOST`/`PORT` (falling back to `jmeter-agent-backend/.env`, defaulting to `127.0.0.1:8000`, and bracketing IPv6 literals such as `::1`) while preserving the browser's `Host` header (`changeOrigin: false`) for `TrustedHostMiddleware`. Proxying to `localhost` fails when that name resolves to `::1` first, because Node does not retry IPv4, so the opened page cannot sign in or import a spec.
 - **OpenAPI import**: an integral float such as `1.0` counts as a JSON Schema integer in a merged `allOf` example, default, or enum. Fractional numbers and booleans still do not. Enum candidates are not scanned a second time against the enum they were taken from.

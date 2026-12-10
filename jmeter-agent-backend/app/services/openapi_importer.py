@@ -343,7 +343,10 @@ class OpenAPIImporter:
                         f"Skipped {ep.method} {ep.path}: {error}"))
             if not eps:
                 raise ValueError('no endpoint could be built; ' + '; '.join(warnings))
-            config = TestConfig(test_type="baseline", concurrent_users=10, duration_seconds=300)
+            # A first import is a connectivity pass: one user, one loop. A timed open loop
+            # against a public API trips rate limits before it proves the requests work.
+            config = TestConfig(test_type="baseline", concurrent_users=1, ramp_up_seconds=0,
+                                duration_seconds=0, iterations=1, think_time_ms=0)
             jmx = generator.generate_basic_jmx(eps, config, parsed.base_url, f"{parsed.title} Baseline")
             # The same checks a plan written by the model passes, before anything is created.
             from app.services.jmeter import jmx_lint

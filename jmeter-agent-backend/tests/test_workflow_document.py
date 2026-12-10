@@ -79,7 +79,8 @@ def saved(monkeypatch):
         record['plans'].append(plan)
         return {'test_plan_id': f"plan{len(record['plans'])}", 'test_name': plan['test_name'],
                 'test_type': plan.get('test_type', 'baseline'), 'concurrent_users': plan.get('concurrent_users', 10),
-                'duration_seconds': plan.get('duration_seconds', 300), 'endpoints_count': len(plan['endpoints']),
+                'duration_seconds': plan.get('duration_seconds', 300), 'iterations': plan.get('iterations'),
+                'endpoints_count': len(plan['endpoints']),
                 'requests': [ep['name'] for ep in plan['endpoints']], 'warnings': []}
 
     async def discard(draft):
@@ -150,6 +151,8 @@ async def test_documented_endpoints_left_out_of_every_plan_are_reported(saved):
     adapter = FakeAdapter(tool_responses=[save('c1', [PLAN], {'name': 'Shop', 'base_url': 'https://shop.example/api'})])
     _, result = await run_workflow(adapter, document=json.dumps(SPEC), goal='baseline')
     assert result['missing_endpoints'] == ['DELETE /items/{id}']
+    # The model asked for 5 users and 60s; the goal stated no load, so the saved plan is the smoke pass.
+    assert '1 并发' in result['diagnostic_summary'] and '1 次循环' in result['diagnostic_summary']
     assert 'DELETE /items/{id}' in result['diagnostic_summary']
     assert saved['requirement_source'] == 'baseline'  # A spec states endpoints, not targets.
     # ...and its endpoints are what a requirement must name, so a verdict can find the request.

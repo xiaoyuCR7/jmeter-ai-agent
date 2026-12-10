@@ -207,6 +207,220 @@ def lint(content) -> list[dict]:
     return issues
 
 
+def _number(element, name: str) -> int:
+    text = _prop(element, name)
+    return int(text) if text.lstrip('-').isdigit() else 0
+
+
+def _literal_int(element, name: str) -> Optional[int]:
+    """A plain integer property, or ``None`` when it is missing or not a literal (``${users}``)."""
+    text = _prop(element, name)
+    return int(text) if text.isdigit() else None
+
+
+def _loop_count(group) -> Optional[int]:
+    """Finite loop count, or ``None`` when the group loops until its scheduler stops it.
+
+    A loop count that is not a literal (``${__P(loops,2)}``) is unknown: this returns ``None`` and
+    ``executed_load`` records that separately, so unknown is not reported as an infinite loop.
+    """
+    state, count = _loop_state(group)
+    return count if state == 'count' else None
+
+
+def _loop_state(group) -> tuple[str, Optional[int]]:
+    """``missing``, ``infinite``, ``count``, or ``unknown``."""
+    controller = next((child for child in group.iter('elementProp')
+                       if child.get('name') == 'ThreadGroup.main_controller'), None)
+    if controller is None:
+        return 'missing', None
+    loops = _prop(controller, 'LoopController.loops')
+    if _prop(controller, 'LoopController.continue_forever').lower() == 'true' or loops == '-1':
+        return 'infinite', None
+    if loops.isdigit() and int(loops) > 0:
+        return 'count', int(loops)
+    if loops:
+        return 'unknown', None
+    return 'missing', None
+
+
+def _parse_plan(content):
+    """Parse plan XML from text or bytes, including a BOM and a declared encoding."""
+    if isinstance(content, str):
+        payload = content.encode('utf-8')
+    elif isinstance(content, bytes):
+        payload = content
+    else:
+        raise TypeError(type(content).__name__)
+    return ET.fromstring(payload)
+
+
+def _is_think_timer(element) -> bool:
+    return (element.tag in ('ConstantTimer', 'UniformRandomTimer') and element.get('enabled') != 'false')
+
+
+def _nominal_ms(element) -> Optional[int]:
+    """Pause this timer adds, or ``None`` when the delay is not a finite number."""
+    try:
+        delay = float(_prop(element, 'ConstantTimer.delay'))
+        if element.tag == 'UniformRandomTimer':
+            delay += float(_prop(element, 'RandomTimer.range') or '0') / 2
+    except (TypeError, ValueError):
+        return None
+    if delay != delay or delay in (float('inf'), float('-inf')) or delay < 0:
+        return None
+    try:
+        return int(round(delay))
+    except OverflowError:
+        return None
+
+
+def _direct_timers(tree) -> tuple[list, bool]:
+    """Enabled think timers that are direct children, and whether any other timer is there too."""
+    timers, other = [], False
+    children = list(tree)
+    for index in range(0, len(children) - 1, 2):
+        element = children[index]
+        if not element.tag.endswith('Timer') or element.tag == 'ConstantThroughputTimer' or element.get('enabled') == 'false':
+            continue
+        if _is_think_timer(element):
+            timers.append(element)
+        else:
+            other = True
+    return timers, other
+
+
+def _think_time_ms(root) -> Optional[int]:
+    """Pause before each request, or 0 when the plan has no think timer.
+
+    Timers under one sampler add. A timer on the thread group adds to every sampler in that group.
+    ``None`` when the pause is not one number: an unreadable delay, a timer this reader does not
+    know, or samplers that do not share the same total.
+    """
+    outer = root.find('hashTree')
+    if outer is None:
+        return 0
+    totals: list[int] = []
+
+    def each_sampler(tree, inherited: list) -> Optional[bool]:
+        own, other = _direct_timers(tree)
+        if other:
+            return None
+        here = []
+        for timer in own:
+            pause = _nominal_ms(timer)
+            if pause is None:
+                return None
+            here.append(pause)
+        scope = [*inherited, *here]
+        saw = False
+        for element, child in _pairs(tree):
+            if element.get('enabled') == 'false':
+                continue
+            if element.tag.endswith(('Sampler', 'SamplerProxy')):
+                saw = True
+                under, under_other = _direct_timers(child)
+                if under_other:
+                    return None
+                extra = []
+                for timer in under:
+                    pause = _nominal_ms(timer)
+                    if pause is None:
+                        return None
+                    extra.append(pause)
+                nested = any(node.tag.endswith(('Sampler', 'SamplerProxy', 'Controller')) and node.get('enabled') != 'false'
+                             for node, _sub in _pairs(child))
+                if nested:
+                    if each_sampler(child, scope) is None:
+                        return None
+                else:
+                    totals.append(sum([*scope, *extra]))
+            elif element.tag.endswith('Controller'):
+                saw = True
+                if each_sampler(child, scope) is None:
+                    return None
+        if not saw and scope:
+            totals.append(sum(scope))
+        return True
+
+    def groups_under(tree) -> Optional[bool]:
+        for element, children in _pairs(tree):
+            if element.tag == 'ThreadGroup' and element.get('enabled') != 'false':
+                if each_sampler(children, []) is None:
+                    return None
+            elif groups_under(children) is None:
+                return None
+        return True
+
+    if groups_under(outer) is None:
+        return None
+    if not totals:
+        return 0
+    if len(set(totals)) != 1:
+        return None
+    return totals[0]
+
+
+def executed_load(content) -> dict:
+    """Load fields of the JMX that will actually run.
+
+    One standard thread group reports users, ramp, duration and loop count. Several groups (a step
+    or spike shape) report only the total threads and think time, so a stepped duration is not
+    collapsed into one number. ``iterations`` is ``None`` when the group runs until its duration.
+    Empty when the plan has no enabled standard thread group.
+    """
+    if not content:
+        return {}
+    try:
+        root = _parse_plan(content)
+    except (ET.ParseError, TypeError):
+        return {}
+    groups = [group for group in root.iter('ThreadGroup') if group.get('enabled') != 'false']
+    if not groups:
+        return {}
+    unresolved: list[str] = []
+    counts = []
+    for group in groups:
+        count = _literal_int(group, 'ThreadGroup.num_threads')
+        text = _prop(group, 'ThreadGroup.num_threads')
+        if count is None and text:
+            unresolved.append('concurrent_users')
+            break
+        counts.append(count or 0)
+    result = {}
+    if 'concurrent_users' not in unresolved:
+        result['concurrent_users'] = sum(counts)
+    think = _think_time_ms(root)
+    if think is not None:
+        result['think_time_ms'] = think
+    if len(groups) != 1:
+        if unresolved:
+            result['_unresolved'] = unresolved
+        return result
+    group = groups[0]
+    ramp = _literal_int(group, 'ThreadGroup.ramp_time')
+    if ramp is not None:
+        result['ramp_up_seconds'] = ramp
+    scheduled = _prop(group, 'ThreadGroup.scheduler').lower() == 'true'
+    if not scheduled:
+        result['duration_seconds'] = 0
+    else:
+        duration = _literal_int(group, 'ThreadGroup.duration')
+        if duration is not None:
+            result['duration_seconds'] = duration
+    state, count = _loop_state(group)
+    if state == 'count':
+        result['iterations'] = count
+    elif state == 'infinite':
+        result['iterations'] = None
+        result['open_loop'] = True
+    elif state == 'unknown':
+        unresolved.append('iterations')
+    if unresolved:
+        result['_unresolved'] = unresolved
+    return result
+
+
 def planned_load(content) -> list[dict]:
     """The thread groups a plan really has: the plan decides the load, whatever its config said."""
     try:
