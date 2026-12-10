@@ -363,14 +363,14 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
     from app.services.evidence import resolve_run_load
     snapshot_config = (execution.context_snapshot or {}).get('test_config') or {}
     jmx_path = execution.get('jmx_path') if isinstance(execution, dict) else getattr(execution, 'jmx_path', None)
-    jmx_text = ''
+    jmx_bytes = b''
     if jmx_path:
         try:
-            with open(jmx_path, encoding='utf-8', errors='replace') as stream:
-                jmx_text = stream.read()
-        except (OSError, UnicodeDecodeError):
-            jmx_text = ''
-    test_config, _load_note = resolve_run_load(jmx_text, snapshot_config)
+            with open(jmx_path, 'rb') as stream:
+                jmx_bytes = stream.read()
+        except OSError:
+            jmx_bytes = b''
+    test_config, _load_note = resolve_run_load(jmx_bytes, snapshot_config)
     try:
         analyzer = TestAnalyzer(model_type=ai_model)  # None: the factory picks the default model
         evidence_text, verdict, comparison_numbers, recalled_exp_ids = await _analysis_evidence_bundle(execution)

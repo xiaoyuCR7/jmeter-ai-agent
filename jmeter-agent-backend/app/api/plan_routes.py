@@ -27,6 +27,19 @@ from app.core.text import tr
 
 router = APIRouter()
 
+# One save of a plan at a time: its file swap, the stored load, and a rollback stay in that order.
+_plan_save_guard = asyncio.Lock()
+_plan_save_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _plan_save_lock(plan_id: str) -> asyncio.Lock:
+    async with _plan_save_guard:
+        lock = _plan_save_locks.get(plan_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _plan_save_locks[plan_id] = lock
+        return lock
+
 
 # ===== Test Templates =====
 TEST_TEMPLATES = [
@@ -220,9 +233,15 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
 
     plan = store.test_plans[plan_id]
     temp_path = plan.jmx_path + ".tmp"
+    async with await _plan_save_lock(plan_id):
+        return await _update_jmx_tree_locked(plan, request, temp_path)
 
+
+async def _update_jmx_tree_locked(plan, request, temp_path: str):
+    """Swap this plan's file and its stored load. Callers hold the plan's save lock."""
     try:
         jmx_content = build_jmx(request.tree.model_dump() if hasattr(request.tree, "model_dump") else request.tree)
+        written = jmx_content.encode('utf-8')
 
         # Write beside the plan, then swap in one step: a failed save leaves the old file untouched.
         with open(temp_path, "w", encoding="utf-8") as f:
@@ -231,7 +250,12 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
         os.replace(temp_path, plan.jmx_path)
 
         executed = jmx_lint.executed_load(jmx_content)
-        config = plan.test_config.model_copy(update=executed) if executed else plan.test_config
+        unresolved = set(executed.pop('_unresolved', ()) or ())
+        executed.pop('open_loop', None)
+        for key in unresolved:
+            executed[key] = None
+        load_fields = {key: value for key, value in executed.items() if key in plan.test_config.model_fields}
+        config = plan.test_config.model_copy(update=load_fields) if load_fields else plan.test_config
         fields = {}
         if request.name and request.name != plan.name:
             fields['name'] = request.name
@@ -241,7 +265,13 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
             try:
                 await _persist_test_plan(plan.model_copy(update=fields))
             except Exception:
-                if previous is not None:
+                # Only put back the bytes this request replaced. A later save that already
+                # committed its own file must keep it.
+                try:
+                    current = open(plan.jmx_path, 'rb').read()
+                except OSError:
+                    current = None
+                if previous is not None and current == written:
                     with open(plan.jmx_path, 'wb') as restored:
                         restored.write(previous)
                 raise

@@ -462,7 +462,7 @@ def _executed_loop_limit(jmx_path: Optional[str]):
     if not jmx_path or not str(jmx_path).lower().endswith('.jmx'):
         return _LOOP_UNKNOWN
     try:
-        with open(jmx_path, encoding='utf-8', errors='replace') as stream:
+        with open(jmx_path, 'rb') as stream:
             content = stream.read()
     except OSError:
         return _LOOP_UNKNOWN

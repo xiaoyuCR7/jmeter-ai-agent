@@ -219,19 +219,40 @@ def _literal_int(element, name: str) -> Optional[int]:
 
 
 def _loop_count(group) -> Optional[int]:
-    """Finite loop count of the group's main controller, or ``None`` when it runs until the scheduler stops it."""
+    """Finite loop count, or ``None`` when the group loops until its scheduler stops it.
+
+    A loop count that is not a literal (``${__P(loops,2)}``) is unknown: this returns ``None`` and
+    ``executed_load`` records that separately, so unknown is not reported as an infinite loop.
+    """
+    state, count = _loop_state(group)
+    return count if state == 'count' else None
+
+
+def _loop_state(group) -> tuple[str, Optional[int]]:
+    """``missing``, ``infinite``, ``count``, or ``unknown``."""
     controller = next((child for child in group.iter('elementProp')
                        if child.get('name') == 'ThreadGroup.main_controller'), None)
     if controller is None:
-        return None
-    if _prop(controller, 'LoopController.continue_forever').lower() == 'true':
-        return None
+        return 'missing', None
     loops = _prop(controller, 'LoopController.loops')
-    if loops == '-1':
-        return None
+    if _prop(controller, 'LoopController.continue_forever').lower() == 'true' or loops == '-1':
+        return 'infinite', None
     if loops.isdigit() and int(loops) > 0:
-        return int(loops)
-    return None
+        return 'count', int(loops)
+    if loops:
+        return 'unknown', None
+    return 'missing', None
+
+
+def _parse_plan(content):
+    """Parse plan XML from text or bytes, including a BOM and a declared encoding."""
+    if isinstance(content, str):
+        payload = content.encode('utf-8')
+    elif isinstance(content, bytes):
+        payload = content
+    else:
+        raise TypeError(type(content).__name__)
+    return ET.fromstring(payload)
 
 
 def _is_think_timer(element) -> bool:
@@ -348,23 +369,33 @@ def executed_load(content) -> dict:
     collapsed into one number. ``iterations`` is ``None`` when the group runs until its duration.
     Empty when the plan has no enabled standard thread group.
     """
-    if isinstance(content, bytes):
-        content = content.decode('utf-8', errors='replace')
+    if not content:
+        return {}
     try:
-        root = ET.fromstring(content or '')
+        root = _parse_plan(content)
     except (ET.ParseError, TypeError):
         return {}
     groups = [group for group in root.iter('ThreadGroup') if group.get('enabled') != 'false']
     if not groups:
         return {}
-    counts = [_literal_int(group, 'ThreadGroup.num_threads') for group in groups]
+    unresolved: list[str] = []
+    counts = []
+    for group in groups:
+        count = _literal_int(group, 'ThreadGroup.num_threads')
+        text = _prop(group, 'ThreadGroup.num_threads')
+        if count is None and text:
+            unresolved.append('concurrent_users')
+            break
+        counts.append(count or 0)
     result = {}
-    if all(count is not None for count in counts):
+    if 'concurrent_users' not in unresolved:
         result['concurrent_users'] = sum(counts)
     think = _think_time_ms(root)
     if think is not None:
         result['think_time_ms'] = think
     if len(groups) != 1:
+        if unresolved:
+            result['_unresolved'] = unresolved
         return result
     group = groups[0]
     ramp = _literal_int(group, 'ThreadGroup.ramp_time')
@@ -377,10 +408,16 @@ def executed_load(content) -> dict:
         duration = _literal_int(group, 'ThreadGroup.duration')
         if duration is not None:
             result['duration_seconds'] = duration
-    controller = next((child for child in group.iter('elementProp')
-                       if child.get('name') == 'ThreadGroup.main_controller'), None)
-    if controller is not None:
-        result['iterations'] = _loop_count(group)
+    state, count = _loop_state(group)
+    if state == 'count':
+        result['iterations'] = count
+    elif state == 'infinite':
+        result['iterations'] = None
+        result['open_loop'] = True
+    elif state == 'unknown':
+        unresolved.append('iterations')
+    if unresolved:
+        result['_unresolved'] = unresolved
     return result
 
 

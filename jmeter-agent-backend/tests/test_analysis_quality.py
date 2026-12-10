@@ -156,6 +156,37 @@ def test_every_analysis_path_reads_the_same_block():
     assert '运行诊断' in text and '配置负载' in text and 'slowest_samples' in text
 
 
+def test_utf16_jmx_and_an_unreadable_loop_stay_distinct():
+    from app.services.evidence import resolve_run_load, _rate_limit_note
+    from app.services.jmeter.jmx_lint import executed_load
+    body = '''<?xml version="1.0" encoding="UTF-16"?>
+<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+  <stringProp name="ThreadGroup.num_threads">3</stringProp>
+  <boolProp name="ThreadGroup.scheduler">false</boolProp>
+  <elementProp name="ThreadGroup.main_controller" elementType="LoopController">
+    <boolProp name="LoopController.continue_forever">false</boolProp>
+    <stringProp name="LoopController.loops">${__P(loops,2)}</stringProp>
+  </elementProp>
+</ThreadGroup><hashTree/></hashTree></jmeterTestPlan>'''
+    raw = body.encode('utf-16')
+    assert executed_load(raw)['concurrent_users'] == 3
+    merged, _note = resolve_run_load(raw, {'concurrent_users': 10, 'iterations': 9})
+    assert merged['concurrent_users'] == 3 and merged['iterations'] is None
+    assert 'open_loop' not in merged
+    note = _rate_limit_note(
+        {'errors': [{'error_type': '429: Too Many Requests', 'count': 4}]}, merged, None)
+    assert '未知' in note and '无限' not in note
+
+
+def test_an_unresolved_thread_count_does_not_keep_the_recorded_number():
+    from app.services.evidence import resolve_run_load
+    body = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+      <stringProp name="ThreadGroup.num_threads">${users}</stringProp>
+      </ThreadGroup><hashTree/></hashTree></jmeterTestPlan>'''
+    merged, _note = resolve_run_load(body, {'concurrent_users': 10})
+    assert merged['concurrent_users'] is None
+
+
 def test_a_variable_thread_count_is_not_reported_as_zero_users():
     from app.services.jmeter.jmx_lint import executed_load
     one = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">

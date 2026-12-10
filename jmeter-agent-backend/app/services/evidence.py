@@ -54,9 +54,9 @@ _LOAD_LABELS = {
 }
 
 
-def _load_text(value, key: str) -> str:
+def _load_text(value, key: str, *, open_loop: bool = False) -> str:
     if key == 'iterations' and value is None:
-        return '无限'
+        return '无限' if open_loop else '未知'
     return '未登记' if value is None else str(value)
 
 
@@ -71,7 +71,8 @@ def _load_disagreement(recorded: dict, executed: dict) -> str:
             continue
         if was == got:
             continue
-        diffs.append(f'{label}：登记 {_load_text(was, key)}，这次运行的 JMX {_load_text(got, key)}')
+        diffs.append(f'{label}：登记 {_load_text(was, key)}，这次运行的 JMX '
+                     f'{_load_text(got, key, open_loop=bool(executed.get("open_loop")))}')
     if not diffs:
         return ''
     return ('## 负载以这次运行的 JMX 为准\n' + '；'.join(diffs)
@@ -79,14 +80,22 @@ def _load_disagreement(recorded: dict, executed: dict) -> str:
             '判断这次的实际负载只看 planned_load 和配置负载里的 JMX 值，不要把二者的差异写成主要问题或失败。')
 
 
-def resolve_run_load(content: str, snapshot_config: Optional[dict]) -> tuple[dict, str]:
-    """Load the analysis should quote: the JMX that ran, with a note when the stored plan record differs."""
+def resolve_run_load(content, snapshot_config: Optional[dict]) -> tuple[dict, str]:
+    """Load the analysis should quote: the JMX that ran, with a note when the stored plan record differs.
+
+    A field the JMX names but does not give as a literal (``${users}``) is unknown. The recorded
+    number is not copied in as if the file had said it.
+    """
     recorded = dict(snapshot_config or {})
     executed = jmx_lint.executed_load(content or '')
+    unresolved = set(executed.pop('_unresolved', ()) or ())
+    note = _load_disagreement(recorded, executed)
     merged = dict(recorded)
     for key, value in executed.items():
         merged[key] = value
-    return merged, _load_disagreement(recorded, executed)
+    for key in unresolved:
+        merged[key] = None
+    return merged, note
 
 
 def _rate_limit_note(run: Optional[dict], load: Optional[dict], server: Optional[dict]) -> str:
@@ -95,6 +104,7 @@ def _rate_limit_note(run: Optional[dict], load: Optional[dict], server: Optional
     if not any('429' in str(item.get('error_type') or '') for item in errors):
         return ''
     loops = None if not load else load.get('iterations')
+    open_loop = bool(load and load.get('open_loop'))
     if isinstance(server, dict) and server.get('status') == 'ok':
         action = '服务端指标在后面。限流是否来自被测系统只能引用那些指标，不要另编组件。'
     else:
@@ -103,7 +113,7 @@ def _rate_limit_note(run: Optional[dict], load: Optional[dict], server: Optional
     return ('## HTTP 429（程序判定）\n'
             '错误类型里有 HTTP 429：对端拒绝了当前的请求速率。'
             f'这次 JMX 的并发={None if not load else load.get("concurrent_users")}，'
-            f'循环={_load_text(loops, "iterations")}，'
+            f'循环={_load_text(loops, "iterations", open_loop=open_loop)}，'
             f'思考时间={None if not load else load.get("think_time_ms")} ms，'
             f'持续时间={None if not load else load.get("duration_seconds")} 秒。'
             + action
@@ -111,25 +121,27 @@ def _rate_limit_note(run: Optional[dict], load: Optional[dict], server: Optional
             '不要因为路径里的单词（例如 unknown）说它是非法路径、配错的路径或不存在的接口。')
 
 
-def _read(jmx_path: Optional[str]) -> str:
+def _read(jmx_path: Optional[str]) -> bytes:
+    """Plan bytes, so a UTF-16 JMX keeps the encoding its XML declaration names."""
     try:
-        with open(jmx_path or '', encoding='utf-8') as stream:
+        with open(jmx_path or '', 'rb') as stream:
             return stream.read()
     except OSError:
-        return ''
+        return b''
 
 
 def _is_jmx_path(path: Optional[str]) -> bool:
     return bool(path and str(path).lower().endswith('.jmx'))
 
 
-def _unrun_requests(content: str, summary: DetailedTestSummary) -> list[str]:
+def _unrun_requests(content, summary: DetailedTestSummary) -> list[str]:
     """Enabled samplers of the plan with no result in this run."""
     import xml.etree.ElementTree as ET
-    if not content or not content.lstrip().startswith('<'):
+    if not content:
         return []
+    payload = content if isinstance(content, bytes) else content.encode('utf-8')
     try:
-        root = ET.fromstring(content.encode('utf-8'))
+        root = ET.fromstring(payload)
     except ET.ParseError:
         return []
     ran = set(summary.per_label or {})

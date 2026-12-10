@@ -384,8 +384,7 @@ class ExecutionLifecycle:
         # and analysis must not treat that stale record as the load that failed to arrive.
         from app.services.evidence import resolve_run_load
         try:
-            resolved, _load_note = resolve_run_load(run_content.decode('utf-8', errors='replace'),
-                                                    context_snapshot['test_config'])
+            resolved, _load_note = resolve_run_load(run_content, context_snapshot['test_config'])
         except (ValueError, OverflowError, TypeError):
             resolved = context_snapshot['test_config']
         context_snapshot['test_config'] = resolved

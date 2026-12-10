@@ -181,6 +181,29 @@ async def test_saving_an_edited_thread_group_updates_the_recorded_load(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_a_failed_save_does_not_restore_over_a_newer_file(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_text('<jmeterTestPlan><hashTree><TestPlan testclass="TestPlan" testname="P"/><hashTree/></hashTree></jmeterTestPlan>',
+                   encoding='utf-8')
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Old', jmx_path=str(jmx),
+                        created_at=datetime.now(), test_config=TestConfig(test_type='baseline'), endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    newer = b'<jmeterTestPlan><hashTree><TestPlan testclass="TestPlan" testname="Newer"/><hashTree/></hashTree></jmeterTestPlan>'
+
+    async def lose_the_race(_plan):
+        jmx.write_bytes(newer)
+        raise RuntimeError('version conflict')
+
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', lose_the_race)
+    tree = plan_routes.parse_jmx(str(jmx))
+    with pytest.raises(HTTPException):
+        await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree, name='Renamed'))
+    assert jmx.read_bytes() == newer
+
+
+@pytest.mark.asyncio
 async def test_failed_tree_save_keeps_the_old_file(monkeypatch, tmp_path):
     from app.api import plan_routes
     from app.models.schemas import TestConfig, TestPlanInfo, UpdateJMXTreeRequest
