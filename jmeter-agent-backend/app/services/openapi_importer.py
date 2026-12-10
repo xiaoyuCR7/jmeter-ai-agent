@@ -744,6 +744,57 @@ class OpenAPIImporter:
                 f'allOf branches disagree on {key}'))
         return left_value if left_value is not missing else right_value
 
+    @staticmethod
+    def _value_matches_type(value, expected_type) -> bool:
+        if expected_type is None:
+            return True
+        if isinstance(expected_type, list):
+            return any(OpenAPIImporter._value_matches_type(value, item) for item in expected_type)
+        if expected_type == 'null':
+            return value is None
+        if expected_type == 'boolean':
+            return isinstance(value, bool)
+        if expected_type == 'integer':
+            return isinstance(value, int) and not isinstance(value, bool)
+        if expected_type == 'number':
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+        if expected_type == 'string':
+            return isinstance(value, str)
+        if expected_type == 'array':
+            return isinstance(value, list)
+        if expected_type == 'object':
+            return isinstance(value, dict)
+        return True
+
+    @classmethod
+    def _matches_merged_object(cls, candidate, branches, nested_props, nested_req) -> bool:
+        if not isinstance(candidate, dict):
+            return False
+        if any(item not in candidate for item in nested_req):
+            return False
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            if branch.get('additionalProperties') is False:
+                declared = branch.get('properties') or {}
+                if any(key not in declared for key in candidate):
+                    return False
+            if 'const' in branch and candidate != branch['const']:
+                return False
+            if isinstance(branch.get('enum'), list) and candidate not in branch['enum']:
+                return False
+        for key, value in candidate.items():
+            prop_schema = nested_props.get(key)
+            if not isinstance(prop_schema, dict):
+                continue
+            if not cls._value_matches_type(value, prop_schema.get('type')):
+                return False
+            if 'const' in prop_schema and value != prop_schema['const']:
+                return False
+            if isinstance(prop_schema.get('enum'), list) and value not in prop_schema['enum']:
+                return False
+        return True
+
     def _merge_all_of(self, node, depth=0):
         if depth > 32:
             raise ValueError('Provide an example/default for the parameter or request body')
@@ -792,16 +843,40 @@ class OpenAPIImporter:
                         merged_prop = {'type': 'object', 'properties': nested_props, 'required': nested_req}
                         if existing_prop.get('format') == 'password' or prop_schema.get('format') == 'password':
                             merged_prop['format'] = 'password'
-                        for key in ('example', 'default', 'const', 'enum', 'additionalProperties'):
+                        if 'enum' in existing_prop or 'enum' in prop_schema:
+                            left_enum = existing_prop.get('enum', _MISSING)
+                            right_enum = prop_schema.get('enum', _MISSING)
+                            if left_enum is not _MISSING and right_enum is not _MISSING:
+                                if not isinstance(left_enum, list) or not isinstance(right_enum, list):
+                                    raise ValueError(tr(
+                                        'allOf 两侧的 enum 无效，无法安全合并',
+                                        'allOf branches have an invalid enum'))
+                                candidates = [item for item in left_enum if item in right_enum]
+                            else:
+                                raw_enum = left_enum if left_enum is not _MISSING else right_enum
+                                if not isinstance(raw_enum, list):
+                                    raise ValueError(tr(
+                                        'allOf 合并后的 enum 无效',
+                                        'merged allOf enum is invalid'))
+                                candidates = raw_enum
+                            valid_candidates = [
+                                item for item in candidates
+                                if self._matches_merged_object(item, (existing_prop, prop_schema), nested_props, nested_req)
+                            ]
+                            if not valid_candidates:
+                                raise ValueError(tr(
+                                    'allOf 合并后的 enum 没有满足全部约束的候选值',
+                                    'no merged allOf enum candidate satisfies every branch'))
+                            merged_prop['enum'] = valid_candidates
+                        for key in ('example', 'default', 'const', 'additionalProperties'):
                             chosen = self._shared_keyword(existing_prop, prop_schema, key)
                             if chosen is _MISSING:
                                 continue
                             if key in ('example', 'default', 'const') and isinstance(chosen, dict):
-                                missing = [item for item in nested_req if item not in chosen]
-                                if missing:
+                                if not self._matches_merged_object(chosen, (existing_prop, prop_schema), nested_props, nested_req):
                                     raise ValueError(tr(
-                                        'allOf 合并后的示例没有覆盖全部必填字段',
-                                        'the merged allOf example does not include every required field'))
+                                        'allOf 合并后的示例没有满足全部约束',
+                                        'the merged allOf example does not satisfy every branch'))
                             merged_prop[key] = chosen
                         properties[prop_name] = merged_prop
                     elif existing_prop == prop_schema:
