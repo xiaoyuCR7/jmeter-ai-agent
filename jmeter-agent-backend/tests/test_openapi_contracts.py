@@ -24,6 +24,25 @@ def spec():
                 'responses': {'201': {'description': 'Created'}}}}}}
 
 
+def _mock_spec_network(monkeypatch, handle, *, resolved_ip='93.184.216.34'):
+    import httpx
+    import socket
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', (resolved_ip, port))
+        ],
+    )
+    original = httpx.AsyncClient
+
+    def _client(**kwargs):
+        kwargs.pop('transport', None)
+        return original(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(httpx, 'AsyncClient', _client)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('location', ['http://169.254.169.254/latest', 'https://other.invalid/spec',
                                     'http://docs.invalid/spec', 'https://user:password@docs.invalid/spec'])
@@ -33,8 +52,7 @@ async def test_url_import_does_not_follow_redirect_to_new_authority(monkeypatch,
     def handle(request):
         calls.append(request)
         return httpx.Response(302, headers={'location': location})
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs))
+    _mock_spec_network(monkeypatch, handle)
     result = await OpenAPIImporter().import_from_url('https://docs.invalid/start')
     assert not result.success
     assert len(calls) == 1
@@ -50,8 +68,7 @@ async def test_url_import_same_origin_redirect_uses_final_base_url(monkeypatch):
         if request.url.path == '/start':
             return httpx.Response(302, headers={'location': '/v2/spec.json'})
         return httpx.Response(200, stream=httpx.ByteStream(json.dumps(spec()).encode()))
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs))
+    _mock_spec_network(monkeypatch, handle)
     importer = OpenAPIImporter()
     importer.import_from_dict = AsyncMock(return_value='imported')
     assert await importer.import_from_url('https://docs.invalid/start') == 'imported'
@@ -73,9 +90,7 @@ async def test_url_import_caps_stream_before_parsing_and_closes(monkeypatch):
         async def aclose(self):
             self.closed = True
     body = Body()
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=body)), **kwargs))
+    _mock_spec_network(monkeypatch, lambda request: httpx.Response(200, stream=body))
     monkeypatch.setattr(module, 'MAX_SPEC_BYTES', 65536, raising=False)
     importer = OpenAPIImporter()
     importer.import_from_dict = AsyncMock()
@@ -98,9 +113,7 @@ async def test_url_import_total_deadline_cancels_stalled_stream(monkeypatch):
         async def aclose(self):
             self.closed = True
     body = StalledBody()
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=body)), **kwargs))
+    _mock_spec_network(monkeypatch, lambda request: httpx.Response(200, stream=body))
     monkeypatch.setattr(module, 'SPEC_FETCH_TIMEOUT_SECONDS', .01)
     result = await asyncio.wait_for(OpenAPIImporter().import_from_url('https://docs.invalid/spec?token=secret'), .5)
     assert not result.success and 'TimeoutError' in result.error
@@ -122,10 +135,129 @@ def spec_transport(monkeypatch, payload, encoding='', headers=None):
     def handle(request):
         requests.append(request)
         return httpx.Response(200, stream=body, headers={'content-encoding': encoding, **(headers or {})})
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original(
-        transport=httpx.MockTransport(handle), **kwargs))
+    _mock_spec_network(monkeypatch, handle)
     return body, requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('url', [
+    'http://169.254.169.254/latest/meta-data/',
+    'http://169.254.170.2/v2/credentials',
+    'http://[fd00:ec2::254]/latest/meta-data/',
+    'http://[::ffff:169.254.169.254]/latest/meta-data/',
+])
+async def test_url_import_blocks_cloud_metadata_ip_literals(monkeypatch, url):
+    import httpx
+    def forbidden_client(**kwargs):
+        raise AssertionError('httpx.AsyncClient must not be created for blocked metadata IPs')
+    monkeypatch.setattr(httpx, 'AsyncClient', forbidden_client)
+    result = await OpenAPIImporter().import_from_url(url)
+    assert not result.success
+    assert 'cloud metadata' in result.error.lower()
+
+
+@pytest.mark.asyncio
+async def test_url_import_blocks_hostname_resolving_to_cloud_metadata(monkeypatch):
+    import httpx
+    import socket
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', port))
+        ],
+    )
+    def forbidden_client(**kwargs):
+        raise AssertionError('httpx.AsyncClient must not be created when DNS resolves to metadata IP')
+    monkeypatch.setattr(httpx, 'AsyncClient', forbidden_client)
+    result = await OpenAPIImporter().import_from_url('https://metadata.invalid/openapi.json')
+    assert not result.success
+    assert 'cloud metadata' in result.error.lower()
+
+
+@pytest.mark.asyncio
+async def test_url_import_pins_resolved_dns_and_disables_ambient_env_proxy(monkeypatch):
+    import httpx
+    import socket
+    import app.services.openapi_importer as module
+
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', port)),
+        ],
+    )
+    captured = {}
+    real_build = module._build_pinned_transport
+
+    def spy_build(expected_host, pinned_ips, **kwargs):
+        captured['expected_host'] = expected_host
+        captured['pinned_ips'] = pinned_ips
+        captured['build_kwargs'] = kwargs
+        return real_build(expected_host, pinned_ips, **kwargs)
+
+    monkeypatch.setattr(module, '_build_pinned_transport', spy_build)
+    original = httpx.AsyncClient
+
+    def spy_client(**kwargs):
+        captured['trust_env'] = kwargs.get('trust_env')
+        captured['has_transport'] = kwargs.get('transport') is not None
+        kwargs['transport'] = httpx.MockTransport(
+            lambda req: httpx.Response(200, stream=httpx.ByteStream(json.dumps(spec()).encode()))
+        )
+        return original(**kwargs)
+
+    monkeypatch.setattr(httpx, 'AsyncClient', spy_client)
+    importer = OpenAPIImporter()
+    importer.import_from_dict = AsyncMock(return_value='imported')
+    assert await importer.import_from_url('https://docs.invalid/spec') == 'imported'
+    assert captured['expected_host'] == 'docs.invalid'
+    assert captured['pinned_ips'] == ('93.184.216.34',)
+    assert captured['trust_env'] is False
+    assert captured['has_transport'] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad_length', ['not-a-number', '100, 100', ''])
+async def test_url_import_handles_malformed_content_length_via_stream_cap(monkeypatch, bad_length):
+    raw = json.dumps(spec()).encode()
+    spec_transport(monkeypatch, raw, '', headers={'content-length': bad_length})
+    importer = OpenAPIImporter()
+    importer.import_from_dict = AsyncMock(return_value='imported')
+    assert await importer.import_from_url('https://docs.invalid/spec') == 'imported'
+    assert importer.import_from_dict.call_args.args[0] == spec()
+
+
+@pytest.mark.asyncio
+async def test_url_import_rejects_unknown_charset_cleanly(monkeypatch):
+    import httpx
+    raw = json.dumps(spec()).encode()
+    spec_transport(monkeypatch, raw, '')
+    monkeypatch.setattr(httpx.Response, 'encoding', property(lambda self: 'nonexistent-encoding-xyz'))
+    importer = OpenAPIImporter()
+    importer.import_from_dict = AsyncMock()
+    result = await importer.import_from_url('https://docs.invalid/spec')
+    assert not result.success
+    assert 'character encoding' in result.error.lower()
+    assert 'LookupError' not in result.error
+    importer.import_from_dict.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_url_import_rejects_undecodable_bytes_cleanly(monkeypatch):
+    spec_transport(
+        monkeypatch,
+        b'\xff\xfeinvalid-utf8',
+        '',
+        headers={'content-type': 'application/json; charset=utf-8'},
+    )
+    importer = OpenAPIImporter()
+    importer.import_from_dict = AsyncMock()
+    result = await importer.import_from_url('https://docs.invalid/spec')
+    assert not result.success
+    assert 'could not be decoded' in result.error.lower()
+    importer.import_from_dict.assert_not_awaited()
 
 
 @pytest.mark.asyncio
