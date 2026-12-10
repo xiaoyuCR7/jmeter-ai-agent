@@ -181,12 +181,16 @@ function show(data: LiveRun) {
 // One read of the current numbers; repeats itself only while polling stands in for the stream.
 async function poll() {
   clearTimeout(timer)
+  const targetId = props.executionId
+  const activeStream = stream
   try {
-    show((await api.getExecutionLive(props.executionId)).data)
+    const { data } = await api.getExecutionLive(targetId)
+    if (disposed || ended || props.executionId !== targetId || stream !== activeStream) return
+    show(data)
   } catch {
     // A missed poll is retried on the next tick.
   }
-  if (disposed || ended) return
+  if (disposed || ended || props.executionId !== targetId || stream !== activeStream) return
   if (polling) timer = setTimeout(poll, POLL_MS)
 }
 
@@ -223,12 +227,13 @@ async function stop() {
   stopping.value = true
   try {
     const { data } = await api.cancelExecution(props.executionId)
+    if (disposed) return
     if (!data.success) ElMessage.warning(data.message || L('运行已经结束', 'The run already ended'))
     await poll()
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || L('停止失败', 'Could not stop the run'))
+    if (!disposed) ElMessage.error(error?.response?.data?.detail || L('停止失败', 'Could not stop the run'))
   } finally {
-    stopping.value = false
+    if (!disposed) stopping.value = false
   }
 }
 

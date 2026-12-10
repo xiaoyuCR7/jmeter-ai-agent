@@ -126,11 +126,13 @@ const logVisible = ref(false)
 const logContent = ref('')
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
+let loadSeq = 0
 
 // The server filters and pages: the list used to hold only the newest 50 runs, with no way to the rest.
 async function load() {
+  const seq = ++loadSeq
   const requested = `${projectId.value}|${status.value}|${page.value}`
-  const current = () => requested === `${projectId.value}|${status.value}|${page.value}`
+  const current = () => !disposed && seq === loadSeq && requested === `${projectId.value}|${status.value}|${page.value}`
   loading.value = true
   try {
     const res = await api.getExecutions(projectId.value || undefined, {
@@ -145,7 +147,7 @@ async function load() {
   } catch {
     if (current()) executions.value = []
   } finally {
-    loading.value = false
+    if (!disposed && seq === loadSeq) loading.value = false
   }
 }
 
@@ -157,7 +159,9 @@ function firstPage() {
 // Poll only while something is still running, so an idle page stays quiet.
 function schedulePoll() {
   if (disposed) return
+  clearTimeout(pollTimer)
   pollTimer = setTimeout(async () => {
+    if (disposed) return
     if (executions.value.some(e => e.status === 'running' || e.status === 'pending')) await load()
     schedulePoll()
   }, POLL_MS)
@@ -205,12 +209,15 @@ async function command(cmd: string, row: any) {
 }
 
 onMounted(async () => {
-  api.getProjects().then(res => { projects.value = res.data?.projects || res.data || [] }).catch(() => {})
+  api.getProjects().then(res => {
+    if (!disposed) projects.value = res.data?.projects || res.data || []
+  }).catch(() => {})
   await load()
   schedulePoll()
 })
 onUnmounted(() => {
   disposed = true
+  loadSeq += 1
   if (pollTimer !== undefined) clearTimeout(pollTimer)
 })
 </script>

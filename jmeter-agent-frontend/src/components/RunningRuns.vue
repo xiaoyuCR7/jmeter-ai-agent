@@ -45,6 +45,7 @@ const live = ref<Record<string, LiveRun>>({})
 const runs = computed(() => props.executions.filter(e => e.status === 'running' || e.status === 'pending'))
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
+let pollSeq = 0
 
 function clock(seconds?: number | null) {
   if (seconds == null) return '—'
@@ -60,10 +61,12 @@ function purposeOf(id: string) {
 }
 
 async function poll() {
+  const seq = ++pollSeq
   clearTimeout(timer)
   const ids = runs.value.map(run => run.id)
+  if (!ids.length) return
   const results = await Promise.allSettled(ids.map(id => api.getExecutionLive(id)))
-  if (disposed) return
+  if (disposed || seq !== pollSeq) return
   const next: Record<string, LiveRun> = {}
   results.forEach((result, i) => {
     if (result.status === 'fulfilled') next[ids[i]] = result.value.data
@@ -73,8 +76,19 @@ async function poll() {
   if (runs.value.length) timer = setTimeout(poll, POLL_MS)
 }
 
-watch(() => runs.value.map(run => run.id).join(','), ids => { if (ids) poll(); else clearTimeout(timer) }, { immediate: true })
-onUnmounted(() => { disposed = true; clearTimeout(timer) })
+watch(() => runs.value.map(run => run.id).join(','), ids => {
+  if (ids) {
+    poll()
+  } else {
+    pollSeq += 1
+    clearTimeout(timer)
+  }
+}, { immediate: true })
+onUnmounted(() => {
+  disposed = true
+  pollSeq += 1
+  clearTimeout(timer)
+})
 </script>
 
 <style scoped lang="scss">
