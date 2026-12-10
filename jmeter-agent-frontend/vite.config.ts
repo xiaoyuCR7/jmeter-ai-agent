@@ -5,7 +5,9 @@ import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 
-const backend = `http://localhost:${process.env.PORT || 8000}`
+// The backend binds 127.0.0.1. Node looks up "localhost" as ::1 first and does not
+// retry IPv4, so a localhost proxy target refuses every API call after the page loads.
+const backend = `http://127.0.0.1:${process.env.PORT || 8000}`
 
 export default defineConfig({
   plugins: [

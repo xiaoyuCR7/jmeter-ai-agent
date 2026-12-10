@@ -36,6 +36,14 @@ def test_port_preflight_asks_lsof_for_listening_tcp_only(tmp_path):
     assert '-i :3000' not in recorded and '-i:3000' not in recorded
 
 
+def test_vite_dev_proxy_targets_the_ipv4_loopback_the_backend_binds():
+    text = (ROOT / 'jmeter-agent-frontend' / 'vite.config.ts').read_text(encoding='utf-8')
+    # start.sh probes 127.0.0.1 and the backend binds that address. A localhost target
+    # follows Node's first lookup, which can be ::1 with no IPv4 retry.
+    assert 'http://127.0.0.1:${process.env.PORT || 8000}' in text
+    assert 'http://localhost:' not in text
+
+
 def test_readiness_rechecks_both_processes_before_the_success_banner():
     text = START.read_text(encoding='utf-8')
     gate = text.index('A service exited while startup was being checked')
