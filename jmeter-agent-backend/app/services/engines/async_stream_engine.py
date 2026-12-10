@@ -7,6 +7,7 @@ import csv
 import ipaddress
 import json
 import logging
+import math
 import socket
 import http
 import time
@@ -239,9 +240,12 @@ class AsyncStreamEngine:
 
         concurrency = max(1, min(int(spec.get("concurrency") or 1), MAX_WORKLOAD_CONCURRENCY))
         duration_seconds = float(spec.get("duration_seconds") or 0)
-        if duration_seconds <= 0:
+        if not math.isfinite(duration_seconds) or duration_seconds <= 0:
             raise ValueError("duration_seconds must be a positive finite number")
-        ramp_up_seconds = max(0.0, float(spec.get("ramp_up_seconds") or 0.0))
+        raw_ramp_up = float(spec.get("ramp_up_seconds") or 0.0)
+        if not math.isfinite(raw_ramp_up):
+            raise ValueError("ramp_up_seconds must be a finite number")
+        ramp_up_seconds = max(0.0, raw_ramp_up)
         iterations = spec.get("iterations")
         if iterations is not None:
             iterations = max(1, int(iterations))
@@ -263,7 +267,10 @@ class AsyncStreamEngine:
         )
 
         stop_event = asyncio.Event()
-        request_timeout = max(1.0, float(spec.get("request_timeout_seconds") or 60.0))
+        raw_request_timeout = float(spec.get("request_timeout_seconds") or 60.0)
+        if not math.isfinite(raw_request_timeout):
+            raise ValueError("request_timeout_seconds must be a finite number")
+        request_timeout = max(1.0, raw_request_timeout)
         max_connections = int(spec.get("max_connections") or max(concurrency * 2, 20))
         limits = httpx.Limits(
             max_connections=max_connections,
@@ -1029,7 +1036,7 @@ class AsyncStreamEngine:
                 if not handshake_ok and owned_sid:
                     try:
                         await _terminate_session(owned_sid, negotiated_version=negotiated_ver)
-                    except BaseException:
+                    except Exception:
                         pass
 
         entry["active_vus"] += 1
