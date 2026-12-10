@@ -1,4 +1,4 @@
-"""Regression tests for cloud metadata IP blocking (including Alibaba 100.100.100.200) and IDN DNS pinning."""
+"""Regression tests for cloud metadata IP blocking (including Alibaba 100.100.100.200), IDNA2008 pinning, and FQDN trailing dots."""
 
 import ipaddress
 import socket
@@ -54,17 +54,40 @@ def test_private_ips_remain_allowed_when_allow_private_is_true():
     assert _ip_is_blocked(ipaddress.ip_address("192.168.1.10"), allow_private=True) is False
 
 
-@pytest.mark.parametrize("url", ["https://bücher.de/spec", "https://xn--bcher-kva.de/spec"])
+@pytest.mark.parametrize(
+    "url,expected_wire_host",
+    [
+        ("https://bücher.de/spec", "xn--bcher-kva.de"),
+        ("https://xn--bcher-kva.de/spec", "xn--bcher-kva.de"),
+        ("https://faß.de/spec", "xn--fa-hia.de"),
+        ("https://xn--fa-hia.de/spec", "xn--fa-hia.de"),
+        ("https://api.example.com./spec", "api.example.com."),
+    ],
+)
 @pytest.mark.asyncio
-async def test_pinned_network_backend_accepts_punycode_connect_for_idn_url(url):
+async def test_pinned_network_backend_and_dns_match_httpx_idna2008_and_fqdn_trailing_dot(
+    monkeypatch, url, expected_wire_host
+):
     parsed = OpenAPIImporter._spec_url(url)
-    inner = AsyncMock()
-    inner.connect_tcp.return_value = "stream"
-    backend = _PinnedNetworkBackend(inner, parsed.host, ("93.184.216.34",))
+    seen_hosts: list[str] = []
 
-    # httpcore passes the ASCII punycode hostname when dialing an IDN URL.
-    stream = await backend.connect_tcp("xn--bcher-kva.de", 443)
-    assert stream == "stream"
-    inner.connect_tcp.assert_awaited_once()
-    assert inner.connect_tcp.call_args.args[0] == "93.184.216.34"
-    assert inner.connect_tcp.call_args.args[1] == 443
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        seen_hosts.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    ips = OpenAPIImporter._resolve_spec_ips(parsed)
+    assert ips == ("93.184.216.34",)
+    assert seen_hosts == [expected_wire_host]
+
+    # Verify both parsed.host (unicode) and _ascii_host(parsed) (wire ASCII) match httpcore connect_tcp.
+    for expected_arg in (parsed.host, OpenAPIImporter._ascii_host(parsed)):
+        inner = AsyncMock()
+        inner.connect_tcp.return_value = "stream"
+        backend = _PinnedNetworkBackend(inner, expected_arg, ips)
+
+        stream = await backend.connect_tcp(expected_wire_host, 443)
+        assert stream == "stream"
+        inner.connect_tcp.assert_awaited_once()
+        assert inner.connect_tcp.call_args.args[0] == "93.184.216.34"
+        assert inner.connect_tcp.call_args.args[1] == 443

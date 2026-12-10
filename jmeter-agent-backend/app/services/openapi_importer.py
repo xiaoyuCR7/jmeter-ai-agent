@@ -200,8 +200,13 @@ class OpenAPIImporter:
         return parsed
 
     @staticmethod
+    def _ascii_host(parsed: httpx.URL) -> str:
+        raw = (parsed.raw_host or b'').decode('ascii', errors='strict').strip().lower()
+        return raw or parsed.host.strip().lower()
+
+    @staticmethod
     def _resolve_spec_ips(parsed: httpx.URL, *, allow_proxy_resolution: bool = False) -> tuple[str, ...]:
-        host = parsed.host.strip().lower().rstrip('.')
+        host = OpenAPIImporter._ascii_host(parsed)
         port = parsed.port or (443 if parsed.scheme == 'https' else 80)
         try:
             addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -275,7 +280,7 @@ class OpenAPIImporter:
             allow_proxy_resolution=proxy is not None,
         )
         transport = _build_pinned_transport(
-            current.host,
+            self._ascii_host(current),
             pinned_ips,
             fail_closed=True,
             proxy=proxy,

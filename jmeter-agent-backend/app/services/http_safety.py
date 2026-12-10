@@ -32,14 +32,21 @@ _DEFAULT_DRAIN_TIMEOUT_SECONDS = 0.1
 
 
 def _normalize_host(host: str) -> str:
-    """Normalize a hostname to lowercase ASCII/IDNA without trailing dot (preserving IP literals)."""
-    cleaned = (host or "").strip().lower().rstrip(".")
+    """Normalize a hostname to lowercase IDNA2008 ASCII matching httpx (preserving trailing dots and IP literals)."""
+    cleaned = (host or "").strip().lower()
     if not cleaned:
         return ""
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
     try:
-        ipaddress.ip_address(cleaned)
-        return cleaned
+        ipaddress.ip_address(unbracketed)
+        return unbracketed
     except ValueError:
+        pass
+    try:
+        raw_host = httpx.URL(f"http://{cleaned}").raw_host
+        if raw_host:
+            return raw_host.decode("ascii").lower()
+    except Exception:
         pass
     try:
         return cleaned.encode("idna").decode("ascii")
