@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -56,25 +57,44 @@ class AsyncBufferedStreamWriter:
         self._stream_file = None
         self._jtl_writer: Optional[csv.DictWriter] = None
         self._task: Optional[asyncio.Task] = None
+        self._io_lock = threading.Lock()
         self.writer_errors: list[BaseException] = []
         self.sample_count: int = 0
 
+    def _close_handles(self) -> None:
+        with self._io_lock:
+            for handle in (self._jtl_file, self._stream_file):
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError as exc:
+                        self.writer_errors.append(exc)
+            self._jtl_file = None
+            self._stream_file = None
+            self._jtl_writer = None
+
     def start(self) -> None:
-        self._jtl_file = self._jtl_path.open("w", encoding="utf-8", newline="")
-        self._stream_file = self._stream_path.open("w", encoding="utf-8")
-        self._jtl_writer = csv.DictWriter(self._jtl_file, fieldnames=JTL_FIELDNAMES)
-        self._jtl_writer.writeheader()
-        self._jtl_file.flush()
-        self._task = asyncio.create_task(self._writer_loop())
+        try:
+            self._jtl_file = self._jtl_path.open("w", encoding="utf-8", newline="")
+            self._stream_file = self._stream_path.open("w", encoding="utf-8")
+            self._jtl_writer = csv.DictWriter(self._jtl_file, fieldnames=JTL_FIELDNAMES)
+            self._jtl_writer.writeheader()
+            self._jtl_file.flush()
+            self._task = asyncio.create_task(self._writer_loop())
+        except BaseException:
+            self._close_handles()
+            raise
 
     def _flush_batch(self, batch: list[tuple[Optional[dict[str, Any]], dict[str, Any]]]) -> None:
-        assert self._jtl_writer is not None and self._jtl_file is not None and self._stream_file is not None
-        for jtl_row, stream_rec in batch:
-            if jtl_row is not None:
-                self._jtl_writer.writerow(jtl_row)
-            self._stream_file.write(json.dumps(stream_rec, ensure_ascii=False) + "\n")
-        self._jtl_file.flush()
-        self._stream_file.flush()
+        with self._io_lock:
+            if self._jtl_writer is None or self._jtl_file is None or self._stream_file is None:
+                return
+            for jtl_row, stream_rec in batch:
+                if jtl_row is not None:
+                    self._jtl_writer.writerow(jtl_row)
+                self._stream_file.write(json.dumps(stream_rec, ensure_ascii=False) + "\n")
+            self._jtl_file.flush()
+            self._stream_file.flush()
 
     async def _writer_loop(self) -> None:
         while True:
@@ -124,6 +144,7 @@ class AsyncBufferedStreamWriter:
                 await asyncio.sleep(0.005)
 
     async def close(self) -> None:
+        put_task: Optional[asyncio.Task] = None
         try:
             if self._task is not None:
                 if not self._task.done():
@@ -137,6 +158,7 @@ class AsyncBufferedStreamWriter:
                         if put_task in pending_set:
                             put_task.cancel()
                             await asyncio.gather(put_task, return_exceptions=True)
+                        put_task = None
                 writer_results = await asyncio.gather(self._task, return_exceptions=True)
                 if (
                     writer_results
@@ -145,13 +167,24 @@ class AsyncBufferedStreamWriter:
                 ):
                     if not self.writer_errors:
                         self.writer_errors.append(writer_results[0])
+        except BaseException:
+            if put_task is not None and not put_task.done():
+                put_task.cancel()
+            if self._task is not None and not self._task.done():
+                self._task.cancel()
+            raise
         finally:
-            for handle in (self._jtl_file, self._stream_file):
-                if handle is not None:
-                    try:
-                        handle.close()
-                    except OSError as exc:
-                        self.writer_errors.append(exc)
-            self._jtl_file = None
-            self._stream_file = None
-            self._jtl_writer = None
+            # Offload _close_handles to a worker thread so waiting for an in-flight
+            # _flush_batch to release _io_lock never blocks the asyncio event loop.
+            # Keep awaiting completion even if additional cancellation arrives during
+            # shutdown, then re-raise the cancellation once handles are safely closed.
+            close_future = asyncio.get_running_loop().run_in_executor(None, self._close_handles)
+            cancelled_exc: Optional[asyncio.CancelledError] = None
+            while not close_future.done():
+                try:
+                    await asyncio.shield(close_future)
+                except asyncio.CancelledError as exc:
+                    if cancelled_exc is None:
+                        cancelled_exc = exc
+            if cancelled_exc is not None:
+                raise cancelled_exc
