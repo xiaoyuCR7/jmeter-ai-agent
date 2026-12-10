@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from pathlib import Path
 
 import pytest
 
@@ -31,7 +30,7 @@ async def test_stream_writer_start_closes_jtl_handle_when_stream_open_fails(tmp_
 
 
 @pytest.mark.asyncio
-async def test_stream_writer_close_cancellation_does_not_race_with_active_flush(tmp_path):
+async def test_stream_writer_close_cancellation_does_not_race_or_block_event_loop(tmp_path):
     jtl_path = tmp_path / "result.jtl"
     stream_path = tmp_path / "stream.jsonl"
     writer = AsyncBufferedStreamWriter(jtl_path, stream_path, asyncio.Event())
@@ -66,18 +65,31 @@ async def test_stream_writer_close_cancellation_does_not_race_with_active_flush(
     await asyncio.sleep(0.02)
     close_task.cancel()
 
-    # Release the worker thread shortly after cancelling close().
-    async def _unblock():
-        await asyncio.sleep(0.05)
-        release_flush.set()
+    # Release the worker thread from an independent OS thread so a blocked event loop cannot mask it.
+    unblock_timer = threading.Timer(0.15, release_flush.set)
+    unblock_timer.start()
 
-    unblock_task = asyncio.create_task(_unblock())
-    with pytest.raises(asyncio.CancelledError):
-        await close_task
-    await unblock_task
+    ticks = 0
+    stop_ticker = asyncio.Event()
+
+    async def _ticker():
+        nonlocal ticks
+        while not stop_ticker.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+    finally:
+        stop_ticker.set()
+        await ticker_task
+        unblock_timer.cancel()
 
     # Give the worker thread a moment to settle if it exited after lock release.
     await asyncio.sleep(0.02)
+    assert ticks >= 3, f"Event loop stalled during close() cleanup (ticks={ticks})"
     assert not flush_errors
     assert writer._jtl_file is None
     assert writer._stream_file is None

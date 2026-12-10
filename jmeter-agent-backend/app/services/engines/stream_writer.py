@@ -174,4 +174,7 @@ class AsyncBufferedStreamWriter:
                 self._task.cancel()
             raise
         finally:
-            self._close_handles()
+            # Offload _close_handles to a worker thread so waiting for an in-flight
+            # _flush_batch to release _io_lock never blocks the asyncio event loop.
+            close_future = asyncio.get_running_loop().run_in_executor(None, self._close_handles)
+            await asyncio.shield(close_future)
