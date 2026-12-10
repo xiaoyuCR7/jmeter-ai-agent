@@ -366,9 +366,9 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
     jmx_text = ''
     if jmx_path:
         try:
-            with open(jmx_path, encoding='utf-8') as stream:
+            with open(jmx_path, encoding='utf-8', errors='replace') as stream:
                 jmx_text = stream.read()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             jmx_text = ''
     test_config, _load_note = resolve_run_load(jmx_text, snapshot_config)
     try:

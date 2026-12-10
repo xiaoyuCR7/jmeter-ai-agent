@@ -118,7 +118,8 @@ def build_analysis_prompt(summary_data: dict, test_config: dict, test_type: str,
         }
     intro = ('Analyze the JSON data below and write the report in English. ' if lang == 'en' else '请基于以下 JSON 数据用中文分析。')
     return (intro + 'null 表示未知；抽样时间段不代表完整时间线。'
-            'configured_load 来自这次实际运行的 JMX。iterations 为 null 表示按持续时间无限循环，不是没测到循环次数。'
+            'configured_load 来自这次实际运行的 JMX。iterations 为 null 表示循环次数未知，不要把它说成无限循环；'
+            '只有证据写明这一组线程按持续时间停止时，才能说它是无限循环。'
             '接口明细里的 p95_response_time 为 null 只表示该接口样本少于 20，不能写成整体 P95 缺失；整体 P95 在 percentiles.p95。'
             '只引用已提供指标；根因、容量与资源瓶颈必须区分假设和实测，缺证据时说明需补采的数据。\n'
             + json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':'))

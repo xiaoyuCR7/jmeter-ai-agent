@@ -114,8 +114,14 @@ _USERS = re.compile(r'(?i)\b(\d+)\s*(?:concurrent\s+)?(?:users?|threads?|vus?)\b
 _LOOPS = re.compile(r'(?i)\b(\d+)\s*loops?\b|循环\s*(\d+)\s*次|(\d+)\s*次循环')
 _MINUTES = re.compile(r'(?i)\b(\d+)\s*(?:minutes?|mins?)\b|(\d+)\s*分钟')
 _SECONDS = re.compile(r'(?i)\b(\d+)\s*(?:seconds?|secs?)\b|(?<!毫)(\d+)\s*秒')
+_DURATION_CLOCK = re.compile(
+    r'(?i)(\d+)\s*(?:minutes?|mins?|分钟)\s*(?:and\s*)?(\d+)\s*(?:seconds?|secs?|秒)'
+    r'|(\d+)\s*分钟\s*(\d+)\s*秒')
+_LATENCY_CLAUSE = re.compile(
+    r'(?i)(?:response\s*times?|latency|p9[059]|p50|avg(?:erage)?(?:\s*response)?|响应时间|时延)[^。.;\n]{0,48}')
 _TPS = re.compile(r'(?i)\b(\d+(?:\.\d+)?)\s*(?:tps|rps)\b|(\d+(?:\.\d+)?)\s*(?:每秒请求|请求/秒)')
-_HEAVY = re.compile(r'(?i)高并发|压力测试|稳定性|浸泡|\bsoak\b|\bstress\b|\bspike\b|阶梯|容量测试|\bcapacity\b')
+_HEAVY = re.compile(
+    r'(?i)高并发|压力测试|稳定性|浸泡|并发测试|\bconcurrency\b|\bsoak\b|\bstress\b|\bspike\b|阶梯|容量测试|\bcapacity\b')
 _SMOKE = re.compile(r'(?i)very short|smoke|连通|试跑|冒烟|短时间')
 _THINK = re.compile(r'(?i)think\s*time[^0-9]{0,16}(\d+)\s*ms|思考时间[^0-9]{0,12}(\d+)\s*(?:毫秒|ms)')
 _NO_THINK = re.compile(r'(?i)(?:no|zero)\s+think\s*time|不要思考时间|无思考时间|think_time(?:_ms)?\s*(?:=|:)?\s*0')
@@ -132,6 +138,22 @@ def _norm(text: str) -> str:
     return re.sub(r'\s+', '', text or '').lower()
 
 
+def _stated_duration(text: str) -> Optional[int]:
+    """Run length in the goal, in seconds. A response-time target is not a run length.
+
+    ``1 minute 30 seconds`` is 90. ``for 1 minute, response time below 2 seconds`` is 60.
+    """
+    masked = _LATENCY_CLAUSE.sub(' ', text or '')
+    clock = _DURATION_CLOCK.search(masked)
+    if clock:
+        minutes, seconds = next((clock.group(i), clock.group(i + 1)) for i in (1, 3) if clock.group(i))
+        return int(minutes) * 60 + int(seconds)
+    minutes, seconds = _first_int(_MINUTES.search(masked)), _first_int(_SECONDS.search(masked))
+    if minutes is not None:
+        return minutes * 60
+    return seconds
+
+
 def stated_load(goal: str, extracted: Optional[dict] = None) -> dict:
     """Load written in the user's goal. An extracted number counts only when its quote is in that goal."""
     text = goal or ''
@@ -142,11 +164,9 @@ def stated_load(goal: str, extracted: Optional[dict] = None) -> dict:
         'heavy': bool(_HEAVY.search(text)),
         'smoke': bool(_SMOKE.search(text)),
     }
-    minutes, seconds = _first_int(_MINUTES.search(text)), _first_int(_SECONDS.search(text))
-    if seconds is not None:
-        stated['duration_seconds'] = seconds
-    elif minutes is not None:
-        stated['duration_seconds'] = minutes * 60
+    duration = _stated_duration(text)
+    if duration is not None:
+        stated['duration_seconds'] = duration
     tps = _TPS.search(text)
     if tps:
         stated['target_tps'] = float(next(group for group in tps.groups() if group))
@@ -305,10 +325,9 @@ def save_plans_tool(draft: _Draft, load: Optional[dict] = None, en: bool = False
                 results.append({'test_name': name, 'saved': False, 'error': receipt['error'],
                                 'issues': receipt.get('issues')})
             else:
-                draft.plans.append({**receipt, 'endpoints': plan.get('endpoints') or [],
-                                    'iterations': plan.get('iterations'),
-                                    'duration_seconds': plan.get('duration_seconds', receipt.get('duration_seconds')),
-                                    'concurrent_users': plan.get('concurrent_users', receipt.get('concurrent_users'))})
+                # The receipt is what create_jmx saved after shape_plan. The original plan still
+                # has the model's load, which the summary must not put back.
+                draft.plans.append({**receipt, 'endpoints': plan.get('endpoints') or []})
                 results.append({'test_name': name, 'saved': True, 'test_plan_id': receipt['test_plan_id'],
                                 'requests': receipt.get('requests'), 'warnings': receipt.get('warnings')})
         reply = {'project_id': draft.project_id, 'results': results}

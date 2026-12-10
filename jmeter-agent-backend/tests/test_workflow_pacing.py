@@ -81,6 +81,21 @@ def test_a_timed_baseline_keeps_think_time_and_a_heavy_plan_is_left_alone():
     assert heavy['concurrent_users'] == 200 and heavy['duration_seconds'] == 120 and 'iterations' not in heavy
 
 
+def test_a_response_time_in_seconds_is_not_the_run_length():
+    stated = workflow_agent.stated_load('5 users for 1 minute, response time below 2 seconds')
+    assert stated['duration_seconds'] == 60 and stated['concurrent_users'] == 5
+    assert workflow_agent.stated_load('1 minute 30 seconds')['duration_seconds'] == 90
+    assert workflow_agent.stated_load('5 并发 1 分钟')['duration_seconds'] == 60
+
+
+def test_a_named_concurrency_test_keeps_the_model_load():
+    stated = workflow_agent.stated_load('Create a concurrency test')
+    assert stated['heavy']
+    plan, _notes = workflow_agent.shape_plan(
+        {'test_type': 'concurrency', 'concurrent_users': 50, 'duration_seconds': 120, 'think_time_ms': 0}, stated)
+    assert plan['concurrent_users'] == 50 and plan['duration_seconds'] == 120 and 'iterations' not in plan
+
+
 def test_an_extracted_duration_is_ignored_when_its_quote_is_not_in_the_goal():
     stated = workflow_agent.stated_load('just test it', {'duration_seconds': 30, 'concurrency': 10, 'quote': '10 users for 30 seconds'})
     assert stated['concurrent_users'] is None and 'duration_seconds' not in stated

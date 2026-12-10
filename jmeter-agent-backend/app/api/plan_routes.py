@@ -227,6 +227,7 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
         # Write beside the plan, then swap in one step: a failed save leaves the old file untouched.
         with open(temp_path, "w", encoding="utf-8") as f:
             f.write(jmx_content)
+        previous = open(plan.jmx_path, 'rb').read() if os.path.isfile(plan.jmx_path) else None
         os.replace(temp_path, plan.jmx_path)
 
         executed = jmx_lint.executed_load(jmx_content)
@@ -237,7 +238,13 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
         if config.model_dump() != plan.test_config.model_dump():
             fields['test_config'] = config
         if fields:
-            await _persist_test_plan(plan.model_copy(update=fields))
+            try:
+                await _persist_test_plan(plan.model_copy(update=fields))
+            except Exception:
+                if previous is not None:
+                    with open(plan.jmx_path, 'wb') as restored:
+                        restored.write(previous)
+                raise
 
         return {"success": True, "message": "JMX updated successfully"}
     except Exception as e:

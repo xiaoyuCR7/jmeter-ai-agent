@@ -212,6 +212,12 @@ def _number(element, name: str) -> int:
     return int(text) if text.lstrip('-').isdigit() else 0
 
 
+def _literal_int(element, name: str) -> Optional[int]:
+    """A plain integer property, or ``None`` when it is missing or not a literal (``${users}``)."""
+    text = _prop(element, name)
+    return int(text) if text.isdigit() else None
+
+
 def _loop_count(group) -> Optional[int]:
     """Finite loop count of the group's main controller, or ``None`` when it runs until the scheduler stops it."""
     controller = next((child for child in group.iter('elementProp')
@@ -228,32 +234,110 @@ def _loop_count(group) -> Optional[int]:
     return None
 
 
-def _think_time_ms(root) -> Optional[int]:
-    """Nominal pause between requests, or 0 when the plan has no timer.
+def _is_think_timer(element) -> bool:
+    return (element.tag in ('ConstantTimer', 'UniformRandomTimer') and element.get('enabled') != 'false')
 
-    ``None`` when a timer is present but its delay is not a fixed number we can read.
-    """
-    known = {'ConstantTimer', 'UniformRandomTimer'}
-    timers = [element for element in root.iter()
-              if element.tag.endswith('Timer') and element.get('enabled') != 'false'
-              and element.tag not in ('ConstantThroughputTimer',)]
-    if not timers:
-        return 0
-    if any(element.tag not in known for element in timers):
-        return None
-    pauses = []
-    for element in timers:
-        delay = _prop(element, 'ConstantTimer.delay')
-        if not delay.replace('.', '', 1).isdigit():
-            return None
+
+def _nominal_ms(element) -> Optional[int]:
+    """Pause this timer adds, or ``None`` when the delay is not a finite number."""
+    try:
+        delay = float(_prop(element, 'ConstantTimer.delay'))
         if element.tag == 'UniformRandomTimer':
-            spread = _prop(element, 'RandomTimer.range') or '0'
-            if not spread.replace('.', '', 1).isdigit():
-                return None
-            pauses.append(int(round(float(delay) + float(spread) / 2)))
+            delay += float(_prop(element, 'RandomTimer.range') or '0') / 2
+    except (TypeError, ValueError):
+        return None
+    if delay != delay or delay in (float('inf'), float('-inf')) or delay < 0:
+        return None
+    try:
+        return int(round(delay))
+    except OverflowError:
+        return None
+
+
+def _direct_timers(tree) -> tuple[list, bool]:
+    """Enabled think timers that are direct children, and whether any other timer is there too."""
+    timers, other = [], False
+    children = list(tree)
+    for index in range(0, len(children) - 1, 2):
+        element = children[index]
+        if not element.tag.endswith('Timer') or element.tag == 'ConstantThroughputTimer' or element.get('enabled') == 'false':
+            continue
+        if _is_think_timer(element):
+            timers.append(element)
         else:
-            pauses.append(int(round(float(delay))))
-    return max(pauses) if pauses else 0
+            other = True
+    return timers, other
+
+
+def _think_time_ms(root) -> Optional[int]:
+    """Pause before each request, or 0 when the plan has no think timer.
+
+    Timers under one sampler add. A timer on the thread group adds to every sampler in that group.
+    ``None`` when the pause is not one number: an unreadable delay, a timer this reader does not
+    know, or samplers that do not share the same total.
+    """
+    outer = root.find('hashTree')
+    if outer is None:
+        return 0
+    totals: list[int] = []
+
+    def each_sampler(tree, inherited: list) -> Optional[bool]:
+        own, other = _direct_timers(tree)
+        if other:
+            return None
+        here = []
+        for timer in own:
+            pause = _nominal_ms(timer)
+            if pause is None:
+                return None
+            here.append(pause)
+        scope = [*inherited, *here]
+        saw = False
+        for element, child in _pairs(tree):
+            if element.get('enabled') == 'false':
+                continue
+            if element.tag.endswith(('Sampler', 'SamplerProxy')):
+                saw = True
+                under, under_other = _direct_timers(child)
+                if under_other:
+                    return None
+                extra = []
+                for timer in under:
+                    pause = _nominal_ms(timer)
+                    if pause is None:
+                        return None
+                    extra.append(pause)
+                nested = any(node.tag.endswith(('Sampler', 'SamplerProxy', 'Controller')) and node.get('enabled') != 'false'
+                             for node, _sub in _pairs(child))
+                if nested:
+                    if each_sampler(child, scope) is None:
+                        return None
+                else:
+                    totals.append(sum([*scope, *extra]))
+            elif element.tag.endswith('Controller'):
+                saw = True
+                if each_sampler(child, scope) is None:
+                    return None
+        if not saw and scope:
+            totals.append(sum(scope))
+        return True
+
+    def groups_under(tree) -> Optional[bool]:
+        for element, children in _pairs(tree):
+            if element.tag == 'ThreadGroup' and element.get('enabled') != 'false':
+                if each_sampler(children, []) is None:
+                    return None
+            elif groups_under(children) is None:
+                return None
+        return True
+
+    if groups_under(outer) is None:
+        return None
+    if not totals:
+        return 0
+    if len(set(totals)) != 1:
+        return None
+    return totals[0]
 
 
 def executed_load(content) -> dict:
@@ -273,17 +357,26 @@ def executed_load(content) -> dict:
     groups = [group for group in root.iter('ThreadGroup') if group.get('enabled') != 'false']
     if not groups:
         return {}
-    threads = sum(_number(group, 'ThreadGroup.num_threads') for group in groups)
-    result = {'concurrent_users': threads}
+    counts = [_literal_int(group, 'ThreadGroup.num_threads') for group in groups]
+    result = {}
+    if all(count is not None for count in counts):
+        result['concurrent_users'] = sum(counts)
     think = _think_time_ms(root)
     if think is not None:
         result['think_time_ms'] = think
     if len(groups) != 1:
         return result
     group = groups[0]
-    result['ramp_up_seconds'] = _number(group, 'ThreadGroup.ramp_time')
+    ramp = _literal_int(group, 'ThreadGroup.ramp_time')
+    if ramp is not None:
+        result['ramp_up_seconds'] = ramp
     scheduled = _prop(group, 'ThreadGroup.scheduler').lower() == 'true'
-    result['duration_seconds'] = _number(group, 'ThreadGroup.duration') if scheduled else 0
+    if not scheduled:
+        result['duration_seconds'] = 0
+    else:
+        duration = _literal_int(group, 'ThreadGroup.duration')
+        if duration is not None:
+            result['duration_seconds'] = duration
     controller = next((child for child in group.iter('elementProp')
                        if child.get('name') == 'ThreadGroup.main_controller'), None)
     if controller is not None:

@@ -10,7 +10,7 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from functools import lru_cache
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
@@ -247,7 +247,7 @@ class RequirementVerdict(BaseModel):
 
 
 class LoadGap(BaseModel):
-    field: Literal['concurrency', 'duration_seconds', 'target_tps']
+    field: Literal['concurrency', 'duration_seconds', 'target_tps', 'iterations']
     expected: float
     actual: float
 
@@ -398,18 +398,32 @@ def _passes(actual: float, operator: str, expected: float) -> bool:
             'gte': actual >= expected, 'gt': actual > expected}[operator]
 
 
-def _load_gaps(profile: Optional[LoadProfile], summary: DetailedTestSummary) -> list[LoadGap]:
-    """A pass only counts at the load the requirements were written for."""
-    load = (summary.diagnostics or {}).get('load') or {}
-    if profile is None or not load:
+_LOOP_UNKNOWN = object()
+
+
+def _load_gaps(profile: Optional[LoadProfile], summary: DetailedTestSummary,
+               loop_limit: Any = _LOOP_UNKNOWN) -> list[LoadGap]:
+    """A pass only counts at the load the requirements were written for.
+
+    ``loop_limit`` is the JMX loop count that ran: an int, ``None`` when that one group loops until
+    its scheduler stops, or ``_LOOP_UNKNOWN`` when this run has no single loop limit to compare.
+    A configured count is not evidence that every iteration finished; only a limit known to be
+    shorter than the requirement is a gap.
+    """
+    if profile is None:
         return []
-    measured = {'concurrency': load.get('peak_threads'), 'duration_seconds': load.get('duration_seconds'),
-                'target_tps': _sustained_throughput(summary)}
     gaps = []
-    for name, actual in measured.items():
-        expected = getattr(profile, name)
-        if expected and actual is not None and actual < expected * LOAD_TOLERANCE:
-            gaps.append(LoadGap(field=name, expected=expected, actual=actual))
+    load = (summary.diagnostics or {}).get('load') or {}
+    if load:
+        measured = {'concurrency': load.get('peak_threads'), 'duration_seconds': load.get('duration_seconds'),
+                    'target_tps': _sustained_throughput(summary)}
+        for name, actual in measured.items():
+            expected = getattr(profile, name)
+            if expected and actual is not None and actual < expected * LOAD_TOLERANCE:
+                gaps.append(LoadGap(field=name, expected=expected, actual=actual))
+    if (profile.iterations and loop_limit is not _LOOP_UNKNOWN and isinstance(loop_limit, int)
+            and loop_limit < profile.iterations * LOAD_TOLERANCE):
+        gaps.append(LoadGap(field='iterations', expected=profile.iterations, actual=loop_limit))
     return gaps
 
 
@@ -443,10 +457,27 @@ def throughput_cap(jmx_path: Optional[str]) -> Optional[float]:
         return None
 
 
+def _executed_loop_limit(jmx_path: Optional[str]):
+    """Loop count of the single thread group that ran, or unknown when the plan has no one limit."""
+    if not jmx_path or not str(jmx_path).lower().endswith('.jmx'):
+        return _LOOP_UNKNOWN
+    try:
+        with open(jmx_path, encoding='utf-8', errors='replace') as stream:
+            content = stream.read()
+    except OSError:
+        return _LOOP_UNKNOWN
+    from app.services.jmeter.jmx_lint import executed_load
+    executed = executed_load(content)
+    if 'iterations' not in executed:
+        return _LOOP_UNKNOWN
+    return executed['iterations']
+
+
 def evaluate_run(requirements: Optional['PerformanceRequirements'], summary: DetailedTestSummary,
                  jmx_path: Optional[str]) -> 'RequirementEvaluation':
     """Judge a run against the requirements, reading what the plan that ran allows."""
-    return evaluate(requirements, summary, sampler_routes(jmx_path), throughput_cap(jmx_path))
+    return evaluate(requirements, summary, sampler_routes(jmx_path), throughput_cap(jmx_path),
+                    loop_limit=_executed_loop_limit(jmx_path))
 
 
 @lru_cache(maxsize=64)
@@ -484,7 +515,7 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
 
 def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedTestSummary,
              routes: Optional[dict[str, frozenset[str]]] = None,
-             plan_cap: Optional[float] = None) -> RequirementEvaluation:
+             plan_cap: Optional[float] = None, loop_limit: Any = _LOOP_UNKNOWN) -> RequirementEvaluation:
     """``routes`` comes from :func:`sampler_routes` for the JMX that produced ``summary``, and
     ``plan_cap`` from :func:`throughput_cap` for it."""
     if requirements is None or not requirements.items:
@@ -536,7 +567,7 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
             source=item.source, source_verified=item.source_verified))
     failed = sum(v.status == 'fail' for v in verdicts)
     missing = sum(v.status == 'missing' for v in verdicts)
-    gaps = _load_gaps(requirements.load_profile, summary)
+    gaps = _load_gaps(requirements.load_profile, summary, loop_limit)
     return RequirementEvaluation(
         verdict='fail' if failed else ('incomplete' if missing or gaps else 'pass'),
         passed=len(verdicts) - failed - missing, failed=failed, missing=missing,
@@ -560,7 +591,7 @@ def format_for_prompt(evaluation: RequirementEvaluation) -> str:
             cap = v.note.split(':', 1)[1]
             lines.append(f'  计划里的吞吐定时器把总吞吐限制在约 {cap} 请求/秒，不高于这条要求，所以它在这个计划下不可能通过：'
                          '这次没达到是计划限速造成的，不能据此判断服务端的处理能力。')
-    names = {'concurrency': '并发', 'duration_seconds': '时长(秒)', 'target_tps': '成功 TPS'}
+    names = {'concurrency': '并发', 'duration_seconds': '时长(秒)', 'target_tps': '成功 TPS', 'iterations': '循环次数'}
     for item in evaluation.load_gaps:
         lines.append(f'- 负载未达到需求：{names[item.field]} 要求 {item.expected:g}，实际 {item.actual:g}。'
                      '在这个负载下的达标不能算满足需求。')

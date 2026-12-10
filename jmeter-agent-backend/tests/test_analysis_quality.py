@@ -156,6 +156,22 @@ def test_every_analysis_path_reads_the_same_block():
     assert '运行诊断' in text and '配置负载' in text and 'slowest_samples' in text
 
 
+def test_a_variable_thread_count_is_not_reported_as_zero_users():
+    from app.services.jmeter.jmx_lint import executed_load
+    one = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+      <stringProp name="ThreadGroup.num_threads">${users}</stringProp></ThreadGroup><hashTree/></hashTree></jmeterTestPlan>'''
+    assert 'concurrent_users' not in executed_load(one)
+    stacked = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
+      <stringProp name="ThreadGroup.num_threads">1</stringProp></ThreadGroup><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="A"/><hashTree>
+        <ConstantTimer enabled="true"><stringProp name="ConstantTimer.delay">1000</stringProp></ConstantTimer><hashTree/>
+        <ConstantTimer enabled="true"><stringProp name="ConstantTimer.delay">1000</stringProp></ConstantTimer><hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree></jmeterTestPlan>'''
+    assert executed_load(stacked)['think_time_ms'] == 2000
+
+
 def test_a_small_label_does_not_hide_the_overall_p95():
     summary = run_with_ramp()
     run = run_diagnostics.build(summary)
