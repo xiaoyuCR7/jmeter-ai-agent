@@ -175,7 +175,11 @@ async function start() {
   starting.value = true
   try {
     const { data } = await api.startCapacitySearch(planId, { ...form })
-    if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
+    if (disposed || !props.modelValue || props.plan?.id !== planId) return
+    if (seq !== requestSeq) {
+      load()
+      return
+    }
     current.value = data
     history.value = [current.value, ...history.value]
     poll()
@@ -197,8 +201,11 @@ async function cancel() {
     await api.cancelCapacitySearch(searchId)
     const { data } = await api.getCapacitySearch(searchId)
     if (disposed || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
+    if (data.status !== 'running') {
+      requestSeq += 1
+      stopPolling()
+    }
     current.value = data
-    if (!running.value) stopPolling()
   } catch (e: any) {
     if (disposed || seq !== requestSeq) return
     ElMessage.error(e.response?.data?.detail || L('取消失败', 'Could not cancel'))
