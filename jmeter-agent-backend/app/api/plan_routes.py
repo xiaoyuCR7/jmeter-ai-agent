@@ -263,8 +263,9 @@ async def _update_jmx_tree_locked(plan, request):
         # suggestion treat "unknown" as the default of 10 users. Analysis still reads the file.
         for key in unresolved:
             executed.pop(key, None)
+        # iterations=None is a resolved open loop (loops=-1). Unresolved fields were already removed.
         load_fields = {key: value for key, value in executed.items()
-                       if key in plan.test_config.model_fields and value is not None}
+                       if key in plan.test_config.model_fields and (value is not None or key == 'iterations')}
         config = plan.test_config.model_copy(update=load_fields) if load_fields else plan.test_config
         fields = {}
         if request.name and request.name != plan.name:

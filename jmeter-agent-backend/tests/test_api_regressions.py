@@ -181,6 +181,34 @@ async def test_saving_an_edited_thread_group_updates_the_recorded_load(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_an_open_loop_clears_the_stored_iteration_limit(monkeypatch, tmp_path):
+    from app.api import plan_routes
+    from app.models.schemas import APIEndpoint, TestConfig, TestPlanInfo, UpdateJMXTreeRequest
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    content = JMXGenerator().generate_basic_jmx(
+        [APIEndpoint(name='GET /api/unknown', method='GET', path='/api/unknown')],
+        TestConfig(test_type='baseline', concurrent_users=1, ramp_up_seconds=0, duration_seconds=0, iterations=1),
+        'https://reqres.in')
+    jmx = tmp_path / 'plan.jmx'
+    jmx.write_text(content, encoding='utf-8')
+    plan = TestPlanInfo(id='abcd1234', project_id='default', name='Once', jmx_path=str(jmx),
+                        created_at=datetime.now(),
+                        test_config=TestConfig(test_type='baseline', concurrent_users=1, duration_seconds=0, iterations=1),
+                        endpoints_count=1)
+    monkeypatch.setitem(plan_routes.store.test_plans, plan.id, plan)
+    persisted = []
+    monkeypatch.setattr(plan_routes, '_persist_test_plan', AsyncMock(side_effect=persisted.append))
+    tree = plan_routes.parse_jmx(str(jmx))
+    group = next(child for child in tree['children'] if child.get('testclass') == 'ThreadGroup')
+    group['properties']['loops'] = -1
+    group['properties']['ThreadGroup.scheduler'] = True
+    group['properties']['ThreadGroup.duration'] = '300'
+    await plan_routes.update_jmx_tree(plan.id, UpdateJMXTreeRequest(tree=tree))
+    assert persisted[-1].test_config.iterations is None
+    assert persisted[-1].test_config.duration_seconds == 300
+
+
+@pytest.mark.asyncio
 async def test_a_failed_publish_restores_the_stored_load(monkeypatch, tmp_path):
     from app.api import plan_routes
     from app.models.schemas import APIEndpoint, TestConfig, TestPlanInfo, UpdateJMXTreeRequest
