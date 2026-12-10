@@ -80,6 +80,14 @@ def _load_disagreement(recorded: dict, executed: dict) -> str:
             '判断这次的实际负载只看 planned_load 和配置负载里的 JMX 值，不要把二者的差异写成主要问题或失败。')
 
 
+def configured_load_view(merged: dict) -> dict:
+    """Load fields for the report, including whether a single group was confirmed to loop until its timer stops."""
+    view = {key: merged.get(key) for key in CONFIGURED_LOAD_FIELDS}
+    if merged.get('open_loop'):
+        view['open_loop'] = True
+    return view
+
+
 def resolve_run_load(content, snapshot_config: Optional[dict]) -> tuple[dict, str]:
     """Load the analysis should quote: the JMX that ran, with a note when the stored plan record differs.
 
@@ -216,7 +224,7 @@ async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEv
     is_jmx = _is_jmx_path(plan_path)
     content = _read(plan_path) if is_jmx else ''
     merged_load, load_note = resolve_run_load(content, config if isinstance(config, dict) else None)
-    configured = {key: merged_load.get(key) for key in CONFIGURED_LOAD_FIELDS} if config or merged_load else None
+    configured = configured_load_view(merged_load) if config or merged_load else None
     recorded = {key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config and load_note else None
     sm_dict = summary.streaming_metrics.model_dump() if summary.streaming_metrics is not None else None
     return ExecutionEvidence(

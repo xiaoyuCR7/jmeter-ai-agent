@@ -231,25 +231,29 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
     if plan_id not in store.test_plans:
         raise HTTPException(status_code=404, detail="Test plan not found")
 
-    plan = store.test_plans[plan_id]
-    temp_path = plan.jmx_path + ".tmp"
     async with await _plan_save_lock(plan_id):
-        return await _update_jmx_tree_locked(plan, request, temp_path)
+        # The cached plan may have been replaced while this request waited.
+        plan = store.test_plans.get(plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Test plan not found")
+        return await _update_jmx_tree_locked(plan, request)
 
 
-async def _update_jmx_tree_locked(plan, request, temp_path: str):
-    """Swap this plan's file and its stored load. Callers hold the plan's save lock."""
+async def _update_jmx_tree_locked(plan, request):
+    """Store the new load, then publish the file. Callers hold the plan's save lock.
+
+    The live JMX stays untouched until the record commits, so a run cannot snapshot a file
+    that a failed save would have to take back. The bytes are written in binary so a platform
+    newline translation cannot disagree with the bytes just produced.
+    """
+    temp_path = plan.jmx_path + ".tmp"
     try:
         jmx_content = build_jmx(request.tree.model_dump() if hasattr(request.tree, "model_dump") else request.tree)
         written = jmx_content.encode('utf-8')
+        with open(temp_path, "wb") as handle:
+            handle.write(written)
 
-        # Write beside the plan, then swap in one step: a failed save leaves the old file untouched.
-        with open(temp_path, "w", encoding="utf-8") as f:
-            f.write(jmx_content)
-        previous = open(plan.jmx_path, 'rb').read() if os.path.isfile(plan.jmx_path) else None
-        os.replace(temp_path, plan.jmx_path)
-
-        executed = jmx_lint.executed_load(jmx_content)
+        executed = jmx_lint.executed_load(written)
         unresolved = set(executed.pop('_unresolved', ()) or ())
         executed.pop('open_loop', None)
         for key in unresolved:
@@ -262,27 +266,15 @@ async def _update_jmx_tree_locked(plan, request, temp_path: str):
         if config.model_dump() != plan.test_config.model_dump():
             fields['test_config'] = config
         if fields:
-            try:
-                await _persist_test_plan(plan.model_copy(update=fields))
-            except Exception:
-                # Only put back the bytes this request replaced. A later save that already
-                # committed its own file must keep it.
-                try:
-                    current = open(plan.jmx_path, 'rb').read()
-                except OSError:
-                    current = None
-                if previous is not None and current == written:
-                    with open(plan.jmx_path, 'wb') as restored:
-                        restored.write(previous)
-                raise
-
+            await _persist_test_plan(plan.model_copy(update=fields))
+        os.replace(temp_path, plan.jmx_path)
         return {"success": True, "message": "JMX updated successfully"}
-    except Exception as e:
+    except Exception as error:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-        if isinstance(e, ServiceError):
+        if isinstance(error, ServiceError):
             raise
-        raise HTTPException(status_code=500, detail=f"Failed to update JMX: {str(e)}") from e
+        raise HTTPException(status_code=500, detail=f"Failed to update JMX: {error}") from error
 
 
 @router.get("/test-plans/{plan_id}/parse")

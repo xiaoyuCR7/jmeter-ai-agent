@@ -178,6 +178,15 @@ def test_utf16_jmx_and_an_unreadable_loop_stay_distinct():
     assert '未知' in note and '无限' not in note
 
 
+def test_a_confirmed_open_loop_stays_open_in_the_rate_limit_note():
+    from app.services.evidence import configured_load_view, _rate_limit_note
+    errors = {'errors': [{'error_type': '429: Too Many Requests', 'count': 4}]}
+    open_note = _rate_limit_note(errors, configured_load_view({'iterations': None, 'open_loop': True}), None)
+    unknown_note = _rate_limit_note(errors, configured_load_view({'iterations': None}), None)
+    assert '无限' in open_note
+    assert '未知' in unknown_note and '无限' not in unknown_note
+
+
 def test_an_unresolved_thread_count_does_not_keep_the_recorded_number():
     from app.services.evidence import resolve_run_load
     body = '''<jmeterTestPlan><hashTree><ThreadGroup enabled="true">
