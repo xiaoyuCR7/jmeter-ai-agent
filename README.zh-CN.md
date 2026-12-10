@@ -18,6 +18,13 @@
 
 </div>
 
+## 从这里开始
+
+两种用法：
+
+- **本地桌面界面**：用 `./start.sh` 打开完整 Vue 界面。打开之后怎么导入，见 [本地桌面模式](#本地桌面模式完整-vue-3-界面)。
+- **无头后端**：用 Docker Compose 启动，再通过 MCP 接到 Claude Code、Cursor 或 CI。见 [60 秒快速启动](#60-秒快速启动无头-docker-compose)。
+
 ## 为什么采用「脑肌分离」？
 
 大多数「AI + 压测」工具把模型包在一个聊天框里，压测后给出一句「P95 偏高，建议加缓存」。这类结论既无法用于团队验收（数字缺乏核验、容易幻觉），也不敢在真实内网放手让 AI 自动施压。
@@ -160,6 +167,24 @@ npm install --prefix jmeter-agent-frontend
 ./start.sh        # Linux / macOS。后端和 Vite 开始监听后才打印地址。
 start.bat         # Windows（stop.bat 可同时关闭前后端）
 ```
+
+### 打开界面之后
+
+1. 用脚本打印的地址打开界面。地址里带本地访问令牌。
+2. 点「从文档开始」。
+3. 切到「OpenAPI 地址」。默认停着的「上传或粘贴文档」是用 AI 生成计划，需要先在设置里添加模型。
+4. 填入这份小示例：
+
+   `https://raw.githubusercontent.com/xiaoyuCR7/jmeter-ai-agent/main/examples/desktop-demo-openapi.yaml`
+
+   它只有 3 个公开的 ReqRes GET 接口，不需要 API key。
+5. 点「导入」。这一步按规范直接生成测试计划，不调用 AI。
+6. 打开生成的计划，把线程数改成 1，循环次数改成 1，再运行。导入后的默认计划是 10 个并发用户、持续 300 秒，第一次试跑会偏长。
+7. 运行结束后看应用内报告，也可以打开 JMeter HTML 报告。
+
+仓库根目录的 `reqres-openapi.yaml` 更大，里面有需要鉴权的接口，以及 `/{resource}` 这类路径参数，不适合第一次试跑。
+
+没有配置 AI 模型时，导入、执行和看确定性报告仍然可用。跑完后的 AI 分析会被跳过。
 
 <table>
   <tr>

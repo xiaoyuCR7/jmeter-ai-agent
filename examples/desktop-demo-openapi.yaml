@@ -1,0 +1,42 @@
+openapi: 3.0.3
+info:
+  title: ReqRes Demo API
+  description: Small OpenAPI sample for a first desktop run. Three public ReqRes GET endpoints that need no API key.
+  version: "1.0.0"
+servers:
+  - url: https://reqres.in
+paths:
+  /api/users:
+    get:
+      operationId: listUsers
+      summary: List users
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            example: 1
+      responses:
+        "200":
+          description: OK
+  /api/users/{id}:
+    get:
+      operationId: getUser
+      summary: Get a user
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            example: 2
+      responses:
+        "200":
+          description: OK
+  /api/unknown:
+    get:
+      operationId: listResources
+      summary: List resources
+      responses:
+        "200":
+          description: OK

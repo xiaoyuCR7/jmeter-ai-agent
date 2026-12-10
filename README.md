@@ -18,6 +18,13 @@ Give Claude Code, Cursor, OpenAI Dots, Grok Bot, or GitHub Actions a policy-gate
 
 </div>
 
+## Start here
+
+Two ways to use it:
+
+- **Local desktop UI:** run `./start.sh` to open the full Vue interface. For what to do after it opens, see [Local desktop mode](#local-desktop-mode-full-vue-3-ui).
+- **Headless backend:** start Docker Compose, then connect Claude Code, Cursor, or CI over MCP. See [60-second quick start](#60-second-quick-start-headless-docker-compose).
+
 ## Why Brain-Muscle Separation?
 
 Most "AI + load testing" tools wrap a chat box around an LLM that guesses *"P95 looks high, try adding a cache."* That fails in real engineering teams because you cannot sign off on unverified numbers, and you cannot let an autonomous agent fire unbounded traffic at production.
@@ -160,6 +167,24 @@ npm install --prefix jmeter-agent-frontend
 ./start.sh        # Linux / macOS. Prints the URL after the backend and Vite are listening.
 start.bat         # Windows (stop.bat stops both processes)
 ```
+
+### After the UI opens
+
+1. Open the URL printed by the script. It includes a local access token.
+2. Click **Start from a document**.
+3. Switch to the **OpenAPI URL** tab. The default **Document** tab uses AI to generate a plan, and needs a model added in Settings.
+4. Paste this small sample:
+
+   `https://raw.githubusercontent.com/xiaoyuCR7/jmeter-ai-agent/main/examples/desktop-demo-openapi.yaml`
+
+   It has three public ReqRes GET endpoints and needs no API key.
+5. Click **Import**. This builds the test plan from the spec and does not call AI.
+6. Open the generated plan, set threads to 1 and loops to 1, then run it. The imported default is 10 concurrent users for 300 seconds, which is long for a first try.
+7. When the run finishes, open the in-app report. The Apache JMeter HTML dashboard is available from there too.
+
+The full `reqres-openapi.yaml` in the repository root is larger. It includes endpoints that require authentication and path templates such as `/{resource}`, so it is a poor first run.
+
+Without an AI model, you can still import, run, and read the deterministic report. Post-run AI analysis is skipped.
 
 <table>
   <tr>
