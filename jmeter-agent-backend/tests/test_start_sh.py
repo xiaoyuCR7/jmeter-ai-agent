@@ -42,7 +42,7 @@ def test_vite_dev_proxy_targets_the_ipv4_loopback_the_backend_binds():
     # while still honoring HOST/PORT from process.env or jmeter-agent-backend/.env (including ::1)
     # and preserving the browser's Host header for TrustedHostMiddleware.
     assert "backendEnv.HOST?.trim() || '127.0.0.1'" in text
-    assert "loadEnv(mode, resolve(__dirname, '../jmeter-agent-backend'), '')" in text
+    assert "loadEnv(mode, resolve(configDir, '../jmeter-agent-backend'), '')" in text
     assert 'targetHost.includes(\':\') ? `[${targetHost}]` : targetHost' in text
     assert 'changeOrigin: false' in text
     assert 'changeOrigin: true' not in text

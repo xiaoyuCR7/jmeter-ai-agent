@@ -1,9 +1,12 @@
 import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { resolve } from 'path'
+import { dirname, resolve } from 'path'
+import { fileURLToPath } from 'url'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
+
+const configDir = dirname(fileURLToPath(import.meta.url))
 
 // The backend defaults to 127.0.0.1, but can also bind ::1 or a custom port via
 // environment variables or jmeter-agent-backend/.env. Node looks up "localhost" as ::1
@@ -20,7 +23,7 @@ export function resolveBackendTarget(
 }
 
 export default defineConfig(({ mode }) => {
-  const backendEnv = loadEnv(mode, resolve(__dirname, '../jmeter-agent-backend'), '')
+  const backendEnv = loadEnv(mode, resolve(configDir, '../jmeter-agent-backend'), '')
   const backend = resolveBackendTarget(process.env, backendEnv)
 
   return {
@@ -47,7 +50,7 @@ export default defineConfig(({ mode }) => {
     },
     resolve: {
       alias: {
-        '@': resolve(__dirname, 'src'),
+        '@': resolve(configDir, 'src'),
       },
     },
     server: {
