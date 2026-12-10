@@ -16,7 +16,8 @@
       :generating="workflowLoading" :importing="importing" @generate="startWorkflow" @import="importOpenApi" />
     <ProgressStep v-else-if="stage === 1" :steps="workflowSteps" :running="workflowRunning" @back="resetWorkflow" />
     <ResultStep v-else :project-id="result!.projectId" :title="result!.title" :detail="result!.detail"
-      :diagnostic="workflowResult?.diagnostic_summary" :draft-count="workflowResult?.requirements_draft?.items?.length"
+      :warnings="result!.warnings" :diagnostic="workflowResult?.diagnostic_summary"
+      :draft-count="workflowResult?.requirements_draft?.items?.length"
       :usage="workflowResult?.usage" :plan-ids="workflowResult?.test_plan_ids"
       @review="reviewRequirements" @reset="resetWorkflow" />
   </div>
@@ -53,14 +54,20 @@ const importResult = ref<any>(null)
 const stage = computed(() => (result.value ? 2 : workflowRunning.value || workflowSteps.value.length ? 1 : 0))
 const result = computed(() => {
   if (workflowResult.value?.project_id) {
-    return { projectId: workflowResult.value.project_id as string, title: L('项目已生成', 'Project created'), detail: workflowResult.value.message as string }
+    return { projectId: workflowResult.value.project_id as string, title: L('项目已生成', 'Project created'), detail: workflowResult.value.message as string, warnings: [] as string[] }
   }
   if (importResult.value?.success) {
+    const found = Number(importResult.value.endpoints_found) || 0
+    const built = Number(importResult.value.endpoints_built) || 0
+    const skipped = Math.max(0, found - built)
+    const warnings = Array.isArray(importResult.value.warnings) ? importResult.value.warnings.filter(Boolean) : []
     return {
       projectId: importResult.value.project_id as string,
-      title: L('导入完成', 'Import complete'),
-      detail: L(`项目「${importResult.value.project_name}」，${importResult.value.endpoints_found} 个接口`,
-        `Project "${importResult.value.project_name}", ${importResult.value.endpoints_found} endpoints`),
+      title: skipped > 0 ? L('部分导入', 'Partial import') : L('导入完成', 'Import complete'),
+      detail: L(
+        `项目「${importResult.value.project_name}」。规范里有 ${found} 个接口，写入计划 ${built} 个，跳过 ${skipped} 个。`,
+        `Project "${importResult.value.project_name}". Wrote ${built} of ${found} operations into the plan; skipped ${skipped}.`),
+      warnings,
     }
   }
   return null

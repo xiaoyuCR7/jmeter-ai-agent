@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urljoin, quote
 
 import httpx
 from app.core.config import settings
+from app.core.text import tr
 
 logger = logging.getLogger(__name__)
 MAX_SPEC_BYTES = 5 * 1024 * 1024
@@ -35,6 +36,7 @@ MAX_SYNTHESIZED_ARRAY_ITEMS = 16
 MAX_SYNTHESIZED_ENDPOINT_BYTES = 65536
 MAX_SYNTHESIZED_IMPORT_BYTES = 512 * 1024
 _KEEP = object()
+_MISSING = object()
 # Whole words only, so "tokenizer" is not treated as a secret and "accessToken" is.
 _SECRET_WORDS = {
     'password', 'passwd', 'secret', 'token', 'apikey', 'authorization',
@@ -73,6 +75,7 @@ class ImportResult:
     project_id: str = ""
     project_name: str = ""
     endpoints_found: int = 0
+    endpoints_built: int = 0
     auth_detected: str = ""
     jmx_paths: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -84,6 +87,7 @@ class ImportResult:
             "project_id": self.project_id,
             "project_name": self.project_name,
             "endpoints_found": self.endpoints_found,
+            "endpoints_built": self.endpoints_built,
             "auth_detected": self.auth_detected,
             "jmx_paths": self.jmx_paths,
             "warnings": self.warnings,
@@ -325,11 +329,18 @@ class OpenAPIImporter:
         try:
             eps = []
             import_budget = [0]
+            from pydantic import ValidationError
             for ep in parsed.endpoints:
                 try:
                     eps.append(self._api_endpoint(ep, parsed, warnings, import_budget=import_budget))
+                except ValidationError:
+                    warnings.append(tr(
+                        f"已跳过 {ep.method} {ep.path}：生成的请求未通过校验",
+                        f"Skipped {ep.method} {ep.path}: generated request failed validation"))
                 except ValueError as error:
-                    warnings.append(f"Skipped {ep.method} {ep.path}: {error}")
+                    warnings.append(tr(
+                        f"已跳过 {ep.method} {ep.path}：{error}",
+                        f"Skipped {ep.method} {ep.path}: {error}"))
             if not eps:
                 raise ValueError('no endpoint could be built; ' + '; '.join(warnings))
             config = TestConfig(test_type="baseline", concurrent_users=10, duration_seconds=300)
@@ -388,6 +399,7 @@ class OpenAPIImporter:
             project_id=project_id,
             project_name=parsed.title,
             endpoints_found=len(parsed.endpoints),
+            endpoints_built=len(eps),
             auth_detected=parsed.auth_type,
             jmx_paths=jmx_paths,
             warnings=warnings,
@@ -658,7 +670,9 @@ class OpenAPIImporter:
             raise ValueError('Provide an example/default for the parameter or request body')
         if schema.get('format') == 'password' or self._secret_name(name):
             label = name or 'value'
-            raise ValueError(f'{label} has no example/default; a credential was not invented')
+            raise ValueError(tr(
+                f'{label} 没有 example 或 default，未编造凭据',
+                f'{label} has no example/default; a credential was not invented'))
         kind = schema.get('type')
         if isinstance(kind, list):
             kind = next((item for item in kind if item != 'null'), None)
@@ -707,6 +721,29 @@ class OpenAPIImporter:
             value = value[:maximum]
         return value
 
+    @staticmethod
+    def _closed_object_rejects(base, incoming) -> bool:
+        """True when base forbids extra properties that incoming would add."""
+        if not isinstance(base, dict) or base.get('additionalProperties') is not False:
+            return False
+        declared = base.get('properties') or {}
+        incoming_props = incoming.get('properties') or {} if isinstance(incoming, dict) else {}
+        return any(name not in declared for name in incoming_props)
+
+    @staticmethod
+    def _shared_keyword(left, right, key):
+        """A keyword both sides agree on, ``_MISSING`` when neither sets it."""
+        missing = _MISSING
+        left_value = left[key] if isinstance(left, dict) and key in left else missing
+        right_value = right[key] if isinstance(right, dict) and key in right else missing
+        if left_value is missing and right_value is missing:
+            return missing
+        if left_value is not missing and right_value is not missing and left_value != right_value:
+            raise ValueError(tr(
+                f'allOf 两侧的 {key} 不一致，无法安全合并',
+                f'allOf branches disagree on {key}'))
+        return left_value if left_value is not missing else right_value
+
     def _merge_all_of(self, node, depth=0):
         if depth > 32:
             raise ValueError('Provide an example/default for the parameter or request body')
@@ -745,12 +782,27 @@ class OpenAPIImporter:
                         or 'allOf' in prop_schema
                     )
                     if existing_is_obj and incoming_is_obj:
+                        if self._closed_object_rejects(existing_prop, prop_schema) or self._closed_object_rejects(prop_schema, existing_prop):
+                            raise ValueError(tr(
+                                'allOf 里重叠的对象无法在保留 additionalProperties: false 的同时合并',
+                                'overlapping allOf objects cannot keep additionalProperties: false'))
                         nested_props, nested_req = self._merge_all_of(
                             {'allOf': [existing_prop, prop_schema]}, depth=depth + 1
                         )
                         merged_prop = {'type': 'object', 'properties': nested_props, 'required': nested_req}
                         if existing_prop.get('format') == 'password' or prop_schema.get('format') == 'password':
                             merged_prop['format'] = 'password'
+                        for key in ('example', 'default', 'const', 'enum', 'additionalProperties'):
+                            chosen = self._shared_keyword(existing_prop, prop_schema, key)
+                            if chosen is _MISSING:
+                                continue
+                            if key in ('example', 'default', 'const') and isinstance(chosen, dict):
+                                missing = [item for item in nested_req if item not in chosen]
+                                if missing:
+                                    raise ValueError(tr(
+                                        'allOf 合并后的示例没有覆盖全部必填字段',
+                                        'the merged allOf example does not include every required field'))
+                            merged_prop[key] = chosen
                         properties[prop_name] = merged_prop
                     elif existing_prop == prop_schema:
                         properties[prop_name] = existing_prop
@@ -788,9 +840,14 @@ class OpenAPIImporter:
             options = node.get(key)
             if synthesize and isinstance(options, list) and options:
                 last = None
+                # format: password on the parent must survive a plain string branch.
+                parent_secret = node.get('format') == 'password' or self._secret_name(name)
                 for option in options:
+                    child = option
+                    if parent_secret and isinstance(option, dict) and option.get('format') != 'password':
+                        child = {**option, 'format': 'password'}
                     try:
-                        return self._example(option, synthesize=True, name=name, gaps=gaps,
+                        return self._example(child, synthesize=True, name=name, gaps=gaps,
                                              depth=depth + 1, budget=budget)
                     except ValueError as error:
                         last = error
@@ -876,7 +933,9 @@ class OpenAPIImporter:
                 if templated_path or not (parameter.get("required") or location == "path"):
                     if parameter.get("required") or location == "path":
                         raise ValueError(f"{ep.path}: required parameter {name} needs an example/default") from None
-                    warnings.append(f"{ep.path}: optional parameter {name} omitted; no example/default")
+                    warnings.append(tr(
+                        f"{ep.path}：可选参数 {name} 已省略，没有 example 或 default",
+                        f"{ep.path}: optional parameter {name} omitted; no example/default"))
                     continue
                 try:
                     value = self._example(parameter, synthesize=True, name=name, budget=synth_budget)
@@ -886,8 +945,9 @@ class OpenAPIImporter:
             if isinstance(value, (dict, list)):
                 raise ValueError(f"{ep.path}: parameter {name} requires unsupported structured serialization")
             if synthesized:
-                warnings.append(
-                    f"{ep.method} {ep.path}: parameter {name} has no example/default; using placeholder {value!r}")
+                warnings.append(tr(
+                    f"{ep.method} {ep.path}：参数 {name} 没有 example 或 default，已使用占位值 {value!r}",
+                    f"{ep.method} {ep.path}: parameter {name} has no example/default; using placeholder {value!r}"))
             if location == "path":
                 path = path.replace("{" + name + "}", quote(str(value), safe=""))
             elif location == "query":
@@ -920,13 +980,15 @@ class OpenAPIImporter:
             if not isinstance(body, dict):
                 raise ValueError(f"{ep.path}: the request body must be an object in this importer")
             if synthesized_body and gaps:
-                warnings.append(
-                    f"{ep.method} {ep.path}: request body has no example/default for {', '.join(map(str, gaps))}; "
-                    "using placeholders")
+                gaps_text = ', '.join(map(str, gaps))
+                warnings.append(tr(
+                    f"{ep.method} {ep.path}：请求体没有这些字段的 example 或 default：{gaps_text}，已使用占位值",
+                    f"{ep.method} {ep.path}: request body has no example/default for {gaps_text}; using placeholders"))
             elif synthesized_body:
-                warnings.append(
+                warnings.append(tr(
+                    f"{ep.method} {ep.path}：请求体没有完整的 example 或 default，没有示例的可选字段已省略",
                     f"{ep.method} {ep.path}: request body has no complete example/default; "
-                    "optional fields without one were omitted")
+                    "optional fields without one were omitted"))
         if ep.security and not any(not requirement for requirement in ep.security):
             # Select the first documented OR alternative; schemes within it are AND.
             for name in ep.security[0]:
@@ -934,16 +996,21 @@ class OpenAPIImporter:
                 kind = scheme.get("scheme", scheme.get("type", "")).lower()
                 if kind == "bearer":
                     headers["Authorization"] = "Bearer ${auth_token}"
-                    warnings.append(f"{ep.path}: supply auth_token; token acquisition is not inferred")
+                    warnings.append(tr(
+                        f"{ep.path}：请提供 auth_token，不会推断如何获取令牌",
+                        f"{ep.path}: supply auth_token; token acquisition is not inferred"))
                 else:
                     raise ValueError(f"{ep.path}: security scheme {name} ({kind}) requires manual configuration")
         success_codes = sorted(int(code) for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300)
+        # Build the model before charging the budget or publishing notes. A validation failure
+        # must not consume the import budget or claim that a placeholder was saved.
+        endpoint = APIEndpoint(name=ep.name, method=ep.method, path=path, description=ep.description,
+            headers=headers, query_params=query, body=body, content_type=content_type,
+            expected_status=success_codes[0] if success_codes else 200)
         if import_budget is not None:
             import_budget[0] += synth_budget[0][0]
         published.extend(warnings)
-        return APIEndpoint(name=ep.name, method=ep.method, path=path, description=ep.description,
-            headers=headers, query_params=query, body=body, content_type=content_type,
-            expected_status=success_codes[0] if success_codes else 200)
+        return endpoint
 
 
 RESPONSE_FIELDS = 20  # properties listed per object of a documented response

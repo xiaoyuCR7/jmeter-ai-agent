@@ -19,10 +19,10 @@
 ### 核心做了什么
 
 - **双引擎三类负载**：原生跑 Apache JMeter 5.6.3（HTTP/JMX），同时内置异步流式引擎，直接压 OpenAI / Anthropic 兼容的 **LLM SSE 网关**（产出 TTFT/TPOT/Tokens/s/断流率）和 **Streamable-HTTP MCP Server**（完整 `initialize -> initialized -> tools/call -> DELETE` 会话）。
-- **Policy-as-Code + SQLite 审批单**：通过 `policy.yaml` 控制域名白名单/黑名单、并发与时长上限；`auto_approve_tools` 默认空列表（严格 opt-in），超限或未授权工具自动生成 SQLite 审批单，审批通过后再放行；压测目标凭据仅通过 `BENCH_*` 环境变量名引用，不落盘、不回显。
+- **Policy-as-Code + SQLite 审批单**：通过 `policy.yaml` 控制域名白名单/黑名单、并发与时长上限；代码里 `auto_approve_tools` 默认空列表（严格 opt-in），超限或未授权工具自动生成 SQLite 审批单，审批通过后再放行。`docker compose up` 挂载的 `jmeter-agent-backend/policy.example.yaml` 不是空列表：它对 localhost 和 `staging.*` 自动放行 `execute_test`、`start_capacity_search`、`update_jmx`、`trial_run_plan`、`run_llm_benchmark`、`run_mcp_benchmark`，上限 500 线程、3600 秒。复制为 `policy.yaml`，设置 `POLICY_HOST_PATH=./policy.yaml`，并把 `auto_approve_tools` 设为 `[]`，才会每次运行都等审批单。压测目标凭据仅通过 `BENCH_*` 环境变量名引用，不落盘、不回显。
 - **确定性证据链**：解析器把指标写入 `FactLedger`，`FactValidator` 自动核验 AI 报告中提取出的指标声明（P95/P99/TPS/TTFT 等），编造的指标直接拦下。
 - **白盒记忆与假设闭环（v2.1/v2.2）**：内置 SQLite FTS5 trigram 中文/短词经验检索、可证伪假设台账与零内部 LLM Key 的外部助手协同循环，并针对真实大模型网关补齐推理模型 `max_completion_tokens`、HTTP/1.1 Keep-Alive 排空复用、显式代理/自定义 CA 与 Grok Bot 审批单互操作。
-- **闭环分发**：内置 GitHub Actions PR 性能门禁、单向只读 Slack / 飞书卡片推送（9 类默认生命周期事件，复用 SSRF / DNS Pinning / 禁 3xx 重定向）、跨平台 `scripts/init_env.py` 初始化脚本，以及纯静态只读证据与审批台（`docker compose --profile ui up -d`）。
+- **闭环分发**：内置 GitHub Actions PR 性能门禁、单向只读 Slack / 飞书卡片推送（9 类默认生命周期事件，复用 SSRF / DNS Pinning / 禁 3xx 重定向）、跨平台 `scripts/init_env.py` 初始化脚本，以及证据与审批台（`docker compose --profile ui up -d`）。该控制台只读，但持有审批令牌时可以批准或拒绝工单。
 
 ### 90 秒本地体验（无需 Java / Docker / 外部 API Key）
 
@@ -57,7 +57,7 @@ python3 docs/launch/demo_90s_runner.py
 1. **MCP + Headless 鉴权层**：
    - `DEPLOY_MODE=headless` 下强校验 `MCP_API_TOKENS`（普通只读与工具调用）与 `APPROVAL_API_TOKEN`（审批与写操作）隔离，端口默认仅绑定 `127.0.0.1`，缺令牌直接拒绝启动（Fail-Closed）。
 2. **Policy-as-Code 与审批单状态机**：
-   - `policy.yaml` 的 `auto_approve_tools` 默认空列表（显式 opt-in）；命中 `denied_hosts` 直接拒绝，超预算或含脚本的 JMX 自动创建带请求指纹（`request_hash` + `plan_sha256`）的 SQLite 审批单，防止审批后篡改（TOCTOU）。
+   - 代码里 `policy.yaml` 的 `auto_approve_tools` 默认空列表（显式 opt-in）。Compose 挂载的 `policy.example.yaml` 会放行上面列出的 6 个工具，直到改成 `[]`。命中 `denied_hosts` 直接拒绝，超预算或含脚本的 JMX 自动创建带请求指纹（`request_hash` + `plan_sha256`）的 SQLite 审批单，防止审批后篡改（TOCTOU）。
 3. **双执行引擎（JMeter + AsyncStreamEngine）**：
    - JMeter 5.6.3 负责传统 HTTP/API 复杂链路；
    - `AsyncStreamEngine` 负责 LLM SSE（`openai_sse` / `anthropic_sse`）与 Streamable-HTTP MCP Server，同时落盘标准 `result.jtl` 与 `stream_metrics.jsonl`，复用到同一套报告解析器与基线对比引擎。

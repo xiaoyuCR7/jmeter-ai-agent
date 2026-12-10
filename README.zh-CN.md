@@ -29,7 +29,7 @@ JMeter AI Agent 将 **外部 AI 大脑**（你的编程助手或 CI 工作流）
 | **数字可信度** | 模型读日志自由发挥，分位数易编造 | 确定性 `FactLedger` + `FactValidator` 数学核验报告中可识别的指标声明（分位数、吞吐量、错误率、TTFT/TPOT、Tokens/s） |
 | **AI 原生靶标** | 仅限传统 HTTP/REST | 原生零 Java **LLM SSE**（TTFT / TPOT / Tokens/s / 断流率）+ **MCP Server**（`tools/list`、JSON-RPC `isError`、会话模式）+ **Apache JMeter 5.6.3** |
 | **安全与审批** | 提示词软约束或纯人工点按钮 | `policy.yaml` 主机黑白名单、并发/时长预算、显式 opt-in `auto_approve_tools` 与 SQLite **审批单** |
-| **团队集成** | 封闭在独立 Web 界面中 | **Streamable-HTTP MCP**（`/api/v1/mcp`）、GitHub PR 门禁、Slack/飞书单向卡片与可选 `--profile ui` 只读控制台 |
+| **团队集成** | 封闭在独立 Web 界面中 | **Streamable-HTTP MCP**（`/api/v1/mcp`）、GitHub PR 门禁、Slack/飞书单向卡片与可选 `--profile ui` 控制台（只读，审批令牌可处理工单） |
 
 ## 系统架构
 
@@ -42,7 +42,7 @@ flowchart LR
     E2 --> F
     F -->|只读持续巡检| W["GoalRuntime<br/>(7x24 SQLite 水位线巡检)"]
     F -->|单向证据卡片| IM["Slack / 飞书 / PR 评论"]
-    F -.->|只读查看与审批| UI["可选只读控制台<br/>(--profile ui)"]
+    F -.->|只读查看与审批| UI["可选控制台<br/>(--profile ui，令牌可审批)"]
 ```
 
 ## 60 秒快速启动（无头 Docker Compose）
@@ -58,9 +58,13 @@ python scripts/init_env.py
 # 2. 启动无头执行后端（默认仅绑定本机 127.0.0.1:8000）
 docker compose up -d
 
-# 3. 可选：同时启动纯静态只读证据与审批控制台（http://127.0.0.1:8080）
+# 3. 可选：同时启动证据与审批控制台（http://127.0.0.1:8080）
 docker compose --profile ui up -d
 ```
+
+`docker compose up` 挂载的是 `jmeter-agent-backend/policy.example.yaml`。代码里 `auto_approve_tools` 默认是空列表，因此每次写入或执行都要审批单。这份随仓库提供的策略文件并不是空的：它对 `localhost`、`127.0.0.1` 和 `staging.*` 自动放行 `execute_test`、`start_capacity_search`、`update_jmx`、`trial_run_plan`、`run_llm_benchmark`、`run_mcp_benchmark`，上限是 500 线程、3600 秒。若每次运行都要审批单，把它复制为 `policy.yaml`，设置 `POLICY_HOST_PATH=./policy.yaml`，并把 `auto_approve_tools` 设为 `[]`。
+
+`--profile ui` 控制台是只读的，但持有审批令牌时可以批准或拒绝工单。
 
 一行命令接入 Claude Code：
 
@@ -91,7 +95,7 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 
 - **确定性证据与防幻觉校验（`FactLedger` + `FactValidator`）**：流式 JTL 精确分位数解析、不可变基线快照、Prometheus 服务端指标（主机、JVM/HikariCP、MySQL），以及在输出性能报告或 PR 评论前通过 `verify_report_claims` 自动拦截 `MetricClaimExtractor` 识别出的编造指标声明。
 - **原生零 Java LLM SSE 与 MCP Server 压测**：面向 OpenAI 兼容（`/v1/chat/completions`）与 Anthropic 兼容（`/v1/messages`）流式接口实测 TTFT（P50/P95/P99）、TPOT、Tokens/s 与断流率；通过 `inspect_mcp_server` 发现 `tools/list` 并以 `async_stream`（支持 `reuse_session` / `new_session_per_request`）或零 Groovy 标准 JMeter 5.6.3 `.jmx` 压测 MCP Server。
-- **策略即代码与 SQLite 审批单**：`policy.yaml` 强制校验目标主机白名单/黑名单、并发与时长预算以及 `allowed_api_key_envs`（运行凭据仅驻留内存、零落盘）。代码中 `auto_approve_tools` 默认为空列表 `[]`（显式 opt-in）；超预算或未授权调用自动暂停并返回 `approval_required` 审批单，由人工凭 `APPROVAL_API_TOKEN` 决定放行或拒绝。
+- **策略即代码与 SQLite 审批单**：`policy.yaml` 强制校验目标主机白名单/黑名单、并发与时长预算以及 `allowed_api_key_envs`（运行凭据仅驻留内存、零落盘）。代码中 `auto_approve_tools` 默认为空列表 `[]`（显式 opt-in）；超预算或未授权调用自动暂停并返回 `approval_required` 审批单，由人工凭 `APPROVAL_API_TOKEN` 决定放行或拒绝。Compose 挂载的 `policy.example.yaml` 会放行下面快速启动里列出的 6 个工具，直到你换成 `auto_approve_tools: []`。
 - **7×24 只读持续巡检（`GoalRuntime`）**：基于 SQLite（`watch_goals` & `goal_run_logs`）的轻量周期只读回归监测，支持执行水位线去重、冷却防告警风暴与进程重启断点续跑。严格只读，绝不自动发起压测。
 - **单向团队 IM 卡片与 GitHub PR 门禁**：向 Slack（Block Kit）与飞书（交互式卡片 + 官方 HMAC-SHA256 签名）单向推送脱敏证据与告警卡片，或通过 `.github/workflows/perf-pr-gate.yml` 为带 `perf-test` 标签的 PR 自动生成经过 `FactValidator` 核验的评论。
 
@@ -114,7 +118,7 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 | `import_jmx` | `draft` | 将已有 `.jmx` 文件导入项目 |
 | `update_jmx` | `write` | 修改已有 `.jmx` 测试计划 |
 | `set_json_extractor` | `write` | 为测试计划新增或更新 JSON 提取器 |
-| `import_openapi_spec` | `write` | 从 OpenAPI 规范导入项目测试计划 |
+| `import_openapi_spec` | `write` | 导入能够生成的 OpenAPI 接口。`endpoints_found` 是规范里的数量，`endpoints_built` 是写入计划的数量；跳过和占位说明在 `warnings` 里。不会编造凭据 |
 | `update_project_env` | `write` | 更新项目环境变量与目标服务地址 |
 | `cancel_execution` | `write` | 中止排队中或运行中的压测执行 |
 | `save_performance_requirements` | `write` | 持久化量化性能需求 |
@@ -151,7 +155,9 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 这是本地桌面模式（Docker 之外默认 `DEPLOY_MODE=local`）。`./start.sh` 会打印带本地访问令牌的地址，用该链接打开界面。它不是无头 Compose 后端：无头模式使用自己的 Bearer 令牌（`MCP_API_TOKENS`，以及审批和管理令牌），不接受本地令牌。`docker compose --profile ui` 仅提供只读证据控制台（持有审批令牌时可审批或拒绝工单）。把这个 Vue 开发服务器指到无头后端会得到 401，侧栏显示 AI 服务未连接。
 
 ```bash
-./start.sh        # Linux / macOS
+pip install -r jmeter-agent-backend/requirements.txt
+npm install --prefix jmeter-agent-frontend
+./start.sh        # Linux / macOS。后端和 Vite 开始监听后才打印地址。
 start.bat         # Windows（stop.bat 可同时关闭前后端）
 ```
 

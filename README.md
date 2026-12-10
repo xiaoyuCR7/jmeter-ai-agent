@@ -29,7 +29,7 @@ JMeter AI Agent separates the **AI Brain** (your coding assistant or CI workflow
 | **Numeric Trust** | LLM summarizes logs and hallucinates percentiles | Deterministic `FactLedger` + `FactValidator` mathematically checks recognized metric claims (percentiles, throughput, error rate, TTFT/TPOT, Tokens/s) in AI reports |
 | **AI-Native Targets** | HTTP/REST only | Native zero-Java **LLM SSE** (TTFT, TPOT, Tokens/s, interruption rate) + **MCP Server** (`tools/list`, JSON-RPC `isError`, session modes) + **Apache JMeter 5.6.3** |
 | **Safety & Governance** | Unbounded prompts or manual clicks | `policy.yaml` host allowlist/denylist, thread/duration budgets, explicit opt-in `auto_approve_tools`, and SQLite **Approval Tickets** |
-| **Zero-Friction Integration** | Locked inside a bespoke Web UI | **Streamable-HTTP MCP** (`/api/v1/mcp`), GitHub PR Gate, one-way Slack/Feishu IM cards, and optional `--profile ui` read-only console |
+| **Zero-Friction Integration** | Locked inside a bespoke Web UI | **Streamable-HTTP MCP** (`/api/v1/mcp`), GitHub PR Gate, one-way Slack/Feishu IM cards, and optional `--profile ui` console (read-only except approval tickets) |
 
 ## Architecture
 
@@ -42,7 +42,7 @@ flowchart LR
     E2 --> F
     F -->|Read-Only Watch| W["GoalRuntime<br/>(7x24 SQLite Watermark Watch)"]
     F -->|One-Way Cards| IM["Slack / Feishu / PR Comment"]
-    F -.->|Read-Only + Approve| UI["Optional Console<br/>(--profile ui)"]
+    F -.->|Read-Only + Approve| UI["Optional Console<br/>(--profile ui; approve with a token)"]
 ```
 
 ## 60-Second Quick Start (Headless Docker Compose)
@@ -58,9 +58,13 @@ python scripts/init_env.py
 # 2. Start the headless execution backend (bound to 127.0.0.1:8000 by default)
 docker compose up -d
 
-# 3. Optional: also start the read-only Evidence & Approval Console (http://127.0.0.1:8080)
+# 3. Optional: also start the Evidence & Approval Console (http://127.0.0.1:8080)
 docker compose --profile ui up -d
 ```
+
+`docker compose up` mounts `jmeter-agent-backend/policy.example.yaml`. In code, `auto_approve_tools` defaults to an empty list, so every write or execute call needs a ticket. That bundled file is not empty: it auto-approves `execute_test`, `start_capacity_search`, `update_jmx`, `trial_run_plan`, `run_llm_benchmark`, and `run_mcp_benchmark` for `localhost`, `127.0.0.1`, and `staging.*`, up to 500 threads and 3600 seconds. To require a ticket for every run, copy it to `policy.yaml`, set `POLICY_HOST_PATH=./policy.yaml`, and set `auto_approve_tools: []`.
+
+The `--profile ui` console is read-only except that an approval token can approve or reject tickets.
 
 Connect Claude Code in one command:
 
@@ -91,7 +95,7 @@ python ../benchmarks/run_ai_benchmark.py --mode demo
 
 - **Deterministic Evidence & Anti-Hallucination (`FactLedger` + `FactValidator`)**: Streaming JTL parser with exact percentiles, active baseline snapshots, Prometheus server-side metrics (host, JVM/HikariCP, MySQL), and `verify_report_claims` to catch fabricated metric claims recognized by `MetricClaimExtractor` before a report or PR comment is posted.
 - **Native Zero-Java LLM SSE & MCP Server Load Testing**: Measure TTFT (P50/P95/P99), TPOT, Tokens/s, and stream interruption rate on OpenAI-compatible (`/v1/chat/completions`) and Anthropic-compatible (`/v1/messages`) SSE streams; discover `tools/list` schemas via `inspect_mcp_server` and benchmark Streamable-HTTP MCP servers (`reuse_session` or `new_session_per_request`) or export zero-Groovy JMeter 5.6.3 `.jmx` plans.
-- **Policy-as-Code & SQLite Approval Tickets**: `policy.yaml` enforces target host allowlists/denylists, max concurrency/duration budgets, and `allowed_api_key_envs` (credentials stay in memory only, never persisted). In code, `auto_approve_tools` defaults to `[]` (opt-in); out-of-policy calls pause cleanly and return an `approval_required` ticket decided via `APPROVAL_API_TOKEN`.
+- **Policy-as-Code & SQLite Approval Tickets**: `policy.yaml` enforces target host allowlists/denylists, max concurrency/duration budgets, and `allowed_api_key_envs` (credentials stay in memory only, never persisted). In code, `auto_approve_tools` defaults to `[]` (opt-in); out-of-policy calls pause cleanly and return an `approval_required` ticket decided via `APPROVAL_API_TOKEN`. The file Compose mounts, `policy.example.yaml`, opts in six tools (see the quick start) until you replace it with `auto_approve_tools: []`.
 - **7×24 Read-Only Continuous Watch (`GoalRuntime`)**: SQLite-persisted periodic regression watches (`watch_goals` & `goal_run_logs`) with watermark deduplication, cooldown windows, and crash/restart recovery. Strictly read-only — never auto-triggers load tests.
 - **One-Way Team IM Cards & GitHub PR Gate**: Push sanitized verdict & streaming-metric cards to Slack (Block Kit) and Feishu (Interactive Card + official HMAC-SHA256 signing), or attach `.github/workflows/perf-pr-gate.yml` to PRs labeled `perf-test`.
 
@@ -114,7 +118,7 @@ This table covers the core headless/MCP workflow tools (call `tools/list` on `/a
 | `import_jmx` | `draft` | Import an existing `.jmx` file into a project |
 | `update_jmx` | `write` | Modify an existing `.jmx` plan |
 | `set_json_extractor` | `write` | Add or update a JSON extractor in a plan |
-| `import_openapi_spec` | `write` | Import an OpenAPI specification into project plans |
+| `import_openapi_spec` | `write` | Import the OpenAPI operations that can be built. `endpoints_found` is the spec count; `endpoints_built` is how many were written. Skips and placeholders are in `warnings`. Credentials are not invented |
 | `update_project_env` | `write` | Update project environment variables and base URLs |
 | `cancel_execution` | `write` | Stop a queued or running execution |
 | `save_performance_requirements` | `write` | Persist quantified performance requirements |
@@ -151,7 +155,9 @@ Prefer the full local desktop app with interactive JMX tree editing, live WebSoc
 This is local desktop mode (`DEPLOY_MODE=local`, the default outside Docker). `./start.sh` prints a URL with a local access token; open that link. It is not the headless Compose API, which requires its own Bearer tokens (`MCP_API_TOKENS`, plus approval and admin tokens) and rejects the local token. `docker compose --profile ui` is a read-only evidence console, except that users can approve or reject tickets with an approval token. Pointing this Vue dev server at the headless backend returns 401 and the sidebar shows that the AI service is not connected.
 
 ```bash
-./start.sh        # Linux / macOS
+pip install -r jmeter-agent-backend/requirements.txt
+npm install --prefix jmeter-agent-frontend
+./start.sh        # Linux / macOS. Prints the URL after the backend and Vite are listening.
 start.bat         # Windows (stop.bat stops both processes)
 ```
 

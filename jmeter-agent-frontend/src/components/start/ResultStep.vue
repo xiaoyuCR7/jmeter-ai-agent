@@ -15,6 +15,12 @@
       <h4>{{ L('AI 说明', 'AI notes') }}</h4>
       <div class="markdown" v-html="md.render(diagnostic)"></div>
     </div>
+    <div v-if="warnings?.length" class="warnings">
+      <h4>{{ L('导入提示', 'Import notes') }}</h4>
+      <ul>
+        <li v-for="(warning, index) in warnings" :key="index">{{ warning }}</li>
+      </ul>
+    </div>
     <p v-if="usageText(usage, currentLang)" class="usage">{{ usageText(usage, currentLang) }}</p>
     <div class="actions"><el-button text @click="emit('reset')">{{ L('再导入一份', 'Start another') }}</el-button></div>
     <TrialRunDialog v-model="trialOpen" :plans="plans" />
@@ -31,7 +37,7 @@ import MarkdownIt from 'markdown-it'
 import { useI18n } from '@/composables/useI18n'
 import { usageText, type ModelUsage } from '@/utils/format'
 
-const props = defineProps<{ projectId: string; title: string; detail: string; diagnostic?: string; draftCount?: number;
+const props = defineProps<{ projectId: string; title: string; detail: string; warnings?: string[]; diagnostic?: string; draftCount?: number;
   usage?: ModelUsage; planIds?: string[] }>()
 const emit = defineEmits<{ review: []; reset: [] }>()
 const md = new MarkdownIt()
@@ -61,5 +67,12 @@ async function openTrial() {
   .markdown { color: var(--app-text-secondary); font-size: 13px; }
 }
 .draft-note { margin: 6px 0 0; color: var(--app-primary); }
+.warnings {
+  border-top: 1px solid var(--app-border);
+  padding-top: 12px;
+  h4 { margin: 0 0 8px; font-size: 14px; color: var(--app-text); }
+  ul { margin: 0; padding-left: 18px; color: var(--app-text-secondary); font-size: 13px; }
+  li + li { margin-top: 4px; }
+}
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 </style>
