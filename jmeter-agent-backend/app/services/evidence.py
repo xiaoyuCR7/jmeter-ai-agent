@@ -31,6 +31,9 @@ class ExecutionEvidence(BaseModel):
     plan_issues: list[dict[str, Any]] = []
     planned_load: list[dict[str, Any]] = []
     configured_load: Optional[dict[str, Any]] = None
+    # Plan record from before the file was edited, present only when it disagrees with the JMX that ran.
+    recorded_load: Optional[dict[str, Any]] = None
+    load_note: Optional[str] = None
     load_generator: Optional[dict[str, Any]] = None
     # Requests of the plan that produced no sample: a report must not call the others "the only ones tested".
     unrun_requests: list[str] = []
@@ -40,7 +43,72 @@ class ExecutionEvidence(BaseModel):
 
 
 CONFIGURED_LOAD_FIELDS = ('test_type', 'concurrent_users', 'ramp_up_seconds', 'duration_seconds', 'target_rps',
-                          'think_time_ms')
+                          'think_time_ms', 'iterations')
+
+_LOAD_LABELS = {
+    'concurrent_users': '并发用户',
+    'ramp_up_seconds': '爬坡秒数',
+    'duration_seconds': '持续时间(秒)',
+    'iterations': '循环次数',
+    'think_time_ms': '思考时间(ms)',
+}
+
+
+def _load_text(value, key: str) -> str:
+    if key == 'iterations' and value is None:
+        return '无限'
+    return '未登记' if value is None else str(value)
+
+
+def _load_disagreement(recorded: dict, executed: dict) -> str:
+    """The plan record and the JMX that ran disagree. The run followed the JMX."""
+    diffs = []
+    for key, label in _LOAD_LABELS.items():
+        if key not in executed:
+            continue
+        was, got = recorded.get(key), executed[key]
+        if key == 'iterations' and got is None and was in (None, -1):
+            continue
+        if was == got:
+            continue
+        diffs.append(f'{label}：登记 {_load_text(was, key)}，这次运行的 JMX {_load_text(got, key)}')
+    if not diffs:
+        return ''
+    return ('## 负载以这次运行的 JMX 为准\n' + '；'.join(diffs)
+            + '\n登记值是创建或导入计划时写下的，JMX 在运行前被改过。这不是执行失败，也不是没跑到登记负载。'
+            '判断这次的实际负载只看 planned_load 和配置负载里的 JMX 值，不要把二者的差异写成主要问题或失败。')
+
+
+def resolve_run_load(content: str, snapshot_config: Optional[dict]) -> tuple[dict, str]:
+    """Load the analysis should quote: the JMX that ran, with a note when the stored plan record differs."""
+    recorded = dict(snapshot_config or {})
+    executed = jmx_lint.executed_load(content or '')
+    merged = dict(recorded)
+    for key, value in executed.items():
+        merged[key] = value
+    return merged, _load_disagreement(recorded, executed)
+
+
+def _rate_limit_note(run: Optional[dict], load: Optional[dict], server: Optional[dict]) -> str:
+    """429s mean the target refused the send rate. Without server metrics the next step is this plan."""
+    errors = (run or {}).get('errors') or []
+    if not any('429' in str(item.get('error_type') or '') for item in errors):
+        return ''
+    loops = None if not load else load.get('iterations')
+    if isinstance(server, dict) and server.get('status') == 'ok':
+        action = '服务端指标在后面。限流是否来自被测系统只能引用那些指标，不要另编组件。'
+    else:
+        action = ('本次没有可用的服务端指标。下一步只能改这份计划：降低并发、改为有限次循环，'
+                  '或在按时间运行时加上思考时间。不要建议修改被测系统内部的限流设施。')
+    return ('## HTTP 429（程序判定）\n'
+            '错误类型里有 HTTP 429：对端拒绝了当前的请求速率。'
+            f'这次 JMX 的并发={None if not load else load.get("concurrent_users")}，'
+            f'循环={_load_text(loops, "iterations")}，'
+            f'思考时间={None if not load else load.get("think_time_ms")} ms，'
+            f'持续时间={None if not load else load.get("duration_seconds")} 秒。'
+            + action
+            + '结果里的每个请求名和计划里的每个采样器都是这次要测的接口，'
+            '不要因为路径里的单词（例如 unknown）说它是非法路径、配错的路径或不存在的接口。')
 
 
 def _read(jmx_path: Optional[str]) -> str:
@@ -135,13 +203,16 @@ async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEv
     plan_path = get('jmx_path')
     is_jmx = _is_jmx_path(plan_path)
     content = _read(plan_path) if is_jmx else ''
+    merged_load, load_note = resolve_run_load(content, config if isinstance(config, dict) else None)
+    configured = {key: merged_load.get(key) for key in CONFIGURED_LOAD_FIELDS} if config or merged_load else None
+    recorded = {key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config and load_note else None
     sm_dict = summary.streaming_metrics.model_dump() if summary.streaming_metrics is not None else None
     return ExecutionEvidence(
         unrun_requests=_unrun_requests(content, summary) if (is_jmx and summary.total_requests) else [],
         throughput_cap=requirement_service.throughput_cap(plan_path) if is_jmx else None,
         execution_id=get('id'), project_id=project_id, test_plan_id=get('test_plan_id'), run=run,
         plan_issues=_plan_issues(plan_path), planned_load=jmx_lint.planned_load(content) if is_jmx else [],
-        configured_load={key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config else None,
+        configured_load=configured, recorded_load=recorded, load_note=load_note or None,
         load_generator=_load_generator(get('resource_snapshot_pre'), get('resource_snapshot_post')),
         requirements=requirement_service.evaluate_run(stored, summary, plan_path if is_jmx else None),
         baseline=history, server_metrics=server, git_context=git_meta, streaming_metrics=sm_dict)
@@ -192,7 +263,9 @@ def _format_load_generator(machine: Optional[dict]) -> str:
 def format_for_prompt(evidence: ExecutionEvidence) -> str:
     load = evidence.configured_load
     return '\n\n'.join(filter(None, [
-        f'## 配置负载\n{json.dumps(load, ensure_ascii=False)}' if load else '',
+        f'## 配置负载（这次运行的 JMX；登记值不同时以这里为准）\n{json.dumps(load, ensure_ascii=False)}' if load else '',
+        evidence.load_note or '',
+        _rate_limit_note(evidence.run, load, evidence.server_metrics),
         _format_planned_load(evidence.planned_load),
         _format_pacing(evidence.throughput_cap),
         _format_unrun(evidence.unrun_requests),
@@ -242,6 +315,9 @@ def comparison_values(evidence: Optional[ExecutionEvidence]) -> list[float]:
     if evidence is None:
         return []
     values = [item.expected for item in evidence.requirements.items]
+    for load in (evidence.configured_load, evidence.recorded_load):
+        if load:
+            values += [load.get(key) for key in CONFIGURED_LOAD_FIELDS]
     if evidence.throughput_cap:
         values.append(evidence.throughput_cap)  # The plan's own limit may be quoted.
     for comparison in ((evidence.baseline or {}).get('baseline'), (evidence.baseline or {}).get('previous')):

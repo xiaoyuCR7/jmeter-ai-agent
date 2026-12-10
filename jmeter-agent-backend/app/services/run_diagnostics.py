@@ -62,6 +62,7 @@ def _label_row(name: str, stats: dict, steady: Optional[dict]) -> dict:
     if stats.get('is_transaction'):
         row['is_transaction'] = True
     if (stats.get('count') or 0) < MIN_LABEL_SAMPLES:
+        row['percentiles_omitted'] = 'under_20_samples'
         row.update({key: None for key in ('p95_response_time', 'p99_response_time', 'success_p95',
                                           'steady_p95', 'steady_p99') if key in row})
     return row
@@ -107,6 +108,9 @@ def build(summary: DetailedTestSummary) -> dict:
         'timing': diagnostics.get('timing'),
         'slowest_samples': diagnostics.get('slowest'),
         'focus': focus(rows, (summary.percentiles or {}).get('p95')),
+        'overall_percentiles': summary.percentiles,
+        'overall_p95_response_time': summary.p95_response_time,
+        'overall_p99_response_time': summary.p99_response_time,
         'labels': rows,
         'labels_total': len(labels),
         'errors': [{'error_type': _text(error.error_type), 'count': error.count, 'percentage': error.percentage,
@@ -121,7 +125,9 @@ def format_for_prompt(run: Optional[dict]) -> str:
         return ''
     return ('## 运行诊断（由 JTL 确定性计算）\n'
             + json.dumps(run, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-            + '\n字段说明：labels 是接口明细，按错误率和 P95 从差到好排序，分位数为 null 表示样本太少；'
+            + '\n字段说明：labels 是接口明细，按错误率和 P95 从差到好排序。'
+              'percentiles_omitted=under_20_samples 只表示该接口样本少于 20，所以该行的 p95_response_time 等为 null；'
+              '这与整体无关。整体 P95、P99 在 overall_percentiles、overall_p95_response_time、overall_p99_response_time，样本再少也会给出。'
               'errors.labels 是错误集中的接口；steady_p95、steady_p99 是稳定段的分位数；'
               'slowest_samples 是最慢的单个样本，offset_s 是距开始的秒数；'
               'focus 是程序按阈值挑出的最该先看的接口：errors 有错误，slow 的 P95 是整体的两倍以上，'

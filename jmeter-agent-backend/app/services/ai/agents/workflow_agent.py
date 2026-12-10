@@ -49,7 +49,9 @@ refused; then call it again with only the refused plans, fixed. It creates the p
 ## Test types
 Baseline→one steady level, Concurrency→many users at once, Ramp-up→rising steps, Stress→five rising steps,
 Stability→long run, Spike→sudden burst. Write the types the user asks for; baseline if they name none.
-Use the load given in the task. If there is none, stay small; never pick a large load yourself.
+Use the load given in the task. A stated loop count is iterations with duration_seconds 0.
+If the task states no load, use 1 user and iterations 1 (a connectivity pass); do not invent a timed open loop.
+A timed baseline with no requested rate uses think_time_ms 1000. think_time_ms 0 is for a requested rate or for concurrency, stress and spike.
 
 {COMMON_RULES}"""
 
@@ -106,6 +108,111 @@ def _plan_schema() -> dict:
 
 
 TPS_HEADROOM = 1.2  # A rate limit this far above the required TPS lets the requirement pass or fail on its own.
+
+
+_USERS = re.compile(r'(?i)\b(\d+)\s*(?:concurrent\s+)?(?:users?|threads?|vus?)\b|(\d+)\s*个?\s*(?:并发用户|并发线程|并发|用户)')
+_LOOPS = re.compile(r'(?i)\b(\d+)\s*loops?\b|循环\s*(\d+)\s*次|(\d+)\s*次循环')
+_MINUTES = re.compile(r'(?i)\b(\d+)\s*(?:minutes?|mins?)\b|(\d+)\s*分钟')
+_SECONDS = re.compile(r'(?i)\b(\d+)\s*(?:seconds?|secs?)\b|(?<!毫)(\d+)\s*秒')
+_TPS = re.compile(r'(?i)\b(\d+(?:\.\d+)?)\s*(?:tps|rps)\b|(\d+(?:\.\d+)?)\s*(?:每秒请求|请求/秒)')
+_HEAVY = re.compile(r'(?i)高并发|压力测试|稳定性|浸泡|\bsoak\b|\bstress\b|\bspike\b|阶梯|容量测试|\bcapacity\b')
+_SMOKE = re.compile(r'(?i)very short|smoke|连通|试跑|冒烟|短时间')
+_THINK = re.compile(r'(?i)think\s*time[^0-9]{0,16}(\d+)\s*ms|思考时间[^0-9]{0,12}(\d+)\s*(?:毫秒|ms)')
+_NO_THINK = re.compile(r'(?i)(?:no|zero)\s+think\s*time|不要思考时间|无思考时间|think_time(?:_ms)?\s*(?:=|:)?\s*0')
+_PACED_TYPES = {'baseline', 'ramp_up', 'stability', 'custom'}
+
+
+def _first_int(match: Optional[re.Match]) -> Optional[int]:
+    if not match:
+        return None
+    return int(next(group for group in match.groups() if group))
+
+
+def _norm(text: str) -> str:
+    return re.sub(r'\s+', '', text or '').lower()
+
+
+def stated_load(goal: str, extracted: Optional[dict] = None) -> dict:
+    """Load written in the user's goal. An extracted number counts only when its quote is in that goal."""
+    text = goal or ''
+    stated = {
+        'concurrent_users': _first_int(_USERS.search(text)),
+        'iterations': _first_int(_LOOPS.search(text)),
+        'target_tps': None,
+        'heavy': bool(_HEAVY.search(text)),
+        'smoke': bool(_SMOKE.search(text)),
+    }
+    minutes, seconds = _first_int(_MINUTES.search(text)), _first_int(_SECONDS.search(text))
+    if seconds is not None:
+        stated['duration_seconds'] = seconds
+    elif minutes is not None:
+        stated['duration_seconds'] = minutes * 60
+    tps = _TPS.search(text)
+    if tps:
+        stated['target_tps'] = float(next(group for group in tps.groups() if group))
+    if _NO_THINK.search(text):
+        stated['think_time_ms'] = 0
+    else:
+        think = _THINK.search(text)
+        if think:
+            stated['think_time_ms'] = int(next(group for group in think.groups() if group))
+    quote = str((extracted or {}).get('quote') or (extracted or {}).get('source') or '')
+    if quote and _norm(quote) in _norm(text):
+        if stated['concurrent_users'] is None and extracted.get('concurrency'):
+            stated['concurrent_users'] = int(extracted['concurrency'])
+        if stated.get('iterations') is None and extracted.get('iterations'):
+            stated['iterations'] = int(extracted['iterations'])
+        if 'duration_seconds' not in stated and stated.get('iterations') is None and extracted.get('duration_seconds'):
+            stated['duration_seconds'] = int(extracted['duration_seconds'])
+        if stated['target_tps'] is None and extracted.get('target_tps'):
+            stated['target_tps'] = float(extracted['target_tps'])
+    return stated
+
+
+def shape_plan(plan: dict, stated: Optional[dict], en: bool = False) -> tuple[dict, list[str]]:
+    """The plan with the load the user actually wrote. Code decides this; the model does not.
+
+    A loop count stops the run. No stated load becomes one user and one loop, so a first plan
+    does not hammer a public API with an open loop and no think time.
+    """
+    if not isinstance(plan, dict):
+        return plan, []
+    plan, stated, notes = dict(plan), dict(stated or {}), []
+    t = _texts(en)
+    users, iterations = stated.get('concurrent_users'), stated.get('iterations')
+    duration = stated.get('duration_seconds')
+    if iterations is None and duration is None and not stated.get('heavy') and not stated.get('target_tps'):
+        iterations = 1
+        if users is None:
+            users = 1
+            notes.append(t('需求没有写负载，保存为 1 个用户、1 次循环的连通试跑',
+                           'No load was stated, so this is a 1-user, 1-loop connectivity pass'))
+        else:
+            notes.append(t(f'需求写了 {users} 个用户、没写持续时间，保存为 {users} 个用户、1 次循环',
+                           f'{users} users were stated and no duration, so the plan runs 1 loop'))
+    elif iterations and (plan.get('iterations') != int(iterations) or (plan.get('duration_seconds') or 0) != 0):
+        notes.append(t(f'按需求在 {iterations} 次循环后停止，不用一段时间的无限循环',
+                       f'Stops after {iterations} loop(s), instead of an open loop for a duration'))
+    if users is not None:
+        plan['concurrent_users'] = users
+    if iterations:
+        plan['iterations'] = int(iterations)
+        plan['duration_seconds'] = 0
+        if plan.get('concurrent_users') in (1, None):
+            plan['ramp_up_seconds'] = 0
+        if 'think_time_ms' not in stated:
+            plan['think_time_ms'] = 0
+    elif duration:
+        plan['duration_seconds'] = int(duration)
+        kind = plan.get('test_type') or 'baseline'
+        if ('think_time_ms' not in stated and not stated.get('target_tps') and kind in _PACED_TYPES
+                and not plan.get('think_time_ms')):
+            plan['think_time_ms'] = 1000
+            notes.append(t('按时间运行的计划加上 1000 ms 思考时间，避免无间隔打满目标',
+                           'Added 1000 ms think time so a timed run does not send requests back to back'))
+    if 'think_time_ms' in stated:
+        plan['think_time_ms'] = stated['think_time_ms']
+    return plan, notes
 
 
 def paced(plan: dict, load: Optional[dict], en: bool = False) -> tuple[dict, list[str], Optional[str]]:
@@ -175,7 +282,9 @@ def save_plans_tool(draft: _Draft, load: Optional[dict] = None, en: bool = False
         gate = asyncio.Semaphore(PARALLEL_PLAN_CHECKS)
 
         async def save(plan: dict) -> dict:
-            plan, notes, refusal = paced(plan, load, en)
+            plan, notes = shape_plan(plan, load, en)
+            plan, pace_notes, refusal = paced(plan, load, en)
+            notes = [*notes, *pace_notes]
             if refusal:
                 return {'error': refusal}
             async with gate:
@@ -196,7 +305,10 @@ def save_plans_tool(draft: _Draft, load: Optional[dict] = None, en: bool = False
                 results.append({'test_name': name, 'saved': False, 'error': receipt['error'],
                                 'issues': receipt.get('issues')})
             else:
-                draft.plans.append({**receipt, 'endpoints': plan.get('endpoints') or []})
+                draft.plans.append({**receipt, 'endpoints': plan.get('endpoints') or [],
+                                    'iterations': plan.get('iterations'),
+                                    'duration_seconds': plan.get('duration_seconds', receipt.get('duration_seconds')),
+                                    'concurrent_users': plan.get('concurrent_users', receipt.get('concurrent_users'))})
                 results.append({'test_name': name, 'saved': True, 'test_plan_id': receipt['test_plan_id'],
                                 'requests': receipt.get('requests'), 'warnings': receipt.get('warnings')})
         reply = {'project_id': draft.project_id, 'results': results}
@@ -306,15 +418,20 @@ give; fill it in from its parameters. "auth" is the documented authentication.
         progress({'step': 'drafting_requirements', 'progress': 10,
                   'message': t('正在读取测试目标和性能需求...', 'Reading the goal and performance requirements...')})
         requirements = await self._draft_requirements(document, goal, parsed)
-        load = requirements.load_profile.model_dump(exclude_none=True, exclude={'source'}) if requirements else None
-        if load and requirements.load_profile.source:
-            load['quote'] = requirements.load_profile.source
+        extracted = requirements.load_profile.model_dump(exclude_none=True, exclude={'source'}) if requirements else None
+        if extracted and requirements.load_profile.source:
+            extracted['quote'] = requirements.load_profile.source
+        stated = stated_load(goal, extracted)
+        shown = {key: stated[key] for key in ('concurrent_users', 'iterations', 'duration_seconds', 'target_tps', 'think_time_ms')
+                 if stated.get(key) is not None}
+        if shown.get('concurrent_users') is not None:
+            shown['concurrency'] = shown['concurrent_users']
 
         draft = _Draft()
         tools = ToolRegistry(source='start-from-document')
-        tools.register(save_plans_tool(draft, load, self.en))
+        tools.register(save_plans_tool(draft, stated, self.en))
         messages = [AIChatMessage(role='system', content=self.system_prompt),
-                    AIChatMessage(role='user', pinned=True, content=self.build_task(document, goal, load or None, parsed))]
+                    AIChatMessage(role='user', pinned=True, content=self.build_task(document, goal, shown or None, parsed))]
 
         def on_event(event_type, message, data=None):
             if event_type == 'tool_result' and not (data or {}).get('success'):
@@ -386,10 +503,14 @@ give; fill it in from its parameters. "auth" is the documented authentication.
         lines = [t(f'已创建项目「{draft.project_name}」（{draft.project_id}），{len(draft.plans)} 个测试计划：',
                    f'Created project "{draft.project_name}" ({draft.project_id}) with {len(draft.plans)} test plans:')]
         for plan in draft.plans:
+            iterations = plan.get('iterations') or 0
             seconds = plan.get('duration_seconds') or 0
-            # "30 秒", not "0.5 分钟"; minutes once a test runs two or more.
-            length = (t(f'{seconds} 秒', f'{seconds} s') if seconds < 120
-                      else t(f'{round(seconds / 60, 1):g} 分钟', f'{round(seconds / 60, 1):g} min'))
+            if iterations:
+                length = t(f'{iterations} 次循环', f'{iterations} loop(s)')
+            else:
+                # "30 秒", not "0.5 分钟"; minutes once a test runs two or more.
+                length = (t(f'{seconds} 秒', f'{seconds} s') if seconds < 120
+                          else t(f'{round(seconds / 60, 1):g} 分钟', f'{round(seconds / 60, 1):g} min'))
             lines.append(t(
                 f"- {plan['test_name']}：{plan['test_type']}，{plan['concurrent_users']} 并发，{length}，"
                 f"{plan['endpoints_count']} 个请求",

@@ -76,6 +76,7 @@ class LoadProfile(BaseModel):
         'concurrency', 'concurrent_users', 'users', 'threads'))
     ramp_up_seconds: Optional[int] = Field(None, ge=0)
     duration_seconds: Optional[int] = Field(None, ge=1)
+    iterations: Optional[int] = Field(None, ge=1, validation_alias=AliasChoices('iterations', 'loops', 'loop_count'))
     target_tps: Optional[float] = Field(None, gt=0)
     source: str = Field('', max_length=1000)
 
@@ -146,7 +147,8 @@ JSON 结构：
      "source": "从文档中逐字摘录的原句"}
   ],
   "load_profile": {"concurrency": 整数或null, "ramp_up_seconds": 整数或null,
-                   "duration_seconds": 整数或null, "target_tps": 数字或null, "source": "逐字摘录的原句"},
+                   "duration_seconds": 整数或null, "iterations": 整数或null, "target_tps": 数字或null,
+                   "source": "逐字摘录的原句"},
   "assumptions": ["你不得不做出的解释或文档缺失的信息"]
 }
 
@@ -154,6 +156,7 @@ JSON 结构：
 - 响应时间统一换算为毫秒；错误率用百分数（0.1% 写 0.1）；吞吐量用 每秒请求数。
 - "响应时间不超过 X" 若未说明分位，使用 avg_response_time，并在 assumptions 里说明。
 - source 必须是文档中原样出现的句子，不能改写；找不到原句的需求不要输出。
+- 写了循环次数（如「1 次循环」「1 loop」）时填 iterations，不要把它改写成 duration_seconds。
 - 文档没有提到的指标不要编造。
 - scope：说"所有接口 / 每个接口 / 任一接口"的写 each（每个接口各自都要满足）；说"整体 / 平均 / 系统 / 总"的写 global；只说某一个接口的写 transaction。
 - 给了"接口清单"时，transaction 必须原样写成清单里的一项（如 "POST /api/orders"），不要写中文名称；对应不上的写进 assumptions。

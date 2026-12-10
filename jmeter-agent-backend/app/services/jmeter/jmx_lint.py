@@ -207,6 +207,90 @@ def lint(content) -> list[dict]:
     return issues
 
 
+def _number(element, name: str) -> int:
+    text = _prop(element, name)
+    return int(text) if text.lstrip('-').isdigit() else 0
+
+
+def _loop_count(group) -> Optional[int]:
+    """Finite loop count of the group's main controller, or ``None`` when it runs until the scheduler stops it."""
+    controller = next((child for child in group.iter('elementProp')
+                       if child.get('name') == 'ThreadGroup.main_controller'), None)
+    if controller is None:
+        return None
+    if _prop(controller, 'LoopController.continue_forever').lower() == 'true':
+        return None
+    loops = _prop(controller, 'LoopController.loops')
+    if loops == '-1':
+        return None
+    if loops.isdigit() and int(loops) > 0:
+        return int(loops)
+    return None
+
+
+def _think_time_ms(root) -> Optional[int]:
+    """Nominal pause between requests, or 0 when the plan has no timer.
+
+    ``None`` when a timer is present but its delay is not a fixed number we can read.
+    """
+    known = {'ConstantTimer', 'UniformRandomTimer'}
+    timers = [element for element in root.iter()
+              if element.tag.endswith('Timer') and element.get('enabled') != 'false'
+              and element.tag not in ('ConstantThroughputTimer',)]
+    if not timers:
+        return 0
+    if any(element.tag not in known for element in timers):
+        return None
+    pauses = []
+    for element in timers:
+        delay = _prop(element, 'ConstantTimer.delay')
+        if not delay.replace('.', '', 1).isdigit():
+            return None
+        if element.tag == 'UniformRandomTimer':
+            spread = _prop(element, 'RandomTimer.range') or '0'
+            if not spread.replace('.', '', 1).isdigit():
+                return None
+            pauses.append(int(round(float(delay) + float(spread) / 2)))
+        else:
+            pauses.append(int(round(float(delay))))
+    return max(pauses) if pauses else 0
+
+
+def executed_load(content) -> dict:
+    """Load fields of the JMX that will actually run.
+
+    One standard thread group reports users, ramp, duration and loop count. Several groups (a step
+    or spike shape) report only the total threads and think time, so a stepped duration is not
+    collapsed into one number. ``iterations`` is ``None`` when the group runs until its duration.
+    Empty when the plan has no enabled standard thread group.
+    """
+    if isinstance(content, bytes):
+        content = content.decode('utf-8', errors='replace')
+    try:
+        root = ET.fromstring(content or '')
+    except (ET.ParseError, TypeError):
+        return {}
+    groups = [group for group in root.iter('ThreadGroup') if group.get('enabled') != 'false']
+    if not groups:
+        return {}
+    threads = sum(_number(group, 'ThreadGroup.num_threads') for group in groups)
+    result = {'concurrent_users': threads}
+    think = _think_time_ms(root)
+    if think is not None:
+        result['think_time_ms'] = think
+    if len(groups) != 1:
+        return result
+    group = groups[0]
+    result['ramp_up_seconds'] = _number(group, 'ThreadGroup.ramp_time')
+    scheduled = _prop(group, 'ThreadGroup.scheduler').lower() == 'true'
+    result['duration_seconds'] = _number(group, 'ThreadGroup.duration') if scheduled else 0
+    controller = next((child for child in group.iter('elementProp')
+                       if child.get('name') == 'ThreadGroup.main_controller'), None)
+    if controller is not None:
+        result['iterations'] = _loop_count(group)
+    return result
+
+
 def planned_load(content) -> list[dict]:
     """The thread groups a plan really has: the plan decides the load, whatever its config said."""
     try:

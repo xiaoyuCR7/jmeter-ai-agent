@@ -331,6 +331,11 @@ async def test_import_preserves_request_and_registers_plan_and_project(imported)
     root = ET.parse(result.jmx_paths[0]).getroot()
     sampler = root.find('.//HTTPSamplerProxy')
     assert sampler.find("stringProp[@name='HTTPSampler.path']").text == '/v1/users/a%20b?page=2'
+    assert root.find(".//stringProp[@name='ThreadGroup.num_threads']").text == '1'
+    assert root.find(".//intProp[@name='LoopController.loops']").text == '1'
+    assert root.find(".//boolProp[@name='ThreadGroup.scheduler']").text == 'false'
+    plan = next(iter(imported.store.test_plans.values()))
+    assert (plan.test_config.concurrent_users, plan.test_config.iterations, plan.test_config.duration_seconds) == (1, 1, 0)
     assert sampler.find(".//stringProp[@name='Argument.value']").text == '{"name": "Alice"}'
     assert root.find(".//collectionProp[@name='Asserion.test_strings']/stringProp").text == '201'
     assert 'Bearer ${auth_token}' in ET.tostring(root, encoding='unicode')

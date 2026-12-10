@@ -360,7 +360,17 @@ async def _analyse(execution: TestExecutionInfo, ai_model, lang: str) -> ReportA
 
 
 async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> ReportAnalysis:
-    test_config = (execution.context_snapshot or {}).get('test_config') or {}
+    from app.services.evidence import resolve_run_load
+    snapshot_config = (execution.context_snapshot or {}).get('test_config') or {}
+    jmx_path = execution.get('jmx_path') if isinstance(execution, dict) else getattr(execution, 'jmx_path', None)
+    jmx_text = ''
+    if jmx_path:
+        try:
+            with open(jmx_path, encoding='utf-8') as stream:
+                jmx_text = stream.read()
+        except OSError:
+            jmx_text = ''
+    test_config, _load_note = resolve_run_load(jmx_text, snapshot_config)
     try:
         analyzer = TestAnalyzer(model_type=ai_model)  # None: the factory picks the default model
         evidence_text, verdict, comparison_numbers, recalled_exp_ids = await _analysis_evidence_bundle(execution)

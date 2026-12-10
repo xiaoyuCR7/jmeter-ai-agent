@@ -229,8 +229,15 @@ async def update_jmx_tree(plan_id: str, request: UpdateJMXTreeRequest):
             f.write(jmx_content)
         os.replace(temp_path, plan.jmx_path)
 
+        executed = jmx_lint.executed_load(jmx_content)
+        config = plan.test_config.model_copy(update=executed) if executed else plan.test_config
+        fields = {}
         if request.name and request.name != plan.name:
-            await _persist_test_plan(plan.model_copy(update={"name": request.name}))
+            fields['name'] = request.name
+        if config.model_dump() != plan.test_config.model_dump():
+            fields['test_config'] = config
+        if fields:
+            await _persist_test_plan(plan.model_copy(update=fields))
 
         return {"success": True, "message": "JMX updated successfully"}
     except Exception as e:

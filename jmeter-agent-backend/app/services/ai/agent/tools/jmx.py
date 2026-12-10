@@ -27,6 +27,7 @@ async def create_jmx(
     concurrent_users: int = 10,
     duration_seconds: int = 300,
     ramp_up_seconds: int = 30,
+    iterations: Optional[int] = None,
     project_id: Optional[str] = None,
     think_time_ms: Optional[int] = None,
     target_rps: Optional[int] = None,
@@ -43,8 +44,9 @@ async def create_jmx(
         base_url: Base URL of the target system (e.g. https://httpbin.org).
         test_type: Test type: baseline, concurrency, ramp_up, stress, stability, spike, custom.
         concurrent_users: Number of concurrent users.
-        duration_seconds: Test duration in seconds.
+        duration_seconds: Test duration in seconds. Use 0 when iterations stops the run.
         ramp_up_seconds: Ramp-up time in seconds.
+        iterations: Loop count. With duration_seconds 0 the run stops after this many loops instead of an open loop.
         project_id: Optional project ID for organizing files.
         think_time_ms: Pause between requests; defaults to a user's pace except for load-limit tests.
         target_rps: Cap the total request rate.
@@ -104,8 +106,10 @@ async def create_jmx(
     config = TestConfig(
         test_type=test_type,
         concurrent_users=concurrent_users,
-        duration_seconds=duration_seconds,
+        # 300 is this function's default, so an iterations-only call must not also schedule a 300s open loop.
+        duration_seconds=0 if iterations and iterations > 0 and duration_seconds == 300 else duration_seconds,
         ramp_up_seconds=ramp_up_seconds,
+        iterations=int(iterations) if iterations and int(iterations) > 0 else None,
         think_time_ms=DEFAULT_THINK_TIME_MS.get(test_type, 0) if think_time_ms is None else think_time_ms,
         target_rps=target_rps,
         stability_hours=stability_hours,
@@ -144,7 +148,8 @@ async def create_jmx(
         "requests": [endpoint.name for endpoint in eps],  # The labels reports will use.
         "test_type": test_type,
         "concurrent_users": concurrent_users,
-        "duration_seconds": duration_seconds,
+        "duration_seconds": config.duration_seconds,
+        "iterations": config.iterations,
         "base_url": base_url,
         "validated": True,  # Lint and the JMeter load check ran above.
         "warnings": [issue['message'] for issue in issues],
@@ -690,8 +695,9 @@ jmx_tools = [
                 "base_url": {"type": "string", "description": "Base URL of the target system"},
                 "test_type": {"type": "string", "enum": ["baseline", "concurrency", "ramp_up", "stress", "stability", "spike", "custom"], "description": "Type of performance test"},
                 "concurrent_users": {"type": "integer", "description": "Number of concurrent users (default 10)"},
-                "duration_seconds": {"type": "integer", "description": "Test duration in seconds (default 300)"},
+                "duration_seconds": {"type": "integer", "description": "Test duration in seconds (default 300). Set 0 when iterations should stop the run"},
                 "ramp_up_seconds": {"type": "integer", "description": "Ramp-up time in seconds (default 30)"},
+                "iterations": {"type": "integer", "description": "Stop after this many loops. Use with duration_seconds 0; omit for an open loop limited by duration"},
                 "project_id": {"type": "string", "description": "Optional project ID for organizing files"},
                 "think_time_ms": {"type": "integer", "description": "Pause between requests. Default 1000 for baseline, ramp_up, stability and custom; 0 for concurrency, stress and spike"},
                 "target_rps": {"type": "integer", "description": "Cap on total requests per second"},
