@@ -10,21 +10,20 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Allow overriding the backend port via the PORT environment variable
 export PORT="${PORT:-8000}"
-FRONTEND_PORT="${FRONTEND_PORT:-3000}"
+FRONTEND_PORT=3000
+
+port_in_use() {
+    local port="$1"
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -i ":$port" >/dev/null 2>&1 && return 0
+    elif command -v ss >/dev/null 2>&1; then
+        ss -tlnp 2>/dev/null | grep -q ":$port " && return 0
+    fi
+    return 1
+}
 
 echo "Checking backend port $PORT availability..."
-port_in_use=0
-if command -v lsof >/dev/null 2>&1; then
-    if lsof -i ":$PORT" >/dev/null 2>&1; then
-        port_in_use=1
-    fi
-elif command -v ss >/dev/null 2>&1; then
-    if ss -tlnp 2>/dev/null | grep -q ":$PORT "; then
-        port_in_use=1
-    fi
-fi
-
-if [ "$port_in_use" -eq 1 ]; then
+if port_in_use "$PORT"; then
     echo "ERROR: Port $PORT is already in use."
     echo ""
     echo "Possible solutions:"
@@ -35,14 +34,26 @@ if [ "$port_in_use" -eq 1 ]; then
     exit 1
 fi
 
+echo "Checking frontend port $FRONTEND_PORT availability..."
+if port_in_use "$FRONTEND_PORT"; then
+    echo "ERROR: Frontend port $FRONTEND_PORT is already in use."
+    echo ""
+    echo "Stop the existing service on port $FRONTEND_PORT before running ./start.sh."
+    echo ""
+    exit 1
+fi
+
 cleanup() {
+    if [ -n "$FRONTEND_PID" ]; then
+        pkill -P "$FRONTEND_PID" 2>/dev/null || true
+    fi
     kill "$BACKEND_PID" "$FRONTEND_PID" 2>/dev/null || true
 }
 trap 'echo ""; echo "Stopping services."; cleanup; exit 130' INT TERM
 
 echo "[1/2] Starting backend service on port $PORT..."
 cd "$SCRIPT_DIR/jmeter-agent-backend" || exit 1
-if ! ACCESS_URL="$(python3 -m app.core.local_access | tail -n 1)"; then
+if ! ACCESS_URL="$(python3 -c "from app.core.local_access import access_url; print(access_url('http://127.0.0.1:${FRONTEND_PORT}'))" | tail -n 1)"; then
     echo "ERROR: Could not read the access link. Install the backend Python dependencies first:"
     echo "  pip install -r jmeter-agent-backend/requirements.txt"
     exit 1
@@ -55,7 +66,7 @@ fi
 python3 -m app.main &
 BACKEND_PID=$!
 
-echo "[2/2] Starting frontend dev server..."
+echo "[2/2] Starting frontend dev server on 127.0.0.1:$FRONTEND_PORT..."
 cd "$SCRIPT_DIR/jmeter-agent-frontend" || exit 1
 if [ ! -d node_modules ]; then
     echo "ERROR: Frontend dependencies are not installed. From the repository root, run:"
@@ -63,15 +74,15 @@ if [ ! -d node_modules ]; then
     kill "$BACKEND_PID" 2>/dev/null || true
     exit 1
 fi
-npm run dev &
+npm run dev -- --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort &
 FRONTEND_PID=$!
 
 listening() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "$3" <<'PY'
 import sys, urllib.request
-url, needle = sys.argv[1], sys.argv[2]
+url, needle, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
 try:
-    with urllib.request.urlopen(url, timeout=2) as response:
+    with urllib.request.urlopen(url, timeout=timeout) as response:
         body = response.read().decode("utf-8", "replace")
 except Exception:
     sys.exit(1)
@@ -81,13 +92,9 @@ PY
 
 echo ""
 echo "Waiting for the backend and the frontend to listen..."
+deadline=$((SECONDS + 120))
 ready=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
-         21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 \
-         41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 \
-         61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 \
-         81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 \
-         101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120; do
+while [ "$SECONDS" -lt "$deadline" ]; do
     if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
         echo "ERROR: The backend exited before it was listening. See the messages above."
         cleanup
@@ -98,18 +105,27 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
         cleanup
         exit 1
     fi
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -le 0 ] && break
+    probe_timeout=$((remaining < 2 ? remaining : 2))
     backend_ok=0
     frontend_ok=0
-    if listening "http://127.0.0.1:${PORT}/health" "healthy"; then
+    if listening "http://127.0.0.1:${PORT}/health" "healthy" "$probe_timeout"; then
         backend_ok=1
     fi
-    if listening "http://127.0.0.1:${FRONTEND_PORT}/" "JMeter Agent"; then
-        frontend_ok=1
+    remaining=$((deadline - SECONDS))
+    if [ "$backend_ok" -eq 1 ] && [ "$remaining" -gt 0 ]; then
+        probe_timeout=$((remaining < 2 ? remaining : 2))
+        if listening "http://127.0.0.1:${FRONTEND_PORT}/" "JMeter Agent" "$probe_timeout"; then
+            frontend_ok=1
+        fi
     fi
     if [ "$backend_ok" -eq 1 ] && [ "$frontend_ok" -eq 1 ]; then
         ready=1
         break
     fi
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -le 0 ] && break
     sleep 1
 done
 

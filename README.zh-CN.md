@@ -62,7 +62,7 @@ docker compose up -d
 docker compose --profile ui up -d
 ```
 
-`docker compose up` 挂载的是 `jmeter-agent-backend/policy.example.yaml`。代码里 `auto_approve_tools` 默认是空列表，因此每次写入或执行都要审批单。这份随仓库提供的策略文件并不是空的：它对 `localhost`、`127.0.0.1` 和 `staging.*` 自动放行 `execute_test`、`start_capacity_search`、`update_jmx`、`trial_run_plan`、`run_llm_benchmark`、`run_mcp_benchmark`，上限是 500 线程、3600 秒。若每次运行都要审批单，把它复制为 `policy.yaml`，设置 `POLICY_HOST_PATH=./policy.yaml`，并把 `auto_approve_tools` 设为 `[]`。
+`docker compose up` 挂载的是 `jmeter-agent-backend/policy.example.yaml`。代码里 `auto_approve_tools` 默认是空列表，因此每次写入或执行都要审批单。这份随仓库提供的策略文件并不是空的：它对 `localhost`、`127.0.0.1`、`staging.*` 和 `*.staging.internal` 自动放行 `execute_test`、`start_capacity_search`、`update_jmx`、`trial_run_plan`、`run_llm_benchmark`、`run_mcp_benchmark`，上限是 500 线程、3600 秒。若要让每次受策略管控的工具调用都等待审批单，把它复制为 `policy.yaml`，设置 `POLICY_HOST_PATH=./policy.yaml` 并把 `auto_approve_tools` 设为 `[]`，然后运行 `docker compose up -d` 重建后端容器以生效新挂载（`docker compose restart` 仍会沿用示例策略）。
 
 `--profile ui` 控制台是只读的，但持有审批令牌时可以批准或拒绝工单。
 

@@ -62,7 +62,7 @@ docker compose up -d
 docker compose --profile ui up -d
 ```
 
-`docker compose up` mounts `jmeter-agent-backend/policy.example.yaml`. In code, `auto_approve_tools` defaults to an empty list, so every write or execute call needs a ticket. That bundled file is not empty: it auto-approves `execute_test`, `start_capacity_search`, `update_jmx`, `trial_run_plan`, `run_llm_benchmark`, and `run_mcp_benchmark` for `localhost`, `127.0.0.1`, and `staging.*`, up to 500 threads and 3600 seconds. To require a ticket for every run, copy it to `policy.yaml`, set `POLICY_HOST_PATH=./policy.yaml`, and set `auto_approve_tools: []`.
+`docker compose up` mounts `jmeter-agent-backend/policy.example.yaml`. In code, `auto_approve_tools` defaults to an empty list, so every write or execute call needs a ticket. That bundled file is not empty: it auto-approves `execute_test`, `start_capacity_search`, `update_jmx`, `trial_run_plan`, `run_llm_benchmark`, and `run_mcp_benchmark` for `localhost`, `127.0.0.1`, `staging.*`, and `*.staging.internal`, up to 500 threads and 3600 seconds. To require a ticket for every policy-gated tool call, copy it to `policy.yaml`, set `POLICY_HOST_PATH=./policy.yaml`, set `auto_approve_tools: []`, and run `docker compose up -d` to recreate the backend with the new mount (`docker compose restart` keeps the example policy).
 
 The `--profile ui` console is read-only except that an approval token can approve or reject tickets.
 
