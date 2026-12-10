@@ -755,7 +755,12 @@ class OpenAPIImporter:
         if expected_type == 'boolean':
             return isinstance(value, bool)
         if expected_type == 'integer':
-            return isinstance(value, int) and not isinstance(value, bool)
+            # JSON Schema integers include 1.0. YAML loads that as a float. Booleans are not integers.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            if isinstance(value, float) and not (math.isfinite(value) and value.is_integer()):
+                return False
+            return True
         if expected_type == 'number':
             return isinstance(value, (int, float)) and not isinstance(value, bool)
         if expected_type == 'string':
@@ -767,7 +772,7 @@ class OpenAPIImporter:
         return True
 
     @classmethod
-    def _matches_merged_object(cls, candidate, branches, nested_props, nested_req) -> bool:
+    def _matches_merged_object(cls, candidate, branches, nested_props, nested_req, *, check_branch_enum=True) -> bool:
         if not isinstance(candidate, dict):
             return False
         if any(item not in candidate for item in nested_req):
@@ -781,7 +786,8 @@ class OpenAPIImporter:
                     return False
             if 'const' in branch and candidate != branch['const']:
                 return False
-            if isinstance(branch.get('enum'), list) and candidate not in branch['enum']:
+            # Candidates already taken from these enums do not need another linear scan of the same list.
+            if check_branch_enum and isinstance(branch.get('enum'), list) and candidate not in branch['enum']:
                 return False
         for key, value in candidate.items():
             prop_schema = nested_props.get(key)
@@ -861,7 +867,9 @@ class OpenAPIImporter:
                                 candidates = raw_enum
                             valid_candidates = [
                                 item for item in candidates
-                                if self._matches_merged_object(item, (existing_prop, prop_schema), nested_props, nested_req)
+                                if self._matches_merged_object(
+                                    item, (existing_prop, prop_schema), nested_props, nested_req,
+                                    check_branch_enum=False)
                             ]
                             if not valid_candidates:
                                 raise ValueError(tr(
