@@ -98,6 +98,8 @@ const starting = ref(false)
 const cancelling = ref(false)
 const running = computed(() => current.value?.status === 'running')
 let timer: ReturnType<typeof setInterval> | null = null
+let disposed = false
+let requestSeq = 0
 
 const fixed = (value: number | null | undefined, digits = 1) => value == null ? '—' : value.toFixed(digits)
 const STATUS: Record<string, [string, string, any]> = {
@@ -119,13 +121,18 @@ const stepType = (status: string) => STEP[status]?.[2] ?? 'info'
 
 async function load() {
   if (!props.plan) return
+  const seq = ++requestSeq
+  const planId = props.plan.id
   const users = Number(props.plan.test_config?.concurrent_users) || 10
   form.start_threads = Math.max(1, Math.round(users / 2))
   form.max_threads = Math.max(form.start_threads + 1, users * 4)
   try {
-    history.value = (await api.listCapacitySearches(props.plan.id)).data
+    const { data } = await api.listCapacitySearches(planId)
+    if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
+    history.value = data
     current.value = history.value[0] ?? null
   } catch {
+    if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
     history.value = []
   }
   poll()
@@ -133,14 +140,21 @@ async function load() {
 
 function poll() {
   stopPolling()
-  if (!running.value) return
+  if (disposed || !props.modelValue || !running.value) return
+  const seq = requestSeq
   timer = setInterval(async () => {
-    if (!current.value) return
+    const searchId = current.value?.id
+    if (disposed || !props.modelValue || seq !== requestSeq || !searchId) {
+      stopPolling()
+      return
+    }
     try {
-      current.value = (await api.getCapacitySearch(current.value.id)).data
+      const { data } = await api.getCapacitySearch(searchId)
+      if (disposed || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
+      current.value = data
       if (!running.value) stopPolling()
     } catch {
-      stopPolling()
+      if (!disposed && seq === requestSeq) stopPolling()
     }
   }, 5000)
 }
@@ -156,34 +170,63 @@ async function start() {
     ElMessage.error(L('最大线程数不能小于起始线程数', 'Max threads cannot be below the start'))
     return
   }
+  const seq = ++requestSeq
+  const planId = props.plan.id
   starting.value = true
   try {
-    current.value = (await api.startCapacitySearch(props.plan.id, { ...form })).data
+    const { data } = await api.startCapacitySearch(planId, { ...form })
+    if (disposed || !props.modelValue || props.plan?.id !== planId) return
+    if (seq !== requestSeq) {
+      load()
+      return
+    }
+    current.value = data
     history.value = [current.value, ...history.value]
     poll()
   } catch (e: any) {
+    if (disposed || seq !== requestSeq) return
     const detail = e.response?.data?.detail
     ElMessage.error((typeof detail === 'string' ? detail : detail?.message) || L('无法开始探索', 'Could not start the search'))
   } finally {
-    starting.value = false
+    if (!disposed) starting.value = false
   }
 }
 
 async function cancel() {
-  if (!current.value) return
+  const searchId = current.value?.id
+  if (!searchId) return
+  const seq = requestSeq
   cancelling.value = true
   try {
-    await api.cancelCapacitySearch(current.value.id)
-    current.value = (await api.getCapacitySearch(current.value.id)).data
+    await api.cancelCapacitySearch(searchId)
+    const { data } = await api.getCapacitySearch(searchId)
+    if (disposed || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
+    if (data.status !== 'running') {
+      requestSeq += 1
+      stopPolling()
+    }
+    current.value = data
   } catch (e: any) {
+    if (disposed || seq !== requestSeq) return
     ElMessage.error(e.response?.data?.detail || L('取消失败', 'Could not cancel'))
   } finally {
-    cancelling.value = false
+    if (!disposed) cancelling.value = false
   }
 }
 
-watch(() => [props.modelValue, props.plan?.id], ([open]) => { if (open) load(); else stopPolling() }, { immediate: true })
-onUnmounted(stopPolling)
+watch(() => [props.modelValue, props.plan?.id], ([open]) => {
+  if (open) {
+    load()
+  } else {
+    requestSeq += 1
+    stopPolling()
+  }
+}, { immediate: true })
+onUnmounted(() => {
+  disposed = true
+  requestSeq += 1
+  stopPolling()
+})
 </script>
 
 <style scoped lang="scss">
