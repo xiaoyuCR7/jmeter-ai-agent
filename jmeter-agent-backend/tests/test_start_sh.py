@@ -1,12 +1,16 @@
 """start.sh preflight and readiness guards used by the local desktop demo."""
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 START = ROOT / 'start.sh'
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='start.sh is POSIX; Windows starts from start.bat')
 def test_port_preflight_asks_lsof_for_listening_tcp_only(tmp_path):
     fake_bin = tmp_path / 'bin'
     fake_bin.mkdir()
