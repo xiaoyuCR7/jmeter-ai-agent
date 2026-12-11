@@ -94,7 +94,7 @@ async def update_project(project_id: str, request: UpdateProjectRequest):
     if project_id not in store.projects:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    project = store.projects[project_id]
+    project = store.projects[project_id].model_copy(deep=True)
     if request.name is not None:
         project.name = request.name
     if request.description is not None:
@@ -193,7 +193,7 @@ async def create_environment(project_id: str, request: CreateEnvironmentRequest)
     """创建新环境"""
     if project_id not in store.projects:
         raise HTTPException(status_code=404, detail="Project not found")
-    project = store.projects[project_id]
+    project = store.projects[project_id].model_copy(deep=True)
     if not project.environments:
         project.environments = ProjectEnvironments()
 
@@ -220,7 +220,7 @@ async def update_environment(project_id: str, env_id: str, request: UpdateEnviro
     """更新环境配置"""
     if project_id not in store.projects:
         raise HTTPException(status_code=404, detail="Project not found")
-    project = store.projects[project_id]
+    project = store.projects[project_id].model_copy(deep=True)
     if not project.environments:
         raise HTTPException(status_code=404, detail="No environments found")
 
@@ -261,7 +261,7 @@ async def delete_environment(project_id: str, env_id: str):
     """删除环境配置"""
     if project_id not in store.projects:
         raise HTTPException(status_code=404, detail="Project not found")
-    project = store.projects[project_id]
+    project = store.projects[project_id].model_copy(deep=True)
     if not project.environments:
         raise HTTPException(status_code=404, detail="No environments found")
 
@@ -282,7 +282,7 @@ async def set_active_environment(project_id: str, env_id: str):
     """设置当前激活的环境"""
     if project_id not in store.projects:
         raise HTTPException(status_code=404, detail="Project not found")
-    project = store.projects[project_id]
+    project = store.projects[project_id].model_copy(deep=True)
     if not project.environments:
         raise HTTPException(status_code=404, detail="No environments found")
 
