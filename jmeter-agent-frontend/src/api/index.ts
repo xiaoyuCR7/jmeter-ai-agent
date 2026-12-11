@@ -306,6 +306,7 @@ const RETRY_DELAY = 1000
 const RETRYABLE_METHODS = new Set(['get', 'head', 'options'])
 
 function isRetryableError(error: any): boolean {
+  if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') return false
   if (!error.response) return true
   const status = error.response.status
   return status === 500 || status === 502 || status === 503 || status === 504 || status === 429

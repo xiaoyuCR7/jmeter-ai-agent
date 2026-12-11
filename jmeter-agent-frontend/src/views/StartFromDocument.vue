@@ -186,33 +186,46 @@ const startWorkflow = async () => {
   }
 }
 
+let importSeq = 0
+let disposed = false
+
 async function importOpenApi() {
   if (!openApiUrl.value.trim()) return
+  const seq = ++importSeq
   importing.value = true
   try {
     const res = await api.importOpenAPI(openApiUrl.value.trim())
+    if (disposed || seq !== importSeq) return
     if (res.data.success) importResult.value = res.data
     else ElMessage.error(res.data.error || L('导入失败', 'Import failed'))
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('导入失败', 'Import failed'))
+    if (!disposed && seq === importSeq) {
+      ElMessage.error(e.response?.data?.detail || L('导入失败', 'Import failed'))
+    }
   } finally {
-    importing.value = false
+    if (!disposed && seq === importSeq) {
+      importing.value = false
+    }
   }
 }
 
 const resetWorkflow = () => {
   workflowRunId++
+  importSeq++
   workflowAbort?.abort()
   workflowAbort = null
   workflowSteps.value = []
   workflowResult.value = null
   workflowRunning.value = false
   workflowLoading.value = false
+  importing.value = false
   importResult.value = null
 }
 
 onUnmounted(() => {
+  disposed = true
   workflowRunId++
+  importSeq++
   workflowAbort?.abort()
   workflowAbort = null
 })
