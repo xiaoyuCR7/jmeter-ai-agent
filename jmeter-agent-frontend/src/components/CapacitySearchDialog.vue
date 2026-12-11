@@ -184,7 +184,7 @@ function stopPolling() {
 }
 
 async function start() {
-  if (!props.plan) return
+  if (starting.value || running.value || !props.plan) return
   if (form.max_threads < form.start_threads) {
     ElMessage.error(L('最大线程数不能小于起始线程数', 'Max threads cannot be below the start'))
     return
@@ -213,7 +213,7 @@ async function start() {
 
 async function cancel() {
   const searchId = current.value?.id
-  if (!searchId) return
+  if (cancelling.value || !searchId) return
   const seq = requestSeq
   cancelling.value = true
   try {

@@ -347,10 +347,15 @@ function removeEnvHeader(env: EnvData, index: number) {
 let disposed = false
 let projectSeq = 0
 let envSeq = 0
-onUnmounted(() => { disposed = true; projectSeq++; envSeq++ })
+let activeSeq = 0
+let deletingProject = false
+const duplicatingEnvIds = new Set<string>()
+const deletingEnvIds = new Set<string>()
+onUnmounted(() => { disposed = true; projectSeq++; envSeq++; activeSeq++ })
 
 // Load data
 async function loadSettings() {
+  activeSeq++
   projectForm.name = ''
   projectForm.description = ''
   environments.value = []
@@ -401,6 +406,7 @@ async function loadEnvironments() {
 
 // Actions
 async function saveProjectInfo() {
+  if (savingInfo.value) return
   const id = projectId.value
   savingInfo.value = true
   try {
@@ -420,23 +426,29 @@ async function saveProjectInfo() {
 }
 
 async function deleteProject() {
+  if (deletingProject) return
   const id = projectId.value
+  deletingProject = true
   try {
-    await ElMessageBox.confirm(
-      t('testPlans.confirmDeleteProject', { name: projectForm.name }),
-      localText('删除项目', 'Delete project'),
-      { type: 'warning', confirmButtonText: t('projectSettings.delete'), cancelButtonText: t('projectSettings.cancel') }
-    )
-  } catch { return }
-  if (disposed || id !== projectId.value) return
-  try {
-    await api.deleteProject(id)
+    try {
+      await ElMessageBox.confirm(
+        t('testPlans.confirmDeleteProject', { name: projectForm.name }),
+        localText('删除项目', 'Delete project'),
+        { type: 'warning', confirmButtonText: t('projectSettings.delete'), cancelButtonText: t('projectSettings.cancel') }
+      )
+    } catch { return }
     if (disposed || id !== projectId.value) return
-    ElMessage.success(t('testPlans.message.projectDeleted'))
-    emit('deleted')
-  } catch (e: any) {
-    if (disposed || id !== projectId.value) return
-    ElMessage.error(e.response?.data?.detail || t('projectSettings.message.deleteFailed'))
+    try {
+      await api.deleteProject(id)
+      if (disposed || id !== projectId.value) return
+      ElMessage.success(t('testPlans.message.projectDeleted'))
+      emit('deleted')
+    } catch (e: any) {
+      if (disposed || id !== projectId.value) return
+      ElMessage.error(e.response?.data?.detail || t('projectSettings.message.deleteFailed'))
+    }
+  } finally {
+    deletingProject = false
   }
 }
 
@@ -457,6 +469,7 @@ function editEnv(env: EnvData) {
 }
 
 async function submitEnvDialog() {
+  if (savingEnv.value) return
   if (!envDialogForm.name.trim()) {
     ElMessage.warning(t('projectSettings.env.nameRequired'))
     return
@@ -527,19 +540,22 @@ function updateEnv(env: EnvData) {
 
 async function setActive(envId: string) {
   const id = projectId.value
+  const seq = ++activeSeq
   try {
     await api.setActiveEnvironment(id, envId)
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== activeSeq || id !== projectId.value) return
     activeEnvId.value = envId
     ElMessage.success(t('projectSettings.message.envSwitched'))
   } catch (e: any) {
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== activeSeq || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.switchFailed'))
   }
 }
 
 async function duplicateEnv(env: EnvData) {
+  if (duplicatingEnvIds.has(env.id)) return
   const id = projectId.value
+  duplicatingEnvIds.add(env.id)
   try {
     await api.createEnvironment(id, {
       name: env.name + t('projectSettings.env.copySuffix'),
@@ -558,15 +574,19 @@ async function duplicateEnv(env: EnvData) {
   } catch (e: any) {
     if (disposed || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.copyFailed'))
+  } finally {
+    duplicatingEnvIds.delete(env.id)
   }
 }
 
 async function deleteEnv(env: EnvData) {
+  if (deletingEnvIds.has(env.id)) return
   const id = projectId.value
   if (environments.value.length <= 1) {
     ElMessage.warning(t('projectSettings.env.atLeastOne'))
     return
   }
+  deletingEnvIds.add(env.id)
   try {
     await ElMessageBox.confirm(
       t('projectSettings.env.confirmDelete', { name: env.name }),
@@ -582,6 +602,8 @@ async function deleteEnv(env: EnvData) {
     if (e !== 'cancel' && e !== 'close' && !disposed && id === projectId.value) {
       ElMessage.error(t('projectSettings.message.deleteFailed'))
     }
+  } finally {
+    deletingEnvIds.delete(env.id)
   }
 }
 </script>

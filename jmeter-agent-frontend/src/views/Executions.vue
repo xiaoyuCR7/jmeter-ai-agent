@@ -128,6 +128,7 @@ let pollTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let loadSeq = 0
 let logSeq = 0
+const cancellingIds = new Set<string>()
 
 // The server filters and pages: the list used to hold only the newest 50 runs, with no way to the rest.
 async function load() {
@@ -184,6 +185,8 @@ watch(() => route.query.projectId, (next) => {
 const openReport = (id: string) => router.push(`/executions/${id}`)
 
 async function cancel(id: string) {
+  if (cancellingIds.has(id)) return
+  cancellingIds.add(id)
   try {
     await api.cancelExecution(id)
     if (disposed) return
@@ -191,6 +194,8 @@ async function cancel(id: string) {
     await load()
   } catch (e: any) {
     if (!disposed) ElMessage.error(e.response?.data?.detail || L('取消失败', 'Cancel failed'))
+  } finally {
+    cancellingIds.delete(id)
   }
 }
 
