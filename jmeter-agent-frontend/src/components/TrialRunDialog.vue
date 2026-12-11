@@ -6,7 +6,7 @@
            'One user goes through the plan once, each request sent a single time, against the active environment, to check that the requests work and that authentication and extracted variables are right. Nothing is added to the run history.') }}
     </p>
     <div class="bar">
-      <el-select v-if="plans.length > 1" v-model="planId" size="default" style="width: 320px" :disabled="busy">
+      <el-select v-if="plans.length > 1" v-model="planId" size="default" style="width: 320px" :disabled="sessionBusy">
         <el-option v-for="plan in plans" :key="plan.id" :label="plan.name" :value="plan.id" />
       </el-select>
       <el-button type="primary" :loading="running" :disabled="busy || !planId" @click="start">
@@ -111,9 +111,20 @@ const applied = ref<number[]>([])
 const running = ref(false)
 const diagnosing = ref(false)
 const applying = ref<number | null>(null)
-const pendingTrials = ref<Record<string, number>>({})
-const isPlanTrialPending = computed(() => Boolean(planId.value && (pendingTrials.value[planId.value] || 0) > 0))
-const busy = computed(() => running.value || isPlanTrialPending.value || diagnosing.value || applying.value !== null)
+const pendingPlanOps = ref<Record<string, number>>({})
+const isPlanOpPending = computed(() => Boolean(planId.value && (pendingPlanOps.value[planId.value] || 0) > 0))
+const sessionBusy = computed(() => running.value || diagnosing.value || applying.value !== null)
+const busy = computed(() => sessionBusy.value || isPlanOpPending.value)
+
+function trackPlanOp(id: string, delta: 1 | -1) {
+  const next = (pendingPlanOps.value[id] || 0) + delta
+  if (next <= 0) {
+    const { [id]: _removed, ...rest } = pendingPlanOps.value
+    pendingPlanOps.value = rest
+  } else {
+    pendingPlanOps.value = { ...pendingPlanOps.value, [id]: next }
+  }
+}
 let sessionId = 0
 let disposed = false
 
@@ -145,8 +156,8 @@ const errorText = (e: any, fallback: string) => {
 async function start() {
   const sid = sessionId
   const id = planId.value
-  if (!id || (pendingTrials.value[id] || 0) > 0) return
-  pendingTrials.value = { ...pendingTrials.value, [id]: (pendingTrials.value[id] || 0) + 1 }
+  if (!id || (pendingPlanOps.value[id] || 0) > 0) return
+  trackPlanOp(id, 1)
   running.value = true
   diagnosis.value = null
   applied.value = []
@@ -158,13 +169,7 @@ async function start() {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('试跑失败', 'The trial failed')))
   } finally {
-    const remaining = (pendingTrials.value[id] || 1) - 1
-    if (remaining <= 0) {
-      const { [id]: _removed, ...rest } = pendingTrials.value
-      pendingTrials.value = rest
-    } else {
-      pendingTrials.value = { ...pendingTrials.value, [id]: remaining }
-    }
+    trackPlanOp(id, -1)
     if (sid === sessionId) running.value = false
   }
 }
@@ -189,6 +194,8 @@ async function diagnose() {
 async function apply(fix: TrialFix) {
   const sid = sessionId
   const id = planId.value
+  if (!id || (pendingPlanOps.value[id] || 0) > 0) return
+  trackPlanOp(id, 1)
   applying.value = fix.id
   try {
     await api.applyTrialFix(id, fix.id)
@@ -199,6 +206,7 @@ async function apply(fix: TrialFix) {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('应用失败', 'Could not apply it')))
   } finally {
+    trackPlanOp(id, -1)
     if (sid === sessionId) applying.value = null
   }
 }
