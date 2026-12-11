@@ -58,7 +58,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '@/api'
 import { useI18n } from '@/composables/useI18n'
@@ -79,17 +79,25 @@ const kindText = (kind: string) => ({
   module_standard: L('接口标准', 'Request standard'),
 }[kind] ?? kind)
 
+let loadSeq = 0
+let disposed = false
+onUnmounted(() => { disposed = true; loadSeq++ })
+
 async function load() {
-  if (!projectId.value) return
+  const id = projectId.value
+  if (!id) return
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const [summary, list] = await Promise.all([api.getMemoryOverview(projectId.value), api.getProjectLessons(projectId.value)])
+    const [summary, list] = await Promise.all([api.getMemoryOverview(id), api.getProjectLessons(id)])
+    if (disposed || seq !== loadSeq || id !== projectId.value) return
     overview.value = summary.data
     lessons.value = list.data
   } catch {
+    if (disposed || seq !== loadSeq || id !== projectId.value) return
     ElMessage.error(L('读取记忆失败', 'Could not load memory'))
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

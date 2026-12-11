@@ -121,14 +121,21 @@ function addPreset(key: string) {
   probe.value = null
 }
 
+let testSeq = 0
+
 async function test() {
+  const id = props.projectId
+  const seq = ++testSeq
   testing.value = true
   try {
-    probe.value = (await api.testMonitoring(props.projectId, draft.value)).data
+    const res = await api.testMonitoring(id, draft.value)
+    if (seq !== testSeq || id !== props.projectId) return
+    probe.value = res.data
   } catch (e: any) {
+    if (seq !== testSeq || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('测试失败', 'Test failed'))
   } finally {
-    testing.value = false
+    if (seq === testSeq) testing.value = false
   }
 }
 
@@ -150,12 +157,19 @@ async function save() {
 }
 
 async function remove() {
+  const id = props.projectId
   try {
     await ElMessageBox.confirm(L('停用后报告将不再采集服务端指标，确定吗？', 'Reports will stop collecting server metrics. Continue?'),
       L('停用监控', 'Disable monitoring'), { type: 'warning' })
   } catch { return }
-  await api.deleteMonitoring(props.projectId)
-  await load()
+  if (id !== props.projectId) return
+  try {
+    await api.deleteMonitoring(id)
+    if (id !== props.projectId) return
+    await load()
+  } catch (e: any) {
+    ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
+  }
 }
 </script>
 
