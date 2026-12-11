@@ -405,11 +405,18 @@ class HypothesisLedger(MemoryDatabase):
         await self._ensure_table()
         async with self._get_lock():
             db = await self._get_db()
-            cursor = await db.execute(
-                "UPDATE hypotheses SET project_id = ? WHERE source_execution_id = ? AND project_id = ''",
-                (project_id, source_execution_id))
-            await db.commit()
-            return cursor.rowcount
+            try:
+                cursor = await db.execute(
+                    "UPDATE hypotheses SET project_id = ? WHERE source_execution_id = ? AND project_id = ''",
+                    (project_id, source_execution_id))
+                await db.commit()
+                return cursor.rowcount
+            except (Exception, asyncio.CancelledError):
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                raise
 
     async def evaluate_against_facts(
         self,
@@ -484,11 +491,18 @@ class HypothesisLedger(MemoryDatabase):
         await self._ensure_table()
         async with self._get_lock():
             db = await self._get_db()
-            cursor = await db.execute(
-                "DELETE FROM hypotheses WHERE project_id = ? OR source_execution_id IN (SELECT value FROM json_each(?))",
-                (project_id, json.dumps(execution_ids)))
-            await db.commit()
-            return cursor.rowcount
+            try:
+                cursor = await db.execute(
+                    "DELETE FROM hypotheses WHERE project_id = ? OR source_execution_id IN (SELECT value FROM json_each(?))",
+                    (project_id, json.dumps(execution_ids)))
+                await db.commit()
+                return cursor.rowcount
+            except (Exception, asyncio.CancelledError):
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                raise
 
     async def expire(self, project_id: str, max_age_days: int) -> int:
         """Open hypotheses no run has answered in ``max_age_days`` stop reaching the prompt."""
@@ -496,14 +510,21 @@ class HypothesisLedger(MemoryDatabase):
         await self._ensure_table()
         async with self._get_lock():
             db = await self._get_db()
-            cursor = await db.execute(
-                "UPDATE hypotheses SET status = ?, updated_at = ?, verification_notes = ? "
-                "WHERE project_id = ? AND status = ? AND created_at < ?",
-                (HypothesisStatus.DEPRECATED.value, datetime.now().isoformat(),
-                 f'超过 {max_age_days} 天没有可比的运行，已过期', project_id,
-                 HypothesisStatus.UNTESTED.value, cutoff))
-            await db.commit()
-            return cursor.rowcount
+            try:
+                cursor = await db.execute(
+                    "UPDATE hypotheses SET status = ?, updated_at = ?, verification_notes = ? "
+                    "WHERE project_id = ? AND status = ? AND created_at < ?",
+                    (HypothesisStatus.DEPRECATED.value, datetime.now().isoformat(),
+                     f'超过 {max_age_days} 天没有可比的运行，已过期', project_id,
+                     HypothesisStatus.UNTESTED.value, cutoff))
+                await db.commit()
+                return cursor.rowcount
+            except (Exception, asyncio.CancelledError):
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                raise
 
     @staticmethod
     def format_for_prompt(
