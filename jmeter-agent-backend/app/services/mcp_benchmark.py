@@ -486,7 +486,7 @@ async def discover_mcp_server(
     _enforce_plain_http_loopback(cleaned_url, pinned_ips, runtime_headers)
 
     httpx_url = httpx.URL(cleaned_url)
-    target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
+    target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower()
     sanitized_url = sanitize_target_url(cleaned_url)
 
     base_headers = merge_headers_ci(
