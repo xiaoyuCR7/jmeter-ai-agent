@@ -168,10 +168,20 @@ class AsyncBufferedStreamWriter:
                     if not self.writer_errors:
                         self.writer_errors.append(writer_results[0])
         except BaseException:
+            pending_tasks = []
             if put_task is not None and not put_task.done():
                 put_task.cancel()
+                pending_tasks.append(put_task)
             if self._task is not None and not self._task.done():
                 self._task.cancel()
+                pending_tasks.append(self._task)
+            if pending_tasks:
+                drain = asyncio.gather(*pending_tasks, return_exceptions=True)
+                while not drain.done():
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError:
+                        pass
             raise
         finally:
             # Offload _close_handles to a worker thread so waiting for an in-flight
