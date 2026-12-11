@@ -1,3 +1,4 @@
+from pathlib import Path
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
@@ -172,3 +173,100 @@ def test_run_mcp_benchmark_jmeter_blocks_off_allowlist_with_env_secrets(monkeypa
             )
     finally:
         approved_details.reset(token)
+
+
+def test_execution_lifecycle_prepare_forbids_env_credentials_at_snapshot_time(tmp_path, monkeypatch):
+    import pytest
+    from app.models.schemas import TestPlanInfo, TestConfig
+    from app.services.execution_lifecycle import ExecutionLifecycle
+    from app.services import execution_lifecycle as el_mod
+    from app.services.storage import store
+    from app.services.db_store import db_store
+
+    jmx = tmp_path / "plan.jmx"
+    jmx.write_text('<?xml version="1.0" encoding="UTF-8"?><jmeterTestPlan version="1.2"/>', encoding="utf-8")
+    plan = TestPlanInfo(
+        id="plan-sec-1",
+        project_id="default",
+        name="sec",
+        jmx_path=str(jmx),
+        created_at=datetime.now(),
+        test_config=TestConfig(test_type="custom"),
+        endpoints_count=1,
+    )
+
+    class FakeEnv:
+        id = "env-1"
+        name = "staging"
+        kind = "staging"
+        base_url = ""
+        secret_keys = ["Authorization"]
+        def revealed(self):
+            return {"headers": {"Authorization": "Bearer secret"}}
+        def fingerprint(self):
+            return "fp-1"
+
+    lifecycle = ExecutionLifecycle()
+    async def fake_validate(_p):
+        return jmx
+    async def fake_register(p):
+        return p
+    async def fake_get_exec(_eid):
+        return None
+
+    monkeypatch.setattr(lifecycle, "_validate_source", fake_validate)
+    monkeypatch.setattr(lifecycle, "register_plan", fake_register)
+    monkeypatch.setattr(store, "get_execution", lambda _eid: None)
+    monkeypatch.setattr(db_store, "get_execution", fake_get_exec)
+    monkeypatch.setattr(store, "get_test_plan", lambda _pid: plan)
+    monkeypatch.setattr(store, "get_project", lambda _pid: SimpleNamespace(
+        id="default",
+        environment=SimpleNamespace(base_url=""),
+        environments=SimpleNamespace(environments=[]),
+    ))
+    monkeypatch.setattr(el_mod, "active_environment", lambda _p: ("env-1", FakeEnv()))
+    monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(tmp_path / "reports"))
+
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        asyncio.run(
+            lifecycle.prepare(
+                str(jmx),
+                test_plan_id="plan-sec-1",
+                project_id="default",
+                forbid_environment_credentials=True,
+            )
+        )
+
+
+def test_trial_run_reports_read_error_on_oserror(tmp_path, monkeypatch):
+    jmx = tmp_path / "trial_err.jmx"
+    jmx.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<jmeterTestPlan version="1.2"><hashTree><TestPlan testname="T"/><hashTree>'
+        '<ThreadGroup testname="TG"><stringProp name="ThreadGroup.num_threads">1</stringProp>'
+        '<elementProp name="ThreadGroup.main_controller"><stringProp name="LoopController.loops">1</stringProp></elementProp>'
+        '</ThreadGroup><hashTree/></hashTree></hashTree></jmeterTestPlan>',
+        encoding="utf-8",
+    )
+    plan = SimpleNamespace(id="plan-trial-oserr", project_id="default", jmx_path=str(jmx))
+
+    class FakeExecutor:
+        async def execute(self, snapshot_path, trial_id, working_directory=None, trial=True):
+            jtl = Path(snapshot_path).parent / "result.jtl"
+            jtl.write_text("<testResults/>", encoding="utf-8")
+            return SimpleNamespace(error_message=None)
+
+    def broken_read(_path, _secrets):
+        raise OSError("disk read failed")
+
+    monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(tmp_path / "reports"))
+    monkeypatch.setattr("app.services.jmeter.executor.get_executor", lambda: FakeExecutor())
+    monkeypatch.setattr(trial_run, "read_samples", broken_read)
+    monkeypatch.setattr("app.services.execution_lifecycle.active_environment", lambda _p: (None, None))
+    from app.services.storage import store
+    monkeypatch.setattr(store, "get_project", lambda _pid: None)
+
+    res = asyncio.run(trial_run.run(plan))
+    assert res["status"] == "error"
+    assert "disk read failed" in (res["error"] or "")
+    assert "no request" not in (res["error"] or "").lower()

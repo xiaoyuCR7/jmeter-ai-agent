@@ -309,17 +309,24 @@ async def run(
             _schedule_trial_cleanup_retry(executor, trial_id)
         jtl = run_dir / 'result.jtl'
         samples = []
+        read_error = None
         if jtl.is_file() and jtl.stat().st_size:
             try:
                 samples = await asyncio.to_thread(read_samples, str(jtl), secrets)
-            except (ET.ParseError, ValueError, OSError) as error:
-                logger.warning('Trial result of %s could not be read: %s', plan.id, error)
+            except (ET.ParseError, ValueError, OSError) as exc:
+                logger.warning('Trial result of %s could not be read: %s', plan.id, exc)
+                read_error = tr('试跑结果读取失败', 'Trial result could not be read')
+                detail = _masked(str(exc), secrets)
+                if detail:
+                    read_error = f'{read_error}: {detail}'
     finally:
         await asyncio.to_thread(shutil.rmtree, run_dir, True)
 
     failed = sum(1 for sample in samples if not sample['success'])
     error = None
-    if not samples:
+    if read_error:
+        error = read_error
+    elif not samples:
         error = _masked(result.error_message or '', secrets) or tr('计划没有发出任何请求', 'The plan sent no request')
     _last[plan.id] = {'sha256': digest, 'samples': samples, 'outline': outline(content), 'fixes': []}
     return {'status': 'error' if error else 'failed' if failed else 'passed', 'error': error,

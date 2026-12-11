@@ -184,6 +184,10 @@ def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bo
 
 def _as_naive_utc(dt: datetime) -> datetime:
     """Convert both aware and naive (local-time) datetimes to naive UTC for consistent comparisons."""
+    if dt.tzinfo is None:
+        # Resolve ambiguous DST fall-back local timestamps conservatively to the later instant (fold=1)
+        # so eligible terminal runs are never pruned prematurely.
+        dt = dt.replace(fold=1)
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
