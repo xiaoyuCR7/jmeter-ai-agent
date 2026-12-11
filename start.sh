@@ -18,7 +18,7 @@ port_in_use() {
         # Listening TCP only. A UDP socket, or a connection whose remote port is this number, is not a bind conflict.
         lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
     elif command -v ss >/dev/null 2>&1; then
-        ss -tlnp 2>/dev/null | grep -q ":$port " && return 0
+        ss -tlnp 2>/dev/null | grep -qE ":$port([[:space:]]|$)" && return 0
     fi
     return 1
 }
@@ -44,21 +44,35 @@ if port_in_use "$FRONTEND_PORT"; then
     exit 1
 fi
 
+kill_tree() {
+    local pid="$1"
+    local children child
+    [ -n "$pid" ] || return 0
+    children="$(pgrep -P "$pid" 2>/dev/null || true)"
+    for child in $children; do
+        kill_tree "$child"
+    done
+    kill "$pid" 2>/dev/null || true
+}
+
 cleanup() {
     if [ -n "$FRONTEND_PID" ]; then
-        pkill -P "$FRONTEND_PID" 2>/dev/null || true
+        kill_tree "$FRONTEND_PID"
     fi
-    kill "$BACKEND_PID" "$FRONTEND_PID" 2>/dev/null || true
+    if [ -n "$BACKEND_PID" ]; then
+        kill_tree "$BACKEND_PID"
+    fi
 }
 trap 'echo ""; echo "Stopping services."; cleanup; exit 130' INT TERM
 
 echo "[1/2] Starting backend service on port $PORT..."
 cd "$SCRIPT_DIR/jmeter-agent-backend" || exit 1
-if ! ACCESS_URL="$(python3 -c "from app.core.local_access import access_url; print(access_url('http://127.0.0.1:${FRONTEND_PORT}'))" | tail -n 1)"; then
+if ! ACCESS_RAW="$(python3 -c "from app.core.local_access import access_url; print(access_url('http://127.0.0.1:${FRONTEND_PORT}'))")"; then
     echo "ERROR: Could not read the access link. Install the backend Python dependencies first:"
     echo "  pip install -r jmeter-agent-backend/requirements.txt"
     exit 1
 fi
+ACCESS_URL="$(printf '%s\n' "$ACCESS_RAW" | tail -n 1)"
 if [ -z "$ACCESS_URL" ]; then
     echo "ERROR: Could not read the access link. Install the backend Python dependencies first:"
     echo "  pip install -r jmeter-agent-backend/requirements.txt"
@@ -68,11 +82,11 @@ python3 -m app.main &
 BACKEND_PID=$!
 
 echo "[2/2] Starting frontend dev server on 127.0.0.1:$FRONTEND_PORT..."
-cd "$SCRIPT_DIR/jmeter-agent-frontend" || exit 1
+cd "$SCRIPT_DIR/jmeter-agent-frontend" || { cleanup; exit 1; }
 if [ ! -d node_modules ]; then
     echo "ERROR: Frontend dependencies are not installed. From the repository root, run:"
     echo "  npm install --prefix jmeter-agent-frontend"
-    kill "$BACKEND_PID" 2>/dev/null || true
+    cleanup
     exit 1
 fi
 npm run dev -- --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort &
