@@ -3,18 +3,23 @@
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 START_SH = REPO_ROOT / "start.sh"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="start.sh is POSIX; Windows starts from start.bat")
 def test_start_sh_syntax_is_valid():
     res = subprocess.run(["bash", "-n", str(START_SH)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="start.sh is POSIX; Windows starts from start.bat")
 def test_start_sh_kill_tree_terminates_grandchild_processes():
     text = START_SH.read_text(encoding="utf-8")
     match = re.search(r"(kill_tree\(\)\s*\{.*?\n\})", text, re.S)
@@ -67,3 +72,11 @@ def test_start_sh_preserves_access_url_python_failure_and_cleans_up_on_cd_error(
     assert 'cd "$SCRIPT_DIR/jmeter-agent-frontend" || { cleanup; exit 1; }' in text
     # ss port check must handle end-of-line as well as whitespace
     assert 'grep -qE ":$port([[:space:]]|$)"' in text
+    # Frontend uses kill_tree (to stop Vite grandchildren), while backend receives
+    # SIGTERM directly so it can gracefully cancel and clean up managed JMeter groups.
+    cleanup_match = re.search(r"cleanup\(\)\s*\{(.*?)\n\}", text, re.S)
+    assert cleanup_match is not None, "cleanup helper not found in start.sh"
+    cleanup_body = cleanup_match.group(1)
+    assert 'kill_tree "$FRONTEND_PID"' in cleanup_body
+    assert 'kill "$BACKEND_PID" 2>/dev/null || true' in cleanup_body
+    assert 'kill_tree "$BACKEND_PID"' not in cleanup_body

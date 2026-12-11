@@ -60,7 +60,8 @@ cleanup() {
         kill_tree "$FRONTEND_PID"
     fi
     if [ -n "$BACKEND_PID" ]; then
-        kill_tree "$BACKEND_PID"
+        # Signal backend directly so it can record CANCELLED and clean up its own JMeter process groups.
+        kill "$BACKEND_PID" 2>/dev/null || true
     fi
 }
 trap 'echo ""; echo "Stopping services."; cleanup; exit 130' INT TERM
