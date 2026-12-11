@@ -150,11 +150,14 @@ class TestScheduler:
             safe = self.max_wait_seconds > 0 and await self.monitor.wait_until_safe(
                 timeout=self.max_wait_seconds,
                 check_interval=5.0,
-                cpu_threshold=self.cpu_threshold,
+                cpu_threshold=min(self.cpu_threshold, 95.0),
                 memory_threshold=self.memory_threshold,
             )
             if not safe and readiness.decision == SchedulerDecision.WAIT:
                 return f"Timed out waiting for resources to free up: {readiness.message}"
+            recheck = await asyncio.to_thread(self.check_readiness)
+            if recheck.decision == SchedulerDecision.OVERLOADED:
+                return f"System overloaded: {recheck.message}"
         return None
 
 

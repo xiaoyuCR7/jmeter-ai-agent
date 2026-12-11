@@ -144,7 +144,8 @@ def test_environment_invalid_port_scrub_malformed_xml_and_scale_threads_bool(tmp
 
     bad_jmx = tmp_path / "bad.jmx"
     bad_jmx.write_text(f"<broken>{environment.SECRET_MARK}", encoding="utf-8")
-    assert environment.scrub(bad_jmx) is False
+    with pytest.raises(ValueError, match="Failed to scrub secrets"):
+        environment.scrub(bad_jmx)
 
     with pytest.raises(ValueError):
         load_variants.scale_threads(b"<jmeterTestPlan/>", True)
@@ -202,3 +203,65 @@ def test_scheduler_hold_until_ready_uses_scheduler_thresholds():
     assert "Timed out waiting for resources" in reason
     assert mon.cpu_threshold == 80.0
     assert mon.memory_threshold == 85.0
+
+
+def test_environment_rejects_whitespace_and_invalid_sibling_base_url():
+    with pytest.raises(ValueError):
+        check_base_url("   ")
+
+    valid_jmx = (
+        b'<jmeterTestPlan><hashTree><TestPlan/><hashTree>'
+        b'<HTTPSamplerProxy><stringProp name="HTTPSampler.domain">orig.example.com</stringProp></HTTPSamplerProxy>'
+        b'<hashTree/></hashTree></hashTree></jmeterTestPlan>'
+    )
+    with pytest.raises(ValueError):
+        environment.apply(
+            valid_jmx,
+            {"base_url": "   ", "headers": {"Authorization": "Bearer s"}, "secret_keys": ["Authorization"]},
+            [],
+        )
+    with pytest.raises(ValueError):
+        environment.apply(
+            valid_jmx,
+            {"base_url": "https://staging.example.com", "headers": {"Authorization": "Bearer s"}, "secret_keys": ["Authorization"]},
+            ["https://legacy.example.com:99999"],
+        )
+
+
+def test_report_parser_rejects_corrupt_numeric_utf8(tmp_path):
+    csv_jtl = tmp_path / "corrupt_num.jtl"
+    csv_jtl.write_bytes(
+        b"timeStamp,elapsed,label,responseCode,responseMessage,success,failureMessage,bytes,sentBytes,allThreads,Latency,Connect\n"
+        b"1700000000000,\xff,ok,200,OK,true,,512,64,2,100,10\n"
+    )
+    with pytest.raises(ValueError, match="Corrupt numeric field"):
+        ReportParser().parse_jtl(str(csv_jtl))
+
+
+def test_run_guard_window_rebase_preserves_samples_after_clock_rollback():
+    win = run_guard.Window(seconds=30)
+    win.add(stamp=100_000, success=True, elapsed=50)
+    win.rebase(-60_000)
+    win.add(stamp=41_000, success=False, elapsed=80)
+    win.trim(now_ms=41_000)
+    assert len(win.samples) == 2
+    assert win.first_ms == 40_000
+
+
+def test_scheduler_hold_until_ready_enforces_critical_cpu_after_polling():
+    mon = ResourceMonitor(cpu_threshold=80.0, memory_threshold=85.0)
+    samples = iter([
+        ResourceSnapshot(cpu_percent=80.0, memory_percent=60.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+        ResourceSnapshot(cpu_percent=96.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+        ResourceSnapshot(cpu_percent=96.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+    ])
+    last = ResourceSnapshot(cpu_percent=96.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0)
+    mon.snapshot = lambda: next(samples, last)  # type: ignore[method-assign]
+    sched = TestScheduler(
+        monitor=mon,
+        cpu_threshold=99.0,
+        memory_threshold=50.0,
+        max_wait_seconds=0.05,
+    )
+    reason = asyncio.run(sched.hold_until_ready())
+    assert reason is not None

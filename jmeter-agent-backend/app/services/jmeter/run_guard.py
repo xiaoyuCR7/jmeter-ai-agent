@@ -17,6 +17,7 @@ import csv
 import io
 import logging
 import os
+import time
 from collections import deque
 
 import psutil
@@ -47,6 +48,16 @@ class Window:
 
     def average_elapsed(self) -> float:
         return sum(sample[2] for sample in self.samples) / len(self.samples) if self.samples else 0.0
+
+    def rebase(self, shift_ms: int) -> None:
+        """Shift stored timestamps after a detected wall-clock rollback."""
+        if self.first_ms is not None:
+            self.first_ms = max(0, self.first_ms + shift_ms)
+        if self.samples:
+            self.samples = deque(
+                (max(0, sample[0] + shift_ms), sample[1], sample[2])
+                for sample in self.samples
+            )
 
     def trim(self, now_ms: int) -> None:
         cutoff = now_ms - self.seconds * 1000
@@ -166,8 +177,19 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
     if not guarding and live is None:
         return
     tail, window, trips, max_ts = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0, 0
+    last_wall_ms = int(time.time() * 1000)
+    last_mono_ms = int(time.monotonic() * 1000)
     while True:
         await asyncio.sleep(check_seconds)
+        cur_wall_ms = int(time.time() * 1000)
+        cur_mono_ms = int(time.monotonic() * 1000)
+        wall_delta = cur_wall_ms - last_wall_ms
+        mono_delta = cur_mono_ms - last_mono_ms
+        last_wall_ms, last_mono_ms = cur_wall_ms, cur_mono_ms
+        if wall_delta < 0 and wall_delta < mono_delta - 5000:
+            shift_ms = wall_delta - mono_delta
+            max_ts = max(0, max_ts + shift_ms)
+            window.rebase(shift_ms)
         if not os.path.exists(jtl_path):
             continue
         rows = await asyncio.to_thread(tail.read)

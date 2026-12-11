@@ -27,9 +27,14 @@ class ReportParser:
 
     @staticmethod
     def _safe_int(val: Any, default: int = 0) -> int:
-        """Convert field to int, returning default on empty/None/invalid."""
+        """Convert field to int, returning default on empty/None/invalid.
+
+        Raises ValueError when replacement-decoded corrupt UTF-8 bytes appear in a numeric field.
+        """
         if val is None or val == "":
             return default
+        if isinstance(val, str) and "\ufffd" in val:
+            raise ValueError(f"Corrupt numeric field in JTL: {val!r}")
         try:
             return int(val)
         except (ValueError, TypeError, OverflowError):
@@ -127,9 +132,8 @@ class ReportParser:
                 row = next(reader)
             except StopIteration:
                 break
-            except csv.Error:
-                logger.warning("Skipping malformed CSV row in JTL", exc_info=True)
-                continue
+            except csv.Error as exc:
+                raise ValueError(f"Malformed CSV row in JTL: {exc}") from exc
             yield dict(
                 elapsed=self._safe_int(row.get("elapsed")),
                 label=self._safe_str(row.get("label"), "Unnamed") or "Unnamed",
