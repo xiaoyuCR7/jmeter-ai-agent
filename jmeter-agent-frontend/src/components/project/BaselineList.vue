@@ -52,7 +52,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete } from '@element-plus/icons-vue'
 import { api } from '@/api'
@@ -66,18 +66,26 @@ const baselines = ref<any[]>([])
 const planNames = ref<Record<string, string>>({})
 const loading = ref(false)
 
+let loadSeq = 0
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+  loadSeq += 1
+})
+
 async function load() {
   const id = props.projectId
+  const seq = ++loadSeq
   loading.value = true
   try {
     const [res, plans] = await Promise.all([api.getBaselines(id), api.getProjectTestPlans(id).catch(() => ({ data: [] }))])
-    if (id !== props.projectId) return
+    if (disposed || seq !== loadSeq || id !== props.projectId) return
     baselines.value = res.data || []
     planNames.value = Object.fromEntries((plans.data || []).map((p: any) => [p.id, p.name]))
   } catch {
-    if (id === props.projectId) baselines.value = []
+    if (!disposed && seq === loadSeq && id === props.projectId) baselines.value = []
   } finally {
-    loading.value = false
+    if (!disposed && seq === loadSeq) loading.value = false
   }
 }
 watch(() => props.projectId, load, { immediate: true })

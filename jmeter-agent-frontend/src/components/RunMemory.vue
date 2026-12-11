@@ -50,7 +50,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '@/api'
 import { useI18n } from '@/composables/useI18n'
@@ -83,16 +83,30 @@ const kindText = (kind: string) => ({
   module_standard: L('接口标准', 'Request standard'),
 }[kind] ?? kind)
 
+let loadSeq = 0
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+  loadSeq += 1
+})
+
 async function load() {
+  const executionId = props.executionId
+  if (!executionId) return
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const data = (await api.getRunMemory(props.executionId)).data
+    const data = (await api.getRunMemory(executionId)).data
+    if (disposed || seq !== loadSeq || props.executionId !== executionId) return
     hypotheses.value = data.hypotheses
     lessons.value = data.experiences
   } catch {
+    if (disposed || seq !== loadSeq || props.executionId !== executionId) return
     ElMessage.error(L('读取经验与假设失败', 'Could not load lessons and hypotheses'))
   } finally {
-    loading.value = false
+    if (!disposed && seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -158,8 +172,7 @@ async function retire(lesson: any) {
   }
 }
 
-onMounted(load)
-watch(() => props.refreshKey, load)
+watch([() => props.executionId, () => props.refreshKey], load, { immediate: true })
 </script>
 
 <style scoped lang="scss">

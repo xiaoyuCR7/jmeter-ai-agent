@@ -53,7 +53,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Check } from '@element-plus/icons-vue'
 import { api, type MonitoringConfig, type PerformanceRequirements } from '@/api'
@@ -73,13 +73,21 @@ const monitoring = ref<MonitoringConfig | null>(null)
 const baselines = ref<any[]>([])
 const recent = ref<any[]>([])
 
+let loadSeq = 0
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+  loadSeq += 1
+})
+
 async function load() {
   const id = props.projectId
+  const seq = ++loadSeq
   loading.value = true
   const [reqs, plans, mon, bases, runs] = await Promise.allSettled([
     api.getRequirements(id), api.getProjectTestPlans(id), api.getMonitoring(id), api.getBaselines(id), api.getExecutions(id),
   ])
-  if (id !== props.projectId) return
+  if (disposed || seq !== loadSeq || id !== props.projectId) return
   requirements.value = reqs.status === 'fulfilled' ? reqs.value.data : null
   planCount.value = plans.status === 'fulfilled' ? (plans.value.data || []).length : 0
   monitoring.value = mon.status === 'fulfilled' ? mon.value.data : null

@@ -26,7 +26,7 @@
 </template>
 
 <script setup lang="ts">
-import { onUnmounted, ref } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import { ElMessage } from 'element-plus'
 import { api } from '@/api'
@@ -44,18 +44,41 @@ const question = ref('')
 const asking = ref(false)
 const progress = ref('')
 let controller: AbortController | null = null
+let disposed = false
 // Leaving the page stops the answer: the server cancels the model when the stream closes.
-onUnmounted(() => controller?.abort())
+onUnmounted(() => {
+  disposed = true
+  controller?.abort()
+  controller = null
+})
+
+watch(() => props.executionId, () => {
+  controller?.abort()
+  controller = null
+  asking.value = false
+  progress.value = ''
+  question.value = ''
+  items.value = [...(props.followUps || [])]
+})
+
+watch(() => props.followUps, (next) => {
+  if (!asking.value) {
+    items.value = [...(next || [])]
+  }
+})
 
 async function ask() {
   const text = question.value.trim()
   if (!text || asking.value) return
+  const targetId = props.executionId
   asking.value = true
   progress.value = ''
-  controller = new AbortController()
+  const active = new AbortController()
+  controller = active
   const failed = L('追问失败，请稍后再试', 'The question failed. Try again later.')
   try {
-    const response = await api.askAboutRunStream(props.executionId, text, controller.signal)
+    const response = await api.askAboutRunStream(targetId, text, active.signal)
+    if (disposed || controller !== active || props.executionId !== targetId) return
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))
       throw new Error(typeof body.detail === 'string' ? body.detail : failed)
@@ -63,18 +86,24 @@ async function ask() {
     let answer: any = null
     let error = ''
     await readEvents(response, (event) => {
+      if (disposed || controller !== active || props.executionId !== targetId) return
       if (event.step === 'progress') progress.value = event.message
       else if (event.step === 'answer') answer = event.answer
       else if (event.step === 'error') error = event.message
     })
+    if (disposed || controller !== active || props.executionId !== targetId) return
     if (!answer) throw new Error(error || failed)
     items.value.push(answer)
     question.value = ''
   } catch (e: any) {
-    if (e?.name !== 'AbortError') ElMessage.error(e?.message || failed)
+    if (!disposed && controller === active && props.executionId === targetId && e?.name !== 'AbortError') {
+      ElMessage.error(e?.message || failed)
+    }
   } finally {
-    asking.value = false
-    controller = null
+    if (!disposed && controller === active) {
+      asking.value = false
+      controller = null
+    }
   }
 }
 </script>
