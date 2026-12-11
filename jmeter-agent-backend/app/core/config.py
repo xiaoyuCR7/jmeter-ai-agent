@@ -5,6 +5,7 @@ import os
 import json
 import logging
 import re
+import tempfile
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +47,30 @@ def load_paths_config() -> Dict[str, str]:
 def save_paths_config(config: Dict[str, str]):
     """保存用户自定义的路径配置"""
     global _paths_cache
-    with open(PATHS_CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+    parent_dir = os.path.dirname(os.path.abspath(PATHS_CONFIG_FILE)) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=parent_dir,
+            prefix='.paths_config.',
+            suffix='.tmp',
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(config, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, PATHS_CONFIG_FILE)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     _paths_cache = None  # Two saves within one clock tick would otherwise look unchanged.
 
 
