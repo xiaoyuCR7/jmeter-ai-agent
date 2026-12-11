@@ -107,7 +107,10 @@ async def decide_hypothesis(hypothesis_id: str, request: HypothesisDecision):
     note = tr('人工判定', 'Decided by a person') + (f'：{request.note.strip()}' if request.note.strip() else '')
     if not await hypothesis_ledger.update_status(hypothesis_id, status, notes=note):
         raise HTTPException(status_code=500, detail="The decision was not saved")
-    return hypothesis_view(await hypothesis_ledger.get(hypothesis_id))
+    updated = await hypothesis_ledger.get(hypothesis_id, strict=True)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Hypothesis not found")
+    return hypothesis_view(updated)
 
 
 @router.get("/memory/overview")

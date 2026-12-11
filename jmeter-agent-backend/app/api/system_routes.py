@@ -1,3 +1,4 @@
+import logging
 """This machine: local access, tool confirmations, system info, paths and the JMeter registry."""
 import os
 import shutil
@@ -14,6 +15,7 @@ from app.services.jmeter.component_registry import get_all_components, get_allow
 from app.services.jmeter.function_registry import get_all_functions
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 # ===== Local access =====
@@ -156,6 +158,9 @@ async def update_paths_config(request: dict):
     ):
         raise HTTPException(status_code=400, detail=tr("test_plans_dir 和 reports_dir 都是必填项", "Both test_plans_dir and reports_dir are required"))
     
+    if "\x00" in test_plans_dir or "\x00" in reports_dir:
+        raise HTTPException(status_code=400, detail=tr("路径包含非法字符", "Path contains invalid characters"))
+
     if not os.path.isabs(test_plans_dir):
         raise HTTPException(status_code=400, detail=tr("test_plans_dir 必须是绝对路径", "test_plans_dir must be an absolute path"))
     
@@ -179,7 +184,11 @@ async def update_paths_config(request: dict):
         os.makedirs(test_plans_dir, exist_ok=True)
         os.makedirs(reports_dir, exist_ok=True)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=tr(f"无法创建目录: {str(e)}", f"Could not create the folder: {str(e)}")) from e
+        logger.exception("Failed to create configured directories")
+        raise HTTPException(
+            status_code=500,
+            detail=tr(f"无法创建目录 ({type(e).__name__})", f"Could not create the folder ({type(e).__name__})"),
+        ) from e
     
     save_paths_config({
         "test_plans_dir": test_plans_dir,

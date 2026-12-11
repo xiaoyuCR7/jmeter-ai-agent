@@ -23,7 +23,12 @@ os.makedirs(TEST_DATA_DIR, exist_ok=True)
 def _data_path(path: str, *, write: bool = False) -> str:
     """Resolve the real target before testing the data-directory boundary."""
     root = os.path.normcase(os.path.realpath(TEST_DATA_DIR))
-    target = os.path.realpath(path)
+    if "\x00" in path:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    try:
+        target = os.path.realpath(path)
+    except (ValueError, OSError):
+        raise HTTPException(status_code=400, detail="Invalid path") from None
     try:
         allowed = os.path.commonpath([root, os.path.normcase(target)]) == root
     except ValueError:
@@ -60,11 +65,20 @@ async def _read_bounded_upload(file: UploadFile):
 
 def _copy_upload_exclusive(spool, filepath: str):
     """Copy without overwriting a file created by a concurrent upload."""
+    created = False
     try:
         spool.seek(0)
         with open(filepath, "xb") as destination:
+            created = True
             shutil.copyfileobj(spool, destination, length=UPLOAD_CHUNK_BYTES)
     except FileExistsError:
+        raise
+    except BaseException:
+        if created:
+            try:
+                os.remove(filepath)
+            except OSError:
+                pass
         raise
 
 
@@ -90,12 +104,6 @@ async def _copy_upload_cancellable(spool, filepath: str):
                 pass
             except OSError as error:
                 logger.warning("Could not remove cancelled CSV upload %s: %s", filepath, error)
-        raise
-    except BaseException:
-        try:
-            os.remove(filepath)
-        except FileNotFoundError:
-            pass
         raise
 
 
@@ -189,7 +197,7 @@ async def list_data_files(
                         continue
 
     for search_dir in search_dirs:
-        if not os.path.exists(search_dir):
+        if not os.path.isdir(search_dir):
             continue
         pid = os.path.basename(search_dir)
         for fname in os.listdir(search_dir):

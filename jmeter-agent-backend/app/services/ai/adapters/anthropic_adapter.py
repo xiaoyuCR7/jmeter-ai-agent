@@ -36,8 +36,18 @@ class AnthropicAdapter(BaseAIAdapter):
                 blocks = [{'type': 'text', 'text': message.content}] if message.content else []
                 for call in message.tool_calls or []:
                     function = call['function']
+                    raw_args = function.get('arguments')
+                    if isinstance(raw_args, dict):
+                        parsed_input = raw_args
+                    else:
+                        try:
+                            parsed_input = json.loads(raw_args or '{}')
+                        except (TypeError, ValueError):
+                            parsed_input = {}
+                        if not isinstance(parsed_input, dict):
+                            parsed_input = {}
                     blocks.append({'type': 'tool_use', 'id': call['id'], 'name': function['name'],
-                                   'input': json.loads(function['arguments'])})
+                                   'input': parsed_input})
             if chat and chat[-1]['role'] == role:
                 chat[-1]['content'].extend(blocks)
             elif blocks:
@@ -51,7 +61,10 @@ class AnthropicAdapter(BaseAIAdapter):
             kwargs["base_url"] = api_base
         self.client = AsyncAnthropic(**kwargs)
         # Compatible endpoints of other vendors may refuse cache markers; Anthropic's own takes them.
-        host = urlparse(api_base or 'https://api.anthropic.com').hostname or ''
+        try:
+            host = urlparse(api_base or 'https://api.anthropic.com').hostname or ''
+        except ValueError:
+            host = ''
         self.prompt_caching = host == 'anthropic.com' or host.endswith('.anthropic.com')
 
     def _request(self, messages: List[AIChatMessage], **kwargs) -> dict:

@@ -1,5 +1,6 @@
 """Starting from a document: the streamed workflow and OpenAPI import."""
 import json
+import logging
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -11,6 +12,7 @@ from app.services.storage import store
 from app.services.execution_lifecycle import persist_project
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 # ===== AI Workflow =====
@@ -61,7 +63,8 @@ async def ai_workflow_stream(request: AIWorkflowRequest):
                 'requirements_draft': result['requirements_draft'],
             }
         except Exception as e:
-            err_msg = f"Workflow failed: {str(e)}" if is_en else f"工作流执行失败: {str(e)}"
+            logger.exception("AI workflow stream failed")
+            err_msg = f"Workflow failed ({type(e).__name__})" if is_en else f"工作流执行失败 ({type(e).__name__})"
             yield {'step': 'error', 'message': err_msg, 'progress': 100, 'error': True}
 
     return StreamingResponse(generate(), media_type="text/event-stream")
