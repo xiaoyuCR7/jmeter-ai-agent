@@ -26,7 +26,7 @@ describe('save before run', () => {
     const api = { saveTestPlanTree: vi.fn(), executeTest: vi.fn().mockResolvedValue({}) }
     if (saved) api.saveTestPlanTree.mockResolvedValue({})
     else api.saveTestPlanTree.mockRejectedValue(new Error('save failed'))
-    const context = { api, saving: ref(false), running: ref(false), planId: ref('plan'),
+    const context = { api, saving: ref(false), running: ref(false), planId: ref('plan'), loadedPlanId: ref('plan'),
       planName: ref('name'), treeData: ref(null), buildTreeFromEndpoints: () => ({ children: [] }),
       ElMessage: { success: vi.fn(), error: vi.fn() }, t: (key: string) => key,
       router: { push: vi.fn() } }
@@ -53,6 +53,7 @@ describe('save before run', () => {
       saving: ref(false),
       running: ref(false),
       planId: ref('plan-a'),
+      loadedPlanId: ref('plan-a'),
       planName: ref('Plan A'),
       treeData: ref(planATree),
       buildTreeFromEndpoints: () => planATree,
@@ -69,10 +70,18 @@ describe('save before run', () => {
 
     // Simulate route reload to plan B while plan A save is still in flight
     context.planId.value = 'plan-b'
+    context.loadedPlanId.value = null
     context.planLoadSeq += 1
     context.saveSeq += 1
     context.saving.value = false
+
+    // Saving is blocked while plan B is still loading (loadedPlanId !== planId)
+    await expect(handleSave()).resolves.toBe(false)
+    expect(api.saveTestPlanTree).toHaveBeenCalledTimes(1)
+
+    // Now plan B finishes loading
     context.treeData.value = planBTree
+    context.loadedPlanId.value = 'plan-b'
 
     resolveSave()
     await expect(pendingSave).resolves.toBe(false)

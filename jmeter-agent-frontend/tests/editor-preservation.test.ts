@@ -30,7 +30,7 @@ function editor(path = 'src/views/TestCaseEditor.vue') {
   const context = {
     treeData: ref(null), endpoints: ref(new Map()), threadGroupNode: ref(null),
     selectedEndpointId: ref(null), selectedEndpoint: ref(null), mainView: ref('edit'), debugTab: ref('params'),
-    planId: ref('plan'), planName: ref('Plan'), saving: ref(false), running: ref(false),
+    planId: ref('plan'), loadedPlanId: ref('plan'), planName: ref('Plan'), saving: ref(false), running: ref(false),
     threadGroupConfig: Vue.reactive({ numThreads: 1, rampTime: 1, loops: 1, duration: 0, delay: 0, scheduler: false, onSampleError: 'continue' }),
     csvDatasetConfig: { filePath: '', variableNames: '', delimiter: ',', encoding: 'UTF-8', ignoreFirstLine: false, recycle: true },
     api: { saveTestPlanTree: vi.fn().mockResolvedValue({}), executeTest: vi.fn().mockResolvedValue({}) },
@@ -50,7 +50,7 @@ function editor(path = 'src/views/TestCaseEditor.vue') {
   const names = declarations.flatMap(node => ts.isFunctionDeclaration(node) ? [node.name!.text] :
     (node as ts.VariableStatement).declarationList.declarations.map(d => (d.name as ts.Identifier).text))
   const functions = runInNewContext(`${js}\n({${names.join(',')}})`, context)
-  return { ...context, ...functions, load(tree: any) { context.treeData.value = tree; functions.parseTreeToEndpoints(tree) } }
+  return { ...context, ...functions, load(tree: any) { context.treeData.value = tree; context.loadedPlanId.value = context.planId.value; functions.parseTreeToEndpoints(tree) } }
 }
 
 function mountReal(component: any, props: Record<string, any>) {

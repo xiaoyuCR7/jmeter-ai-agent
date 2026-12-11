@@ -22,10 +22,10 @@
         />
       </div>
       <div v-if="viewMode === 'form'" class="toolbar-right">
-        <el-button @click="handleSave" :loading="saving">
+        <el-button @click="handleSave" :loading="saving" :disabled="!canSave">
           <el-icon><DocumentChecked /></el-icon> {{ t('editor.save') }}
         </el-button>
-        <el-button type="primary" @click="handleRun" :loading="running">
+        <el-button type="primary" @click="handleRun" :loading="running" :disabled="!canSave">
           <el-icon><VideoPlay /></el-icon> {{ t('editor.run') }}
         </el-button>
         <el-button @click="handleViewSource">
@@ -77,7 +77,7 @@
               </span>
             </div>
             <div class="main-view-actions">
-              <el-button size="small" @click="handleSave" :loading="saving">{{ t('editor.save') }}</el-button>
+              <el-button size="small" @click="handleSave" :loading="saving" :disabled="!canSave">{{ t('editor.save') }}</el-button>
               <el-button v-if="mainView === 'debug'" type="primary" size="small" @click="handleSend" :loading="sending">
                 {{ t('editor.send') }}
               </el-button>
@@ -316,6 +316,8 @@ const testcaseTab = ref('preScript')
 const debugResponse = ref<DebugResponse | null>(null)
 
 // Tree data (raw JMX tree)
+const loadedPlanId = ref<string | null>(null)
+const canSave = computed(() => Boolean(planId.value && loadedPlanId.value === planId.value))
 const treeData = ref<any>(null)
 const threadGroupNode = ref<any>(null)
 
@@ -483,6 +485,8 @@ async function switchView(mode: string | number | boolean) {
 watch([planId, projectId], async ([newPlanId, newProjectId], [oldPlanId, oldProjectId] = ['', '']) => {
   if (newPlanId && newPlanId !== oldPlanId) {
     await loadPlan()
+  } else if (!newPlanId) {
+    loadedPlanId.value = null
   }
   if (newProjectId && newProjectId !== oldProjectId) {
     await Promise.all([loadEnvironments(), loadProject()])
@@ -505,14 +509,19 @@ watch([selectedEndpointId, endpoints], ([newId]) => {
 // === Data Loading ===
 async function loadPlan() {
   const targetPlanId = planId.value
-  if (!targetPlanId) return
+  if (!targetPlanId) {
+    loadedPlanId.value = null
+    return
+  }
   const seq = ++planLoadSeq
+  loadedPlanId.value = null
   saveSeq += 1
   saving.value = false
   try {
     const res = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return
     treeData.value = res.data
+    loadedPlanId.value = targetPlanId
     if (res.data) {
       planName.value = res.data.testname || t('editor.defaultPlanName')
       parseTreeToEndpoints(res.data)
@@ -660,6 +669,9 @@ async function handleSend() {
 // === Save / Run ===
 async function handleSave() {
   const targetPlanId = planId.value
+  if (!targetPlanId || loadedPlanId.value !== targetPlanId) {
+    return false
+  }
   const loadSeq = planLoadSeq
   const currentSaveSeq = ++saveSeq
   saving.value = true
