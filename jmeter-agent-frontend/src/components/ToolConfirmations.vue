@@ -74,7 +74,11 @@ async function poll() {
   const pollEpoch = epoch
   try {
     const result = await api.pendingConfirmations()
-    if (!stopped && pollEpoch === epoch) pending.value = result.data
+    if (!stopped && pollEpoch === epoch) {
+      const prevId = pending.value[0]?.id
+      pending.value = result.data
+      if (pending.value[0]?.id !== prevId) error.value = ''
+    }
   } catch { /* Authentication errors are handled by the shared transport. */ }
   finally { if (!stopped) timer = setTimeout(poll, 5000) }
 }
@@ -86,11 +90,12 @@ async function decide(approved: boolean) {
   epoch++
   try {
     await api.decideConfirmation(item.id, approved)
+    if (stopped) return
     epoch++
     pending.value = pending.value.filter(request => request.id !== item.id)
   } catch {
-    error.value = '确认未生效，可能已过期。请查看任务状态。 / Decision failed or expired.'
-  } finally { busy.value = false }
+    if (!stopped) error.value = '确认未生效，可能已过期。请查看任务状态。 / Decision failed or expired.'
+  } finally { if (!stopped) busy.value = false }
 }
 onMounted(poll)
 onUnmounted(() => { stopped = true; if (timer) clearTimeout(timer) })

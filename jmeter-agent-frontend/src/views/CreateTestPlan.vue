@@ -248,7 +248,7 @@
             <p>{{ t('createPlan.apiCount', { count: generatedPlan.endpoints_count }) }}</p>
           </template>
           <template #extra>
-            <el-button type="primary" @click="executePlan">{{ t('createPlan.runNow') }}</el-button>
+            <el-button type="primary" :loading="executing" @click="executePlan">{{ t('createPlan.runNow') }}</el-button>
             <el-button @click="router.push(projectId ? `/projects/${projectId}/plans` : '/projects')">{{ t('createPlan.backToList') }}</el-button>
           </template>
         </el-result>
@@ -263,7 +263,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Plus, Delete } from '@element-plus/icons-vue'
@@ -280,6 +280,8 @@ const getTemplateDesc = (id: string) => t(`createPlan.template.${id}.desc`, '') 
 const projectId = computed(() => route.params.projectId as string)
 const activeStep = ref(0)
 const generating = ref(false)
+const executing = ref(false)
+let disposed = false
 const templates = ref<any[]>([])
 const selectedTemplate = ref<any>(null)
 const aiModels = ref<any[]>([])
@@ -424,6 +426,7 @@ const prevStep = () => {
 }
 
 const generatePlan = async () => {
+  if (generating.value) return
   generating.value = true
   try {
     const payload = {
@@ -441,34 +444,41 @@ const generatePlan = async () => {
     } else {
       res = await api.generateTestPlan(payload)
     }
+    if (disposed) return
     generatedPlan.value = res.data
     ElMessage.success(t('createPlan.message.success'))
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || t('createPlan.message.failed'))
+    if (!disposed) ElMessage.error(e.response?.data?.detail || t('createPlan.message.failed'))
   } finally {
-    generating.value = false
+    if (!disposed) generating.value = false
   }
 }
 
 const executePlan = async () => {
-  if (!generatedPlan.value) return
+  if (executing.value || !generatedPlan.value) return
+  executing.value = true
   try {
     await api.executeTest(generatedPlan.value.id, form.value.ai_model || undefined)
+    if (disposed) return
     ElMessage.success(t('createPlan.message.runStarted'))
     router.push(projectId.value ? `/executions?projectId=${projectId.value}` : '/executions')
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || t('createPlan.message.runFailed'))
+    if (!disposed) ElMessage.error(e.response?.data?.detail || t('createPlan.message.runFailed'))
+  } finally {
+    if (!disposed) executing.value = false
   }
 }
 
 onMounted(async () => {
   await loadTemplates()
+  if (disposed) return
   loadModels()
 
   // Load project data if projectId is in route params
   if (projectId.value) {
     try {
       const projectRes = await api.getProject(projectId.value)
+      if (disposed) return
       const project = projectRes.data
       if (project?.environment?.base_url) {
         form.value.base_url = project.environment.base_url
@@ -483,7 +493,7 @@ onMounted(async () => {
       selectTemplate(template)
     }
   }
-  await applyRequirementLoadProfile()
+  if (!disposed) await applyRequirementLoadProfile()
 })
 
 // The project's documented load model drives the plan, so tests measure what the requirements specify.
@@ -500,7 +510,7 @@ async function applyRequirementLoadProfile() {
   if (!targetProjectId) return
   try {
     const profile = (await api.getRequirements(targetProjectId)).data?.load_profile
-    if (seq !== requirementProfileSeq || (projectId.value || '') !== targetProjectId) return
+    if (disposed || seq !== requirementProfileSeq || (projectId.value || '') !== targetProjectId) return
     if (!profile) return
     const config = form.value.test_config as any
     const overrides: Record<string, number> = {}
@@ -524,6 +534,11 @@ watch(projectId, (nextProjectId, prevProjectId) => {
   if (nextProjectId !== prevProjectId) {
     applyRequirementLoadProfile()
   }
+})
+
+onUnmounted(() => {
+  disposed = true
+  requirementProfileSeq++
 })
 </script>
 

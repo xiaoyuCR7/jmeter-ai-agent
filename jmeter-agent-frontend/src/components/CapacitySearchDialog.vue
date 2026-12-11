@@ -225,6 +225,8 @@ async function cancel() {
       stopPolling()
     }
     current.value = data
+    const idx = history.value.findIndex(item => item.id === data.id)
+    if (idx !== -1) history.value[idx] = data
   } catch (e: any) {
     if (disposed || seq !== requestSeq) return
     ElMessage.error(e.response?.data?.detail || L('取消失败', 'Could not cancel'))
