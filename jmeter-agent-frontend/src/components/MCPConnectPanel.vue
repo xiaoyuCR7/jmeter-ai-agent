@@ -97,6 +97,8 @@ const showToken = ref(false)
 const copied = ref('')
 const toolQuery = ref('')
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
+let statusSeq = 0
 
 const mcpUrl = computed(() => `${location.origin}/api/v1/mcp`)
 const accessToken = ref('')
@@ -132,15 +134,22 @@ const toolGroups = computed(() => {
   ].filter(group => group.tools.length)
 })
 
-async function loadStatus() {
+async function loadStatus(): Promise<boolean> {
+  const seq = ++statusSeq
   try {
-    accessToken.value = (await api.instance.get('/session/token')).data.token
+    const tokenRes = await api.instance.get('/session/token')
+    if (disposed || seq !== statusSeq) return false
+    accessToken.value = tokenRes.data.token
     const res = await api.instance.get('/mcp/status')
+    if (disposed || seq !== statusSeq) return false
     status.value = res.data
     serverState.value = 'online'
+    return true
   } catch {
+    if (disposed || seq !== statusSeq) return false
     status.value = null
     serverState.value = 'offline'
+    return false
   }
 }
 
@@ -168,11 +177,12 @@ const shown = (text: string) => showToken.value || !accessToken.value ? text : t
 async function copy(key: string, text: string) {
   try {
     await navigator.clipboard.writeText(text)
+    if (disposed) return
     copied.value = key
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copied.value = '' }, 1800)
   } catch {
-    ElMessage.warning(t('mcpConnect.message.copyFailed'))
+    if (!disposed) ElMessage.warning(t('mcpConnect.message.copyFailed'))
   }
 }
 
@@ -183,12 +193,17 @@ async function testConnection() {
       jsonrpc: '2.0', id: 'init', method: 'initialize',
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'web-ui', version: '1.0' } },
     })
+    if (disposed) return
     if (init.data.error) throw new Error(init.data.error.message)
     const ping = await api.instance.post('/mcp', { jsonrpc: '2.0', id: 'probe', method: 'ping' })
+    if (disposed) return
     if (ping.data.error) throw new Error(ping.data.error.message)
-    await loadStatus()
+    const ok = await loadStatus()
+    if (disposed) return
+    if (!ok) throw new Error('')
     ElMessage.success(t('mcpConnect.message.connectionSuccess', init.data.result.serverInfo))
   } catch (error) {
+    if (disposed) return
     serverState.value = 'offline'
     ElMessage.error(t('mcpConnect.message.connectionFailed', { message: error instanceof Error ? error.message : '' }))
   } finally {
@@ -197,7 +212,7 @@ async function testConnection() {
 }
 
 onMounted(loadStatus)
-onUnmounted(() => clearTimeout(copiedTimer))
+onUnmounted(() => { disposed = true; statusSeq++; clearTimeout(copiedTimer) })
 </script>
 
 <style scoped lang="scss">

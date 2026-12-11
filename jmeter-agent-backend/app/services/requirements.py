@@ -5,6 +5,7 @@ plus the intended load profile. Each item keeps the exact document clause it
 came from, so a verdict can always be traced back to the source text.
 """
 import json
+import math
 import logging
 import re
 import xml.etree.ElementTree as ET
@@ -67,6 +68,13 @@ class RequirementItem(BaseModel):
     @classmethod
     def _strip(cls, value):
         return value.strip() or None if isinstance(value, str) else value
+
+    @field_validator('value')
+    @classmethod
+    def _finite_value(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError('Requirement value must be a finite number')
+        return value
 
 
 class LoadProfile(BaseModel):
@@ -208,7 +216,10 @@ async def extract_requirements(document: str, adapter, source_name: str = '',
     ], temperature=0, json_mode=True)
     data = _json_object(response if isinstance(response, str) else str(response))
     items = []
-    for index, raw in enumerate(data.get('items') or [], start=1):
+    raw_items = data.get('items')
+    if not isinstance(raw_items, list):
+        raw_items = []
+    for index, raw in enumerate(raw_items, start=1):
         try:
             raw = {**raw, 'id': str(raw.get('id') or f'R{index}')}
             if raw.get('scope') not in ('transaction', 'each'):
@@ -522,7 +533,7 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
             per_minute = float(raw_per_minute)
         except ValueError:
             continue
-        if per_minute <= 0:
+        if not math.isfinite(per_minute) or per_minute <= 0:
             continue
         mode = next((p.text for p in timer if p.get('name') == 'calcMode'), None) or '0'
         # Mode 0 paces each thread on its own; the others share the rate among the active threads.
@@ -535,7 +546,7 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
             cap = float(values.get('throughput', 0)) / max(float(values.get('throughputPeriod', 3600)), 1)
         except ValueError:
             continue
-        if cap > 0:
+        if math.isfinite(cap) and cap > 0:
             caps.append(cap)
     return min(caps) if caps else None
 

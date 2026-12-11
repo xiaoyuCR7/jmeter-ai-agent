@@ -217,7 +217,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, computed } from 'vue'
+import { ref, reactive, watch, computed, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -344,6 +344,11 @@ function removeEnvHeader(env: EnvData, index: number) {
   applyEnvHeaders(env)
 }
 
+let disposed = false
+let projectSeq = 0
+let envSeq = 0
+onUnmounted(() => { disposed = true; projectSeq++; envSeq++ })
+
 // Load data
 async function loadSettings() {
   projectForm.name = ''
@@ -357,21 +362,24 @@ watch(projectId, loadSettings, { immediate: true })
 
 async function loadProject() {
   const id = projectId.value
+  const seq = ++projectSeq
   try {
     const res = await api.getProject(id)
-    if (id !== projectId.value) return
+    if (disposed || seq !== projectSeq || id !== projectId.value) return
     projectForm.name = res.data.name || ''
     projectForm.description = res.data.description || ''
   } catch (e: any) {
+    if (disposed || seq !== projectSeq || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.loadFailed'))
   }
 }
 
 async function loadEnvironments() {
   const id = projectId.value
+  const seq = ++envSeq
   try {
     const res = await api.getProjectEnvironments(id)
-    if (id !== projectId.value) return
+    if (disposed || seq !== envSeq || id !== projectId.value) return
     if (res.data?.environments) {
       environments.value = res.data.environments.map((e: any) => ({
         ...e,
@@ -387,21 +395,24 @@ async function loadEnvironments() {
     }
     activeEnvId.value = res.data?.active_id || null
   } catch {
-    if (id === projectId.value) environments.value = []
+    if (!disposed && seq === envSeq && id === projectId.value) environments.value = []
   }
 }
 
 // Actions
 async function saveProjectInfo() {
+  const id = projectId.value
   savingInfo.value = true
   try {
-    await api.updateProject(projectId.value, {
+    await api.updateProject(id, {
       name: projectForm.name,
       description: projectForm.description || null,
     })
+    if (disposed || id !== projectId.value) return
     ElMessage.success(t('projectSettings.message.saveSuccess'))
     emit('updated')
   } catch (e: any) {
+    if (disposed || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.saveFailed') + ': ' + (e.response?.data?.detail || e.message))
   } finally {
     savingInfo.value = false
@@ -417,11 +428,14 @@ async function deleteProject() {
       { type: 'warning', confirmButtonText: t('projectSettings.delete'), cancelButtonText: t('projectSettings.cancel') }
     )
   } catch { return }
+  if (disposed || id !== projectId.value) return
   try {
     await api.deleteProject(id)
+    if (disposed || id !== projectId.value) return
     ElMessage.success(t('testPlans.message.projectDeleted'))
     emit('deleted')
   } catch (e: any) {
+    if (disposed || id !== projectId.value) return
     ElMessage.error(e.response?.data?.detail || t('projectSettings.message.deleteFailed'))
   }
 }
@@ -448,28 +462,32 @@ async function submitEnvDialog() {
     return
   }
 
+  const id = projectId.value
   savingEnv.value = true
   try {
     if (editingEnvId.value) {
-      await api.updateEnvironment(projectId.value, editingEnvId.value, {
+      await api.updateEnvironment(id, editingEnvId.value, {
         name: envDialogForm.name,
         base_url: envDialogForm.base_url,
         kind: envDialogForm.kind,
       })
+      if (disposed || id !== projectId.value) return
       ElMessage.success(t('projectSettings.message.envUpdated'))
     } else {
-      await api.createEnvironment(projectId.value, {
+      await api.createEnvironment(id, {
         name: envDialogForm.name,
         base_url: envDialogForm.base_url,
         kind: envDialogForm.kind,
         variables: {},
         headers: {},
       })
+      if (disposed || id !== projectId.value) return
       ElMessage.success(t('projectSettings.message.envCreated'))
     }
     envDialogVisible.value = false
     await loadEnvironments()
   } catch (e: any) {
+    if (disposed || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.operationFailed') + ': ' + (e.response?.data?.detail || e.message))
   } finally {
     savingEnv.value = false
@@ -496,7 +514,11 @@ function updateEnv(env: EnvData) {
     try {
       await api.updateEnvironment(id, env.id, payload)
     } catch (e: any) {
-      ElMessage.error(t('projectSettings.message.saveFailed') + ': ' + (e.response?.data?.detail || e.message))
+      if (!disposed && id === projectId.value) {
+        ElMessage.error(t('projectSettings.message.saveFailed') + ': ' + (e.response?.data?.detail || e.message))
+      }
+    } finally {
+      if (envSaves.get(env.id) === save) envSaves.delete(env.id)
     }
   })
   envSaves.set(env.id, save)
@@ -504,18 +526,22 @@ function updateEnv(env: EnvData) {
 }
 
 async function setActive(envId: string) {
+  const id = projectId.value
   try {
-    await api.setActiveEnvironment(projectId.value, envId)
+    await api.setActiveEnvironment(id, envId)
+    if (disposed || id !== projectId.value) return
     activeEnvId.value = envId
     ElMessage.success(t('projectSettings.message.envSwitched'))
   } catch (e: any) {
+    if (disposed || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.switchFailed'))
   }
 }
 
 async function duplicateEnv(env: EnvData) {
+  const id = projectId.value
   try {
-    await api.createEnvironment(projectId.value, {
+    await api.createEnvironment(id, {
       name: env.name + t('projectSettings.env.copySuffix'),
       base_url: env.base_url,
       variables: env.variables,
@@ -526,9 +552,11 @@ async function duplicateEnv(env: EnvData) {
       prometheus_url: env.prometheus_url,
       copy_from: env.id,
     })
+    if (disposed || id !== projectId.value) return
     ElMessage.success(t('projectSettings.message.envCopied'))
     await loadEnvironments()
   } catch (e: any) {
+    if (disposed || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.copyFailed'))
   }
 }
@@ -545,12 +573,13 @@ async function deleteEnv(env: EnvData) {
       t('projectSettings.confirmDelete'),
       { type: 'warning', confirmButtonText: t('projectSettings.delete'), cancelButtonText: t('projectSettings.cancel') }
     )
-    if (id !== projectId.value) return
+    if (disposed || id !== projectId.value) return
     await api.deleteEnvironment(id, env.id)
+    if (disposed || id !== projectId.value) return
     ElMessage.success(t('projectSettings.message.envDeleted'))
     await loadEnvironments()
   } catch (e: any) {
-    if (e !== 'cancel') {
+    if (e !== 'cancel' && e !== 'close' && !disposed && id === projectId.value) {
       ElMessage.error(t('projectSettings.message.deleteFailed'))
     }
   }

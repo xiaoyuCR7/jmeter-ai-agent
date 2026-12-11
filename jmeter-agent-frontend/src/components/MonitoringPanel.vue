@@ -72,7 +72,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { api, type MetricQuery, type MonitoringConfig, type MonitoringTestResult } from '@/api'
@@ -81,7 +81,7 @@ import { useI18n } from '@/composables/useI18n'
 const props = defineProps<{ projectId: string }>()
 const { L } = useI18n()
 
-const presetLabels = { node: L('主机 (node_exporter)', 'Host (node_exporter)'), jvm: 'JVM / HikariCP', mysql: 'MySQL' }
+const presetLabels = computed(() => ({ node: L('主机 (node_exporter)', 'Host (node_exporter)'), jvm: 'JVM / HikariCP', mysql: 'MySQL' }))
 const presets = ref<Record<string, MetricQuery[]>>({})
 const empty = (): MonitoringConfig => ({ prometheus_url: '', queries: [] })
 const draft = ref<MonitoringConfig>(empty())
@@ -97,22 +97,29 @@ const probe = ref<MonitoringTestResult | null>(null)
 const testResults = computed(() => probe.value?.queries || [])
 const probeIssues = computed(() => testResults.value.filter(r => r.error || !r.series).length)
 
+let disposed = false
+let loadSeq = 0
+let testSeq = 0
+onUnmounted(() => { disposed = true; loadSeq++; testSeq++ })
+
 async function load() {
   const id = props.projectId
+  const seq = ++loadSeq
   try {
     const res = await api.getMonitoring(id)
-    if (id !== props.projectId) return
+    if (disposed || seq !== loadSeq || id !== props.projectId) return
     draft.value = res.data ? { ...empty(), ...res.data } : empty()
     hasSaved.value = !!res.data
     savedJson.value = JSON.stringify(draft.value)
     probe.value = null
   } catch {
+    if (disposed || seq !== loadSeq || id !== props.projectId) return
     ElMessage.error(L('读取监控配置失败', 'Failed to load monitoring settings'))
   }
 }
 
 watch(() => props.projectId, load, { immediate: true })
-api.getMonitoringPresets().then(res => { presets.value = res.data }).catch(() => {})
+api.getMonitoringPresets().then(res => { if (!disposed) presets.value = res.data }).catch(() => {})
 
 function addPreset(key: string) {
   const existing = new Set(draft.value.queries.map(q => q.promql))
@@ -121,21 +128,19 @@ function addPreset(key: string) {
   probe.value = null
 }
 
-let testSeq = 0
-
 async function test() {
   const id = props.projectId
   const seq = ++testSeq
   testing.value = true
   try {
     const res = await api.testMonitoring(id, draft.value)
-    if (seq !== testSeq || id !== props.projectId) return
+    if (disposed || seq !== testSeq || id !== props.projectId) return
     probe.value = res.data
   } catch (e: any) {
-    if (seq !== testSeq || id !== props.projectId) return
+    if (disposed || seq !== testSeq || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('测试失败', 'Test failed'))
   } finally {
-    if (seq === testSeq) testing.value = false
+    if (!disposed && seq === testSeq) testing.value = false
   }
 }
 
@@ -144,12 +149,13 @@ async function save() {
   saving.value = true
   try {
     const res = await api.saveMonitoring(id, draft.value)
-    if (id !== props.projectId) return
+    if (disposed || id !== props.projectId) return
     draft.value = { ...empty(), ...res.data }
     savedJson.value = JSON.stringify(draft.value)
     hasSaved.value = true
     ElMessage.success(L('已保存，之后的报告会附带服务端指标', 'Saved. Reports will now include server metrics.'))
   } catch (e: any) {
+    if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
   } finally {
     saving.value = false
@@ -162,12 +168,13 @@ async function remove() {
     await ElMessageBox.confirm(L('停用后报告将不再采集服务端指标，确定吗？', 'Reports will stop collecting server metrics. Continue?'),
       L('停用监控', 'Disable monitoring'), { type: 'warning' })
   } catch { return }
-  if (id !== props.projectId) return
+  if (disposed || id !== props.projectId) return
   try {
     await api.deleteMonitoring(id)
-    if (id !== props.projectId) return
+    if (disposed || id !== props.projectId) return
     await load()
   } catch (e: any) {
+    if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
   }
 }

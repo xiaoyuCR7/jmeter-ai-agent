@@ -19,18 +19,22 @@ class AIAdapterFactory:
     _retired: set[BaseAIAdapter] = set()
 
     @classmethod
-    async def invalidate(cls, model_type: Optional[str] = None):
+    async def invalidate(cls, model_type: Optional[str] = None, *extra_model_types: str):
         """Drop cached adapter(s) so the next create() rebuilds from disk config.
 
         Call this after model configs are added, updated, or deleted.
         Pass None to clear the entire cache.
         """
-        if model_type is None:
+        if model_type is None and not extra_model_types:
             retired = list(cls._adapters.values())
             cls._adapters.clear()
         else:
-            adapter = cls._adapters.pop(model_type, None)
-            retired = [adapter] if adapter is not None else []
+            keys = [k for k in (model_type, *extra_model_types) if k is not None]
+            retired = []
+            for key in keys:
+                adapter = cls._adapters.pop(key, None)
+                if adapter is not None:
+                    retired.append(adapter)
         cls._retired.update(retired)
         for adapter in retired:
             await adapter.retire()
