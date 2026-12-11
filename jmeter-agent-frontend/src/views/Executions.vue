@@ -94,7 +94,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { MoreFilled, Refresh } from '@element-plus/icons-vue'
@@ -127,6 +127,7 @@ const logContent = ref('')
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let loadSeq = 0
+let logSeq = 0
 
 // The server filters and pages: the list used to hold only the newest 50 runs, with no way to the rest.
 async function load() {
@@ -172,6 +173,14 @@ function syncQuery() {
   firstPage()
 }
 
+watch(() => route.query.projectId, (next) => {
+  const nextId = typeof next === 'string' ? next : ''
+  if (nextId !== projectId.value) {
+    projectId.value = nextId
+    firstPage()
+  }
+})
+
 const openReport = (id: string) => router.push(`/executions/${id}`)
 
 async function cancel(id: string) {
@@ -186,10 +195,13 @@ async function cancel(id: string) {
 
 async function command(cmd: string, row: any) {
   if (cmd === 'log') {
+    const seq = ++logSeq
     try {
       const res = await api.getLog(row.id, 200)
+      if (disposed || seq !== logSeq) return
       logContent.value = res.data.log || L('暂无日志', 'No log yet')
     } catch {
+      if (disposed || seq !== logSeq) return
       logContent.value = L('读取日志失败', 'Failed to read the log')
     }
     logVisible.value = true
@@ -218,6 +230,7 @@ onMounted(async () => {
 onUnmounted(() => {
   disposed = true
   loadSeq += 1
+  logSeq += 1
   if (pollTimer !== undefined) clearTimeout(pollTimer)
 })
 </script>

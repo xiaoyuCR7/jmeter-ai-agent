@@ -305,8 +305,12 @@ const form = ref({
 })
 
 const loadTemplates = async () => {
-  const res = await api.getTemplates()
-  templates.value = res.data
+  try {
+    const res = await api.getTemplates()
+    templates.value = res.data || []
+  } catch {
+    templates.value = []
+  }
 }
 
 const loadModels = async () => {
@@ -320,7 +324,7 @@ const loadModels = async () => {
 
 const selectTemplate = (template: any) => {
   selectedTemplate.value = template
-  form.value.test_config = { ...template.default_config }
+  form.value.test_config = { ...template.default_config, ...requirementProfileOverrides }
 }
 
 const addEndpoint = () => {
@@ -483,12 +487,14 @@ onMounted(async () => {
 
 // The project's documented load model drives the plan, so tests measure what the requirements specify.
 const profileApplied = ref(false)
+let requirementProfileOverrides: Record<string, number> = {}
 async function applyRequirementLoadProfile() {
   if (!projectId.value) return
   try {
     const profile = (await api.getRequirements(projectId.value)).data?.load_profile
     if (!profile) return
     const config = form.value.test_config as any
+    const overrides: Record<string, number> = {}
     const mapping: [keyof typeof profile, string][] = [
       ['concurrency', 'concurrent_users'], ['ramp_up_seconds', 'ramp_up_seconds'],
       ['duration_seconds', 'duration_seconds'], ['target_tps', 'target_rps'],
@@ -496,9 +502,11 @@ async function applyRequirementLoadProfile() {
     for (const [from, to] of mapping) {
       if (typeof profile[from] === 'number') {
         config[to] = profile[from]
+        overrides[to] = profile[from]
         profileApplied.value = true
       }
     }
+    requirementProfileOverrides = overrides
   } catch { /* requirements are optional */ }
 }
 </script>
