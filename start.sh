@@ -44,26 +44,97 @@ if port_in_use "$FRONTEND_PORT"; then
     exit 1
 fi
 
+# Kernel start time of a live PID. A recycled PID has a different start time,
+# so cleanup can refuse to signal a process this invocation did not start.
+process_identity() {
+    local pid="$1"
+    case "$pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ -r "/proc/$pid/stat" ]; then
+        # comm is wrapped in parentheses and may contain spaces or ')'.
+        # starttime is the 20th field after the closing parenthesis (field 22).
+        awk -F')' 'NF>1 { n=split($NF, f, " "); if (n >= 20 && f[20] ~ /^[0-9]+$/) print f[20] }' "/proc/$pid/stat" 2>/dev/null || true
+        return 0
+    fi
+    ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+parent_of() {
+    local pid="$1"
+    case "$pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ -r "/proc/$pid/stat" ]; then
+        awk -F')' 'NF>1 { n=split($NF, f, " "); if (n >= 2 && f[2] ~ /^[0-9]+$/) print f[2] }' "/proc/$pid/stat" 2>/dev/null || true
+        return 0
+    fi
+    ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]'
+}
+
+capture_process_identity() {
+    local pid="$1" identity="" attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        identity="$(process_identity "$pid")"
+        if [ -n "$identity" ]; then
+            printf '%s' "$identity"
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.02
+    done
+}
+
+# expected is the identity captured when this pid was spawned. Children are
+# signaled only while they still belong to that same process.
 kill_tree() {
     local pid="$1"
-    local children child
-    [ -n "$pid" ] || return 0
+    local expected="$2"
+    local children child child_identity current
+    case "$pid" in
+        ''|*[!0-9]*|0|1) return 0 ;;
+    esac
+    [ -n "$expected" ] || return 0
+    current="$(process_identity "$pid")"
+    [ -n "$current" ] && [ "$current" = "$expected" ] || return 0
     children="$(pgrep -P "$pid" 2>/dev/null || true)"
     for child in $children; do
-        kill_tree "$child"
+        case "$child" in
+            ''|*[!0-9]*|0|1) continue ;;
+        esac
+        [ "$(parent_of "$child")" = "$pid" ] || continue
+        child_identity="$(process_identity "$child")"
+        [ -n "$child_identity" ] || continue
+        [ "$(parent_of "$child")" = "$pid" ] || continue
+        kill_tree "$child" "$child_identity"
     done
+    current="$(process_identity "$pid")"
+    [ -n "$current" ] && [ "$current" = "$expected" ] || return 0
     kill "$pid" 2>/dev/null || true
 }
 
 cleanup() {
     if [ -n "$FRONTEND_PID" ]; then
-        kill_tree "$FRONTEND_PID"
+        if [ -n "$FRONTEND_IDENTITY" ]; then
+            kill_tree "$FRONTEND_PID" "$FRONTEND_IDENTITY"
+        else
+            # Spawn records the pid before its identity. Inherited pids were cleared
+            # before the trap, so an empty identity still belongs to this invocation.
+            kill "$FRONTEND_PID" 2>/dev/null || true
+        fi
     fi
     if [ -n "$BACKEND_PID" ]; then
         # Signal backend directly so it can record CANCELLED and clean up its own JMeter process groups.
-        kill "$BACKEND_PID" 2>/dev/null || true
+        if [ -z "$BACKEND_IDENTITY" ] || [ "$(process_identity "$BACKEND_PID")" = "$BACKEND_IDENTITY" ]; then
+            kill "$BACKEND_PID" 2>/dev/null || true
+        fi
     fi
 }
+# Drop PIDs inherited from the environment before any failure path or signal can run cleanup.
+FRONTEND_PID=
+FRONTEND_IDENTITY=
+BACKEND_PID=
+BACKEND_IDENTITY=
 trap 'echo ""; echo "Stopping services."; cleanup; exit 130' INT TERM
 
 echo "[1/2] Starting backend service on port $PORT..."
@@ -81,6 +152,7 @@ if [ -z "$ACCESS_URL" ]; then
 fi
 python3 -m app.main &
 BACKEND_PID=$!
+BACKEND_IDENTITY="$(capture_process_identity "$BACKEND_PID")"
 
 echo "[2/2] Starting frontend dev server on 127.0.0.1:$FRONTEND_PORT..."
 cd "$SCRIPT_DIR/jmeter-agent-frontend" || { cleanup; exit 1; }
@@ -92,6 +164,7 @@ if [ ! -d node_modules ]; then
 fi
 npm run dev -- --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort &
 FRONTEND_PID=$!
+FRONTEND_IDENTITY="$(capture_process_identity "$FRONTEND_PID")"
 
 listening() {
     python3 - "$1" "$2" "$3" <<'PY'

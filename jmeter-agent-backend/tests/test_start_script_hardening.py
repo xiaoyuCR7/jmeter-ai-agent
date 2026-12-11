@@ -2,6 +2,7 @@
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -19,15 +20,22 @@ def test_start_sh_syntax_is_valid():
     assert res.returncode == 0, res.stderr
 
 
+def _shell_cleanup_helpers(text: str) -> str:
+    start = text.index("process_identity()")
+    end = text.index("\ncleanup()")
+    assert start < end, "process_identity() must be defined before cleanup()"
+    helpers = text[start:end]
+    assert "kill_tree()" in helpers
+    assert "parent_of()" in helpers
+    return helpers
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="start.sh is POSIX; Windows starts from start.bat")
 def test_start_sh_kill_tree_terminates_grandchild_processes():
-    text = START_SH.read_text(encoding="utf-8")
-    match = re.search(r"(kill_tree\(\)\s*\{.*?\n\})", text, re.S)
-    assert match is not None, "kill_tree helper not found in start.sh"
-    kill_tree_fn = match.group(1)
+    helpers = _shell_cleanup_helpers(START_SH.read_text(encoding="utf-8"))
 
-    script = f"""
-{kill_tree_fn}
+    script = """
+___HELPERS___
 bash -c 'bash -c "sleep 60; true" & wait' &
 PARENT_PID=$!
 for _ in $(seq 1 30); do
@@ -40,27 +48,56 @@ for _ in $(seq 1 30); do
     fi
     sleep 0.1
 done
+echo "PARENT_PID=$PARENT_PID"
 echo "GRAND_PID=$GRAND_PID"
-kill_tree "$PARENT_PID"
+IDENTITY="$(process_identity "$PARENT_PID")"
+if [ -n "$IDENTITY" ]; then
+    echo IDENTITY_SET=yes
+else
+    echo IDENTITY_SET=no
+fi
+kill_tree "$PARENT_PID" "not-the-spawned-process"
+if kill -0 "$PARENT_PID" 2>/dev/null && kill -0 "$GRAND_PID" 2>/dev/null; then
+    echo AFTER_STALE=alive
+else
+    echo AFTER_STALE=dead
+fi
+kill_tree "$PARENT_PID" "$IDENTITY"
 wait "$PARENT_PID" 2>/dev/null || true
-"""
+""".replace("___HELPERS___", helpers)
     res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
-    assert res.returncode == 0, res.stderr
-    m = re.search(r"GRAND_PID=(\d+)", res.stdout)
-    assert m is not None, f"Failed to spawn grandchild process: {res.stdout}"
-    grand_pid = int(m.group(1))
+    parent_pid = None
+    grand_pid = None
+    try:
+        assert res.returncode == 0, res.stderr
+        assert "IDENTITY_SET=yes" in res.stdout, res.stdout
+        assert "AFTER_STALE=alive" in res.stdout, res.stdout
+        parent_match = re.search(r"PARENT_PID=(\d+)", res.stdout)
+        grand_match = re.search(r"GRAND_PID=(\d+)", res.stdout)
+        assert parent_match is not None, f"Failed to spawn parent process: {res.stdout}"
+        assert grand_match is not None, f"Failed to spawn grandchild process: {res.stdout}"
+        parent_pid = int(parent_match.group(1))
+        grand_pid = int(grand_match.group(1))
 
-    # Give the OS a brief moment to reap the terminated grandchild
-    deadline = time.monotonic() + 2.0
-    alive = True
-    while time.monotonic() < deadline:
-        try:
-            os.kill(grand_pid, 0)
-            time.sleep(0.05)
-        except ProcessLookupError:
-            alive = False
-            break
-    assert not alive, f"Grandchild process {grand_pid} survived kill_tree"
+        # Give the OS a brief moment to reap the terminated grandchild
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grand_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        assert not alive, f"Grandchild process {grand_pid} survived kill_tree"
+    finally:
+        for pid in (grand_pid, parent_pid):
+            if pid is None:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_start_sh_preserves_access_url_python_failure_and_cleans_up_on_cd_error():
@@ -77,6 +114,15 @@ def test_start_sh_preserves_access_url_python_failure_and_cleans_up_on_cd_error(
     cleanup_match = re.search(r"cleanup\(\)\s*\{(.*?)\n\}", text, re.S)
     assert cleanup_match is not None, "cleanup helper not found in start.sh"
     cleanup_body = cleanup_match.group(1)
-    assert 'kill_tree "$FRONTEND_PID"' in cleanup_body
+    assert 'kill_tree "$FRONTEND_PID" "$FRONTEND_IDENTITY"' in cleanup_body
+    assert 'kill "$FRONTEND_PID" 2>/dev/null || true' in cleanup_body
     assert 'kill "$BACKEND_PID" 2>/dev/null || true' in cleanup_body
     assert 'kill_tree "$BACKEND_PID"' not in cleanup_body
+    assert '"$BACKEND_IDENTITY"' in cleanup_body
+    trap_at = text.index("trap '")
+    preamble = text[:trap_at]
+    for assignment in ("FRONTEND_PID=", "FRONTEND_IDENTITY=", "BACKEND_PID=", "BACKEND_IDENTITY="):
+        assert re.search(rf"(?m)^{re.escape(assignment)}$", preamble), assignment
+    assert 'BACKEND_PID=$!\nBACKEND_IDENTITY="$(capture_process_identity "$BACKEND_PID")"' in text
+    assert 'FRONTEND_PID=$!\nFRONTEND_IDENTITY="$(capture_process_identity "$FRONTEND_PID")"' in text
+    assert text.index('cd "$SCRIPT_DIR/jmeter-agent-frontend" || { cleanup; exit 1; }') < text.index("FRONTEND_PID=$!")
