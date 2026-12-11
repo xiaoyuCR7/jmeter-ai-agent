@@ -158,6 +158,9 @@ async def update_paths_config(request: dict):
     ):
         raise HTTPException(status_code=400, detail=tr("test_plans_dir 和 reports_dir 都是必填项", "Both test_plans_dir and reports_dir are required"))
     
+    test_plans_dir = test_plans_dir.strip()
+    reports_dir = reports_dir.strip()
+
     if "\x00" in test_plans_dir or "\x00" in reports_dir:
         raise HTTPException(status_code=400, detail=tr("路径包含非法字符", "Path contains invalid characters"))
 
@@ -167,8 +170,8 @@ async def update_paths_config(request: dict):
     if not os.path.isabs(reports_dir):
         raise HTTPException(status_code=400, detail=tr("reports_dir 必须是绝对路径", "reports_dir must be an absolute path"))
     try:
-        real_plans = os.path.realpath(test_plans_dir)
-        real_reports = os.path.realpath(reports_dir)
+        real_plans = os.path.normcase(os.path.realpath(test_plans_dir))
+        real_reports = os.path.normcase(os.path.realpath(reports_dir))
         if os.path.commonpath([real_plans, real_reports]) in (real_plans, real_reports):
             raise HTTPException(
                 status_code=400,

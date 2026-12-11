@@ -524,13 +524,22 @@ class ConfirmationManager:
         if not ticket_id or not ticket_id.strip():
             return None
         from app.models.db import ApprovalTicketRow, get_session_factory
+        clean_id = ticket_id.strip()
         now = _utc_now_naive()
         async with get_session_factory()() as session:
-            row = await session.get(ApprovalTicketRow, ticket_id.strip())
+            row = await session.get(ApprovalTicketRow, clean_id)
             if row is None:
                 return None
             if row.status in ("pending", "approved") and row.expires_at <= now:
-                row.status = "expired"
+                await session.execute(
+                    update(ApprovalTicketRow)
+                    .where(
+                        ApprovalTicketRow.ticket_id == clean_id,
+                        ApprovalTicketRow.status.in_(("pending", "approved")),
+                        ApprovalTicketRow.expires_at <= now,
+                    )
+                    .values(status="expired")
+                )
                 await session.commit()
                 await session.refresh(row)
             return _serialize_ticket(row)

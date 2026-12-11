@@ -173,14 +173,33 @@ class LessonStore:
         return lesson.id
 
     def update(self, lesson_id: str, **fields) -> Optional[Lesson]:
-        lesson = self.get(lesson_id)
-        if lesson is None:
-            return None
-        for key, value in fields.items():
-            if key not in ('id', 'created_at', 'source_execution_id', 'source_plan_id') and hasattr(lesson, key):
-                setattr(lesson, key, value)
-        lesson.updated_at = datetime.now().isoformat()
         with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
+            if row is None:
+                return None
+            lesson = _lesson(row)
+            for key, value in fields.items():
+                if key not in ('id', 'created_at', 'source_execution_id', 'source_plan_id') and hasattr(lesson, key):
+                    setattr(lesson, key, value)
+            lesson.updated_at = datetime.now().isoformat()
+            cursor = db.execute(f"UPDATE lessons SET {', '.join(f'{c} = ?' for c in _COLUMNS[1:])} WHERE id = ?",
+                                (*_row(lesson)[1:], lesson.id))
+            if cursor.rowcount != 1:
+                return None
+            self._fts_upsert(db, lesson)
+        return lesson
+
+    def cite_one(self, lesson_id: str, now: str) -> Optional[Lesson]:
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
+            if row is None:
+                return None
+            lesson = _lesson(row)
+            cited_count = int(lesson.metadata.get('cited_count', 0) or 0) + 1
+            lesson.metadata = {**lesson.metadata, 'cited_count': cited_count, 'last_cited_at': now}
+            lesson.updated_at = now
             cursor = db.execute(f"UPDATE lessons SET {', '.join(f'{c} = ?' for c in _COLUMNS[1:])} WHERE id = ?",
                                 (*_row(lesson)[1:], lesson.id))
             if cursor.rowcount != 1:
@@ -253,6 +272,9 @@ class LessonStore:
                         # SQLite bm25() is lower (more negative) for better matches; convert to positive score.
                         for lid, raw_bm25 in rows:
                             val = float(raw_bm25) if raw_bm25 is not None else 0.0
+                            if not math.isfinite(val):
+                                val = 0.0
+                            val = max(-50.0, min(50.0, val))
                             scores[lid] = max(0.2, 2.0 / (1.0 + math.exp(val)))
                     except sqlite3.OperationalError:
                         pass
@@ -402,7 +424,15 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
     doc = Lesson(id=doc_id, doc_type=kind, module=project_id, title=title, content=content,
                  keywords=labels, source_execution_id=source_execution_id, source_plan_id=source_plan_id,
                  metadata={'status': 'active', 'cited_count': 0, 'created_by': 'user', 'reviewed_at': now})
-    lesson_store.add(doc)
+    try:
+        lesson_store.add(doc)
+    except sqlite3.IntegrityError:
+        existing = lesson_store.get(doc_id)
+        if existing is None:
+            raise
+        metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
+        metadata.pop('retired_reason', None)
+        return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
     return lesson_store.get(doc_id)
 
 
@@ -471,9 +501,8 @@ def cite(docs: list[Lesson]) -> None:
     """Count each time a lesson is actually referenced in a completed report or marked useful."""
     now = datetime.now().isoformat()
     for doc in docs:
-        metadata = {**doc.metadata, 'cited_count': doc.metadata.get('cited_count', 0) + 1, 'last_cited_at': now}
         try:
-            lesson_store.update(doc.id, metadata=metadata)
+            lesson_store.cite_one(doc.id, now)
         except Exception as error:
             logger.warning('Could not count a citation of %s: %s', doc.id, error)
 
