@@ -326,7 +326,10 @@ def list_searches(plan_id: str) -> list[CapacitySearch]:
     found = []
     for name in names:
         if name.endswith('.json'):
-            search = load_search(name[:-5])
+            try:
+                search = load_search(name[:-5])
+            except ValueError:
+                continue
             if search is not None and search.plan_id == plan_id:
                 found.append(search)
     return sorted(found, key=lambda search: search.created_at, reverse=True)
@@ -421,7 +424,11 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
             raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
         if isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600:
             raise ValueError('step_duration_seconds must be between 1 and 3600')
-    if max_ttft_p95_ms is not None and (isinstance(max_ttft_p95_ms, bool) or float(max_ttft_p95_ms) <= 0):
+    if max_ttft_p95_ms is not None and (
+        isinstance(max_ttft_p95_ms, bool)
+        or not math.isfinite(float(max_ttft_p95_ms))
+        or float(max_ttft_p95_ms) <= 0
+    ):
         raise ValueError('max_ttft_p95_ms must be > 0')
     validated_callback_url: Optional[str] = None
     if callback_url is not None and str(callback_url).strip():
@@ -723,6 +730,13 @@ async def _search(
     except Exception as error:
         logger.exception('Capacity search %s failed', search.id)
         search.status, search.stop_reason = 'failed', str(error)
+        for step in search.steps:
+            if step.status in ('pending', 'running') and step.execution_id:
+                try:
+                    await execution_lifecycle.cancel(step.execution_id)
+                except Exception:
+                    logger.debug('Cleanup cancel failed for execution %s', step.execution_id, exc_info=True)
+                step.status = 'failed'
     finally:
         _mark_unrun(search)
         search.finished_at = datetime.now()
@@ -810,7 +824,10 @@ def recover_searches() -> None:
     for name in names:
         if not name.endswith('.json'):
             continue
-        search = load_search(name[:-5])
+        try:
+            search = load_search(name[:-5])
+        except ValueError:
+            continue
         if search is not None and search.status == 'running':
             search.status, search.finished_at = 'failed', datetime.now()
             reason_msg = tr('后端重启，探索中断', 'The backend restarted and the search was cut off')
@@ -836,7 +853,8 @@ async def gate(execution_id: str, strict: bool = True) -> dict:
     a requirement that could not be evaluated fails. ``strict=False`` turns the last two into warnings.
     """
     from app.services import baseline_compare
-    execution = store.get_execution(validate_id(execution_id))
+    exec_id = validate_id(execution_id)
+    execution = store.get_execution(exec_id) or await store.get_execution_full(exec_id)
     if execution is None:
         raise LookupError('Execution not found')
     result = {'execution_id': execution.id, 'status': execution.status.value, 'reasons': []}

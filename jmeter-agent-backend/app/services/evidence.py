@@ -203,7 +203,7 @@ async def build_evidence(execution, summary: DetailedTestSummary, *, force_refre
         bl_exec_id = bl.get('execution_id') if isinstance(bl, dict) else None
         if isinstance(bl_exec_id, str) and bl_exec_id and not git_meta.get('base_sha'):
             from app.services.storage import store as _store
-            bl_exec = _store.get_execution(bl_exec_id) or _store.executions.get(bl_exec_id)
+            bl_exec = _store.get_execution(bl_exec_id) or await _store.get_execution_full(bl_exec_id)
             if bl_exec is not None and isinstance(bl_exec.context_snapshot, dict):
                 bl_git = bl_exec.context_snapshot.get('git') or {}
                 if isinstance(bl_git, dict) and bl_git.get('git_sha') and bl_git.get('git_sha') != git_meta.get('git_sha'):
@@ -272,7 +272,7 @@ def _format_load_generator(machine: Optional[dict]) -> str:
     if not during:
         return (f'## 压测机资源（运行前后各一次）\n{json.dumps(machine, ensure_ascii=False)}'
                 '\n这只是起止两个时刻，不代表运行期间的峰值。运行前已经很高时，要考虑压测机本身限制了负载。')
-    text = (f'## 压测机资源（运行期间每 {during.get("interval_seconds", 5):g} 秒采样一次，共 {during.get("samples")} 次）\n'
+    text = (f'## 压测机资源（运行期间每 {float(during.get("interval_seconds") or 5):g} 秒采样一次，共 {during.get("samples")} 次）\n'
             f'{json.dumps(machine, ensure_ascii=False)}')
     if machine.get('saturated'):
         share = float(during.get('saturated_share') or 0) * 100

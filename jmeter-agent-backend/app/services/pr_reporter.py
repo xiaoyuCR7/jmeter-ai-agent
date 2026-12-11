@@ -45,7 +45,7 @@ async def build_pr_comment(
 ) -> dict[str, Any]:
     """Build an idempotent, FactValidator-verified Markdown PR comment for one finished execution."""
     validate_id(execution_id)
-    execution = store.get_execution(execution_id)
+    execution = store.get_execution(execution_id) or await store.get_execution_full(execution_id)
     if execution is None:
         raise LookupError(f'Execution not found: {execution_id}')
     if not execution.summary or not execution.summary.total_requests:
@@ -86,7 +86,7 @@ async def build_pr_comment(
         lines.append(f'- **Commit**: {sha_text}')
 
     if gate_reasons:
-        lines.append('- **Gate Reasons**: ' + '; '.join(_sanitize_markdown_text(r) for r in gate_reasons[:5]))
+        lines.append('- **Gate Reasons**: ' + '; '.join(_sanitize_markdown_text(str(r)) for r in gate_reasons[:5]))
 
     if ev.load_generator and ev.load_generator.get('saturated'):
         lines.extend([
@@ -168,7 +168,7 @@ async def build_pr_comment(
             '| :--- | :--- | :---: | :---: | :---: | :--- |',
         ])
         for item in ev.requirements.items:
-            src = _sanitize_markdown_text(item.source or '').replace('|', '/')[:120]
+            src = ' '.join(_sanitize_markdown_text(item.source or '').replace('|', '/').splitlines())[:120]
             lines.append(
                 f'| {item.id} | {item.metric} | {item.operator} {_fmt_num(item.expected)} | '
                 f'{_fmt_num(item.actual)} | {item.status.upper()} | {src} |'
@@ -204,6 +204,8 @@ async def build_pr_comment(
         lines.extend(['', '### Verification & Approval Guidance', ''])
         if pending_tickets:
             for ticket in pending_tickets[:5]:
+                if not isinstance(ticket, dict):
+                    continue
                 tid = str(ticket.get('ticket_id') or '').strip()
                 if not tid:
                     continue
