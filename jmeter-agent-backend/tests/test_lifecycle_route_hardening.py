@@ -24,12 +24,18 @@ def test_prepare_checks_closed_after_persist_and_marks_cancelled(tmp_path):
         endpoints_count=1,
     )
     lifecycle = ExecutionLifecycle()
+    events = []
     persisted = []
+    expected_snapshot = tmp_path / "reports" / "exec-shutdown-race" / "snapshot.jmx"
 
     async def fake_persist(execution, create=False):
+        events.append(("persist", execution.status, create))
         persisted.append((execution.status, create))
         if create:
             lifecycle._closed = True
+
+    def fake_scrub(path):
+        events.append(("scrub", str(path)))
 
     async def fake_find_or_register(*args, **kwargs):
         return plan
@@ -38,6 +44,7 @@ def test_prepare_checks_closed_after_persist_and_marks_cancelled(tmp_path):
          patch.object(lifecycle, "_validate_source", return_value=jmx), \
          patch.object(lifecycle, "register_path", side_effect=fake_find_or_register), \
          patch("app.services.execution_lifecycle.db_store.get_execution", return_value=None), \
+         patch("app.services.execution_lifecycle.environment_for_run.scrub", side_effect=fake_scrub), \
          patch("app.services.execution_lifecycle.persist_execution", side_effect=fake_persist):
         with pytest.raises(RuntimeError, match="shutting down"):
             asyncio.run(lifecycle.prepare(str(jmx), execution_id="exec-shutdown-race"))
@@ -46,6 +53,12 @@ def test_prepare_checks_closed_after_persist_and_marks_cancelled(tmp_path):
         (TestExecutionStatus.PENDING, True),
         (TestExecutionStatus.CANCELLED, False),
     ]
+    assert events == [
+        ("persist", TestExecutionStatus.PENDING, True),
+        ("scrub", str(expected_snapshot)),
+        ("persist", TestExecutionStatus.CANCELLED, False),
+    ]
+    assert expected_snapshot.exists()
     assert "exec-shutdown-race" not in lifecycle._prepared
 
 

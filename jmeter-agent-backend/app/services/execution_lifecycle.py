@@ -436,6 +436,8 @@ class ExecutionLifecycle:
         if self._closed:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
+            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
             execution.status = TestExecutionStatus.CANCELLED
             execution.end_time = datetime.now()
             execution.error_message = 'Execution lifecycle is shutting down'
