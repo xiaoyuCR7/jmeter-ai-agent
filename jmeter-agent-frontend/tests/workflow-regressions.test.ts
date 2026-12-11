@@ -109,7 +109,7 @@ function workflowContext(response: any) {
   return { api: { runAIWorkflowStream: vi.fn().mockResolvedValue(response) },
     workflowApiDoc: ref('api doc'), workflowRequirements: ref('test'), selectedModel: ref(''),
     workflowRunning: ref(false), workflowLoading: ref(false), workflowSteps: ref([]), workflowResult: ref(null),
-    ElMessage: { error: vi.fn(), warning: vi.fn() }, TextDecoder, t: (key: string) => key }
+    ElMessage: { error: vi.fn(), warning: vi.fn() }, TextDecoder, AbortController, workflowAbort: null, workflowRunId: 0, t: (key: string) => key }
 }
 
 it('does not start resource polling after unmount while model lookup is pending', async () => {
