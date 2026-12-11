@@ -469,9 +469,9 @@ async def ask_about_execution_stream(execution_id: str, request: RunQuestion, la
                     message = progress(event)
                     if message:
                         yield f"data: {json.dumps({'step': 'progress', 'message': message}, ensure_ascii=False)}\n\n"
-            result = outcome['result']
-            if not result.success:
-                payload = {'step': 'error', 'message': result.error or 'The model did not answer'}
+            result = outcome.get('result')
+            if result is None or not result.success:
+                payload = {'step': 'error', 'message': (result.error if result else None) or 'The model did not answer'}
             else:
                 try:
                     payload = {'step': 'answer', 'answer': await _save_answer(execution_id, request.question, result, used)}
@@ -483,7 +483,10 @@ async def ask_about_execution_stream(execution_id: str, request: RunQuestion, la
 
 
 @router.get("/executions/{execution_id}/log")
-async def get_execution_log(execution_id: str, lines: int = 100):
+async def get_execution_log(
+    execution_id: str,
+    lines: int = Query(100, ge=1, le=10000),
+):
     """获取执行日志"""
     if execution_id not in store.executions:
         raise HTTPException(status_code=404, detail="Execution not found")
@@ -492,7 +495,7 @@ async def get_execution_log(execution_id: str, lines: int = 100):
     if not execution.log_path or not os.path.exists(execution.log_path):
         return {"log": "No log available"}
     
-    log_content = _report_parser.read_log(execution.log_path, lines)
+    log_content = await asyncio.to_thread(_report_parser.read_log, execution.log_path, lines)
     return {"log": log_content}
 
 
