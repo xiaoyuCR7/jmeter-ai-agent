@@ -213,7 +213,7 @@ export function usePlanTree(state: PlanTreeState) {
       assertions,
       extractors,
       settings: {
-        timeout: parseInt(props['HTTPSampler.connect_timeout'] || '0'),
+        timeout: Number.isFinite(parseInt(String(props['HTTPSampler.connect_timeout'] ?? '0'), 10)) ? parseInt(String(props['HTTPSampler.connect_timeout'] ?? '0'), 10) : 0,
         followRedirects: props['HTTPSampler.follow_redirects'] !== false,
         autoRedirects: props['HTTPSampler.auto_redirects'] === true,
         keepAlive: props['HTTPSampler.use_keepalive'] !== false,
@@ -248,7 +248,7 @@ export function usePlanTree(state: PlanTreeState) {
       if (JSON.stringify(csvDatasetConfig) !== JSON.stringify(readCsvConfig(csvNodes[0]))) {
         if (csvNodes.length > 1) unsupportedEdit('多个 CSV 数据集')
         if (!csvDatasetConfig.filePath) {
-          holder.children = holder.children.filter((child: any) => child !== csvNodes[0])
+          holder.children = (holder.children || []).filter((child: any) => child !== csvNodes[0])
         } else {
           const csv = csvNodes[0] || { id: Math.random().toString(36).substring(2, 10), testclass: 'CSVDataSet', testname: 'CSV Data Set Config', enabled: true, properties: {}, children: [] }
           patchProperties(csv, csvDatasetConfig, csvNodes[0] ? readCsvConfig(csv) : {}, {
@@ -338,12 +338,13 @@ export function usePlanTree(state: PlanTreeState) {
     if (ep.bodyType !== previous.bodyType || ep.bodyContent !== previous.bodyContent) {
       if (original.properties?.__http_params?.length || original.properties?.['HTTPsampler.Arguments'] ||
         ['form-data', 'x-www-form-urlencoded'].includes(ep.bodyType)) unsupportedEdit('参数/表单请求体转换')
+      const nodeProps = (node.properties ||= {})
       if (ep.bodyType !== previous.bodyType) {
-        node.properties['HTTPSampler.postBodyRaw'] = ep.bodyType !== 'none'
-        if ('HTTPSampler.DO_MULTIPART_POST' in node.properties) node.properties['HTTPSampler.DO_MULTIPART_POST'] = false
+        nodeProps['HTTPSampler.postBodyRaw'] = ep.bodyType !== 'none'
+        if ('HTTPSampler.DO_MULTIPART_POST' in nodeProps) nodeProps['HTTPSampler.DO_MULTIPART_POST'] = false
       }
-      if (ep.bodyType === 'none') delete node.properties.__body_data
-      else node.properties.__body_data = ep.bodyContent
+      if (ep.bodyType === 'none') delete nodeProps.__body_data
+      else nodeProps.__body_data = ep.bodyContent
     }
     for (const [field, testclass] of [['headers', 'HeaderManager'], ['preScript', 'JSR223PreProcessor'], ['postScript', 'JSR223PostProcessor']]) {
       if (JSON.stringify(ep[field]) === JSON.stringify(previous[field])) continue

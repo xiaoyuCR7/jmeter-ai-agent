@@ -91,6 +91,14 @@ export function useEndpointList(options: {
 
   function reorderEndpoint(fromIndex: number, toIndex: number) {
     const entries = Array.from(endpoints.value.entries())
+    if (
+      !Number.isInteger(fromIndex) || !Number.isInteger(toIndex)
+      || fromIndex < 0 || toIndex < 0
+      || fromIndex >= entries.length || toIndex >= entries.length
+      || fromIndex === toIndex
+    ) {
+      return
+    }
     const movedParent = entries[fromIndex]?.[1]._parentId
     const crossed = entries.slice(Math.min(fromIndex, toIndex), Math.max(fromIndex, toIndex) + 1)
     if (crossed.some(([, endpoint]) => endpoint._parentId !== movedParent)) {
