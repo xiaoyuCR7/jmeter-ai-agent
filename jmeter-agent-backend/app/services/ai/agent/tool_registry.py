@@ -213,7 +213,11 @@ class ToolRegistry:
                     error=f"Tool '{name}' timed out after {tool.timeout_seconds}s",
                     tool_name=name,
                     duration_ms=duration,
-                    error_category=ErrorCategory.RETRYABLE,
+                    error_category=(
+                        ErrorCategory.SYSTEM_ERROR
+                        if tool.require_confirmation
+                        else ErrorCategory.RETRYABLE
+                    ),
                 )
             duration = (time.time() - start) * 1000
 

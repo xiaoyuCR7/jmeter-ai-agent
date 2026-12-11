@@ -156,7 +156,7 @@ def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bo
         names = os.listdir(root)
     except OSError:
         return 0, 0
-    cutoff_ts = cutoff.timestamp()
+    cutoff_ts = cutoff.replace(tzinfo=timezone.utc).timestamp() if cutoff.tzinfo is None else cutoff.timestamp()
     for name in names:
         if name in known_ids:
             continue
@@ -192,7 +192,7 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
     """Remove the dashboard (and with ``include_jtl`` the raw results) of runs that ended over ``days`` ago."""
     if days < 1:
         raise ValueError('days must be at least 1')
-    cutoff = _as_naive_utc(now or datetime.now()) - timedelta(days=days)
+    cutoff = _as_naive_utc(now or datetime.now(timezone.utc)) - timedelta(days=days)
     protected = await _protected()
     pruned, freed = 0, 0
     for execution in list(store.executions.values()):

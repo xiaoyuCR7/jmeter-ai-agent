@@ -127,7 +127,10 @@ async def list_capacity_searches(
                 s = experiments.load_search(sid)
                 if s is not None:
                     searches.append(s)
-        searches.sort(key=lambda s: getattr(s, "created_at", "") or "", reverse=True)
+        searches.sort(
+            key=lambda s: s.created_at.isoformat() if hasattr(getattr(s, "created_at", None), "isoformat") else str(getattr(s, "created_at", "") or ""),
+            reverse=True,
+        )
 
     if project_id and project_id.strip():
         pid = project_id.strip()

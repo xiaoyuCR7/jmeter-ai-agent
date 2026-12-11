@@ -332,6 +332,8 @@ async def generate_mcp_test_plan(
     headers: Optional[dict[str, str]] = None,
     project_id: str = "default",
     name: Optional[str] = None,
+    *,
+    _skip_host_allowlist: bool = False,
 ) -> dict[str, Any]:
     """Generate a zero-Groovy, jmx_lint-clean JMeter JMX test plan for an MCP Streamable-HTTP server."""
     from app.models.schemas import TestConfig, TestPlanInfo
@@ -346,7 +348,9 @@ async def generate_mcp_test_plan(
     if isinstance(duration_seconds, bool) or int(duration_seconds) < 1:
         raise ValueError("duration_seconds must be >= 1")
     clean_calls = _validate_mcp_tool_calls(tool_calls)
-    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    validated_url, resolved_ips = await asyncio.to_thread(
+        resolve_and_validate_mcp_target_url, target_url, skip_host_allowlist=_skip_host_allowlist
+    )
     sanitized_url = sanitize_target_url(validated_url)
     pid = validate_id(project_id or "default")
 
@@ -478,6 +482,7 @@ async def run_mcp_benchmark(
             session_mode=mode,
             protocol_version=protocol_version,
             project_id=pid,
+            _skip_host_allowlist=via_ticket,
         )
         execution = await execution_lifecycle.submit(
             plan_info["jmx_path"],

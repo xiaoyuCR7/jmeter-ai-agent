@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -229,7 +230,7 @@ def read_samples(path: str, secrets: list[str]) -> list[dict]:
             'request_headers': _request_headers(sample.findtext('requestHeader') or '', secrets),
             'request': _masked(sent[:REQUEST_CHARS], secrets) + ('…' if len(sent) > REQUEST_CHARS else ''),
             'code': sample.get('rc', ''), 'message': sample.get('rm', ''),
-            'success': sample.get('s') == 'true', 'elapsed_ms': int(sample.get('t') or 0),
+            'success': sample.get('s') == 'true', 'elapsed_ms': int(sample.get('t')) if (sample.get('t') or '').lstrip('-').isdigit() else 0,
             'failures': [_masked(text, secrets) for text in failures if text],
             'content_type': content_type.group(1).strip() if content_type else '',
             'response': _masked(response[:RESPONSE_CHARS], secrets),
@@ -302,7 +303,7 @@ async def run(
         if jtl.is_file() and jtl.stat().st_size:
             try:
                 samples = await asyncio.to_thread(read_samples, str(jtl), secrets)
-            except ET.ParseError as error:
+            except (ET.ParseError, ValueError, OSError) as error:
                 logger.warning('Trial result of %s could not be read: %s', plan.id, error)
     finally:
         await asyncio.to_thread(shutil.rmtree, run_dir, True)
@@ -426,10 +427,21 @@ def apply_fix(plan, fix_id: int) -> dict:
     fix = trial['fixes'][fix_id]
     content = with_json_extractor(Path(plan.jmx_path).read_bytes(), fix['sampler'], fix['variable'], fix['expression'],
                                   replace=fix['action'] == 'change')
-    temp = plan.jmx_path + '.tmp'
-    with open(temp, 'wb') as target:
-        target.write(content)
-    os.replace(temp, plan.jmx_path)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='wb',
+            dir=os.path.dirname(os.path.abspath(plan.jmx_path)),
+            prefix='.trial_fix.',
+            suffix='.tmp',
+            delete=False,
+        ) as target:
+            temp = target.name
+            target.write(content)
+        os.replace(temp, plan.jmx_path)
+    finally:
+        if temp and os.path.exists(temp):
+            os.remove(temp)
     _last.pop(plan.id, None)
     return {'applied': True, 'sampler': fix['sampler'], 'variable': fix['variable'], 'expression': fix['expression']}
 
