@@ -48,6 +48,14 @@ class ReportParser:
         return str(val)
 
     @staticmethod
+    def _reject_corrupt_text(val: Any, field_name: str, default: str = "") -> str:
+        """Convert field to str and reject replacement-decoded corrupt UTF-8 bytes."""
+        text = default if val is None else str(val)
+        if "\ufffd" in text:
+            raise ValueError(f"Corrupt {field_name} field in JTL: {text!r}")
+        return text
+
+    @staticmethod
     def _bucket_sort_key(key: str) -> int:
         """Safe sort key for time-bucket strings like '0-30s' or '-30-0s'."""
         try:
@@ -142,8 +150,8 @@ class ReportParser:
                 raise ValueError(f"Malformed CSV row in JTL: {exc}") from exc
             yield dict(
                 elapsed=self._safe_int(row.get("elapsed")),
-                label=self._safe_str(row.get("label"), "Unnamed") or "Unnamed",
-                success=self._safe_str(row.get("success"), "true").lower() == "true",
+                label=self._reject_corrupt_text(row.get("label"), "label", "Unnamed") or "Unnamed",
+                success=self._reject_corrupt_text(row.get("success"), "success", "true").lower() == "true",
                 code=self._safe_str(row.get("responseCode")),
                 message=self._safe_str(row.get("responseMessage")),
                 received=self._safe_int(row.get("bytes")),
@@ -173,8 +181,8 @@ class ReportParser:
                                              for item in sample.iter("assertionResult"))), "")
                 yield dict(
                     elapsed=self._safe_int(sample.get("t")),
-                    label=sample.get("lb", "") or "Unnamed",
-                    success=sample.get("s", "true") == "true",
+                    label=self._reject_corrupt_text(sample.get("lb"), "label", "") or "Unnamed",
+                    success=self._reject_corrupt_text(sample.get("s"), "success", "true") == "true",
                     code=sample.get("rc", ""),
                     message=sample.get("rm", ""),
                     received=self._safe_int(sample.get("by")),

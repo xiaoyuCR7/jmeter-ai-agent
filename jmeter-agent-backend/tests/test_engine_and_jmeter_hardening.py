@@ -296,3 +296,52 @@ def test_scheduler_hold_until_ready_refuses_wait_on_post_poll_recheck():
     reason = asyncio.run(sched.hold_until_ready())
     assert reason is not None
     assert "Timed out waiting for resources" in reason
+
+
+def test_scheduler_hold_until_ready_continues_waiting_on_transient_recheck_wait():
+    mon = ResourceMonitor(cpu_threshold=80.0, memory_threshold=85.0)
+    calls = {"n": 0}
+    busy = ResourceSnapshot(cpu_percent=92.0, memory_percent=20.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0)
+    ok = ResourceSnapshot(cpu_percent=15.0, memory_percent=20.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0)
+
+    def scripted_snapshot():
+        calls["n"] += 1
+        # 1st check_readiness -> WAIT; 2nd check_readiness (recheck) -> WAIT; 3rd -> PROCEED
+        return busy if calls["n"] <= 2 else ok
+
+    async def fast_safe(**_kwargs):
+        return True
+
+    mon.snapshot = scripted_snapshot  # type: ignore[method-assign]
+    mon.wait_until_safe = fast_safe  # type: ignore[method-assign]
+    sched = TestScheduler(monitor=mon, cpu_threshold=80.0, memory_threshold=85.0, max_wait_seconds=1.0)
+    assert asyncio.run(sched.hold_until_ready()) is None
+    assert calls["n"] >= 3
+
+
+def test_report_parser_rejects_corrupt_label_and_success_utf8(tmp_path):
+    csv_label = tmp_path / "corrupt_label.jtl"
+    csv_label.write_bytes(
+        b"timeStamp,elapsed,label,responseCode,responseMessage,success,failureMessage,bytes,sentBytes,allThreads,Latency,Connect\n"
+        b"1700000000000,100,/api/\xff,200,OK,true,,512,64,2,80,10\n"
+    )
+    with pytest.raises(ValueError, match="Corrupt label field"):
+        ReportParser().parse_jtl(str(csv_label))
+
+    csv_success = tmp_path / "corrupt_success.jtl"
+    csv_success.write_bytes(
+        b"timeStamp,elapsed,label,responseCode,responseMessage,success,failureMessage,bytes,sentBytes,allThreads,Latency,Connect\n"
+        b"1700000000000,100,/api/ok,200,OK,tru\xff,,512,64,2,80,10\n"
+    )
+    with pytest.raises(ValueError, match="Corrupt success field"):
+        ReportParser().parse_jtl(str(csv_success))
+
+    xml_label = tmp_path / "corrupt_xml_label.jtl"
+    xml_label.write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<testResults version="1.2">'
+        b'<httpSample t="80" lt="50" ct="5" ts="1700000000000" s="true" lb="/bad/\xff" rc="200" rm="OK" by="100" sb="20" na="1"/>'
+        b'</testResults>'
+    )
+    with pytest.raises(ValueError, match="Corrupt label field"):
+        ReportParser().parse_jtl(str(xml_label))

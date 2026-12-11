@@ -143,23 +143,50 @@ class TestScheduler:
         if remaining > 0:
             logger.info('Waiting %.0fs for the load generator to settle after the previous run', remaining)
             await asyncio.sleep(remaining)
+        deadline = time.monotonic() + max(0.0, self.max_wait_seconds)
         readiness = await asyncio.to_thread(self.check_readiness)
         if readiness.decision == SchedulerDecision.OVERLOADED:
             return f"System overloaded: {readiness.message}"
-        if readiness.decision in (SchedulerDecision.WAIT, SchedulerDecision.WARNING):
-            safe = self.max_wait_seconds > 0 and await self.monitor.wait_until_safe(
-                timeout=self.max_wait_seconds,
-                check_interval=5.0,
-                cpu_threshold=min(self.cpu_threshold, 95.0),
-                memory_threshold=self.memory_threshold,
-            )
-            if not safe and readiness.decision == SchedulerDecision.WAIT:
-                return f"Timed out waiting for resources to free up: {readiness.message}"
+        while readiness.decision in (SchedulerDecision.WAIT, SchedulerDecision.WARNING):
+            remaining_wait = deadline - time.monotonic()
+            if remaining_wait <= 0:
+                if readiness.decision == SchedulerDecision.WAIT:
+                    return f"Timed out waiting for resources to free up: {readiness.message}"
+                return None
+            iter_start = time.monotonic()
+            cooldown = self.cooldown_remaining()
+            if cooldown > 0:
+                sleep_for = min(cooldown, remaining_wait)
+                logger.info('Waiting %.0fs for the load generator to settle after a concurrent run', sleep_for)
+                await asyncio.sleep(sleep_for)
+            else:
+                safe = await self.monitor.wait_until_safe(
+                    timeout=remaining_wait,
+                    check_interval=5.0,
+                    cpu_threshold=min(self.cpu_threshold, 95.0),
+                    memory_threshold=self.memory_threshold,
+                )
+                if not safe and readiness.decision == SchedulerDecision.WAIT:
+                    return f"Timed out waiting for resources to free up: {readiness.message}"
+                if not safe and readiness.decision == SchedulerDecision.WARNING:
+                    recheck = await asyncio.to_thread(self.check_readiness)
+                    if recheck.decision == SchedulerDecision.OVERLOADED:
+                        return f"System overloaded: {recheck.message}"
+                    if recheck.decision == SchedulerDecision.WAIT:
+                        readiness = recheck
+                        continue
+                    return None
             recheck = await asyncio.to_thread(self.check_readiness)
             if recheck.decision == SchedulerDecision.OVERLOADED:
                 return f"System overloaded: {recheck.message}"
-            if recheck.decision == SchedulerDecision.WAIT:
-                return f"Timed out waiting for resources to free up: {recheck.message}"
+            if recheck.decision in (SchedulerDecision.PROCEED, SchedulerDecision.WARNING):
+                return None
+            # recheck.decision == SchedulerDecision.WAIT: continue waiting while budget remains.
+            readiness = recheck
+            if time.monotonic() - iter_start < 0.05 and self.cooldown_remaining() <= 0:
+                left = deadline - time.monotonic()
+                if left > 0:
+                    await asyncio.sleep(min(0.05, left))
         return None
 
 
