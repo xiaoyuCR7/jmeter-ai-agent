@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import uuid
+import weakref
 from datetime import datetime
 from typing import Optional
 
@@ -54,7 +55,22 @@ def _prepare_native_spec_and_headers(
     spec = json.loads(raw_bytes.decode('utf-8'))
     if not isinstance(spec, dict):
         raise ValueError('Native workload specification must be a JSON object')
-    effective_concurrency = int(threads) if (threads is not None and threads >= 1) else int(spec.get('concurrency') or 1)
+    if threads is not None and threads >= 1:
+        if isinstance(threads, bool):
+            raise ValueError('Requested concurrency must be a positive integer')
+        effective_concurrency = int(threads)
+    else:
+        raw_concurrency = spec.get('concurrency', 1)
+        if raw_concurrency is None:
+            raw_concurrency = 1
+        if isinstance(raw_concurrency, bool):
+            raise ValueError('Native workload concurrency must be a positive integer')
+        try:
+            effective_concurrency = int(raw_concurrency)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Native workload concurrency must be a positive integer') from exc
+        if effective_concurrency < 1:
+            raise ValueError('Native workload concurrency must be >= 1')
     if effective_concurrency > MAX_WORKLOAD_CONCURRENCY:
         raise ValueError(
             f'Requested concurrency ({effective_concurrency}) exceeds native engine limit ({MAX_WORKLOAD_CONCURRENCY})'
@@ -336,6 +352,16 @@ def list_searches(plan_id: str) -> list[CapacitySearch]:
 
 
 _running: dict[str, asyncio.Task] = {}
+_capacity_start_locks: 'weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]' = weakref.WeakKeyDictionary()
+
+
+def _get_capacity_start_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _capacity_start_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _capacity_start_locks[loop] = lock
+    return lock
 
 
 async def requirement_verdict(execution) -> Optional[str]:
@@ -413,100 +439,108 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
     plan = store.get_test_plan(plan_id)
     if plan is None:
         raise LookupError('Test plan not found')
-    if any(not task.done() for task in _running.values()):
-        raise RuntimeError(tr('已有一个容量探索在运行，等它结束或取消后再开始',
-                              'A capacity search is already running; wait for it to end or cancel it first'))
-    if not 0 <= refine_steps <= MAX_REFINE_STEPS:
-        raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
-                            f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
-    if step_duration_seconds is not None:
-        if not _is_native_plan(plan):
-            raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
-        if isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600:
-            raise ValueError('step_duration_seconds must be between 1 and 3600')
-    if max_ttft_p95_ms is not None and (
-        isinstance(max_ttft_p95_ms, bool)
-        or not math.isfinite(float(max_ttft_p95_ms))
-        or float(max_ttft_p95_ms) <= 0
-    ):
-        raise ValueError('max_ttft_p95_ms must be > 0')
-    validated_callback_url: Optional[str] = None
-    if callback_url is not None and str(callback_url).strip():
-        from app.services import notifications
-        validated_callback_url = await asyncio.to_thread(
-            notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
-        )
-    if _is_native_plan(plan):
-        from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
-        if max_threads > MAX_WORKLOAD_CONCURRENCY or start_threads > MAX_WORKLOAD_CONCURRENCY:
-            raise ValueError(
-                f'Native capacity search load ({max(start_threads, max_threads)}) exceeds '
-                f'engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+    async with _get_capacity_start_lock():
+        if any(not task.done() for task in _running.values()):
+            raise RuntimeError(tr('已有一个容量探索在运行，等它结束或取消后再开始',
+                                  'A capacity search is already running; wait for it to end or cancel it first'))
+        if not 0 <= refine_steps <= MAX_REFINE_STEPS:
+            raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
+                                f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
+        if step_duration_seconds is not None:
+            if not _is_native_plan(plan):
+                raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
+            if isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600:
+                raise ValueError('step_duration_seconds must be between 1 and 3600')
+        if max_ttft_p95_ms is not None and (
+            isinstance(max_ttft_p95_ms, bool)
+            or not math.isfinite(float(max_ttft_p95_ms))
+            or float(max_ttft_p95_ms) <= 0
+        ):
+            raise ValueError('max_ttft_p95_ms must be > 0')
+        validated_callback_url: Optional[str] = None
+        if callback_url is not None and str(callback_url).strip():
+            from app.services import notifications
+            validated_callback_url = await asyncio.to_thread(
+                notifications.validate_callback_url, str(callback_url).strip(), require_whitelist=True
             )
-    steps = capacity_steps(start_threads, max_threads, factor)
-    step0_violation = _check_step_policy(
-        plan,
-        steps[0],
-        via_ticket=via_ticket,
-        approved_max_threads=approved_max_threads,
-        schedule_start=start_threads,
-        schedule_max=max_threads,
-        schedule_factor=factor,
-        confirm_stop=confirm_stop,
-        refine_steps=refine_steps,
-        executed_runs=0,
-        step_duration_seconds=int(step_duration_seconds) if step_duration_seconds is not None else None,
-    )
-    if step0_violation:
-        raise ValueError(step0_violation)
-    search = CapacitySearch(id=uuid.uuid4().hex, plan_id=plan_id, project_id=plan.project_id,
-                            max_error_rate=max_error_rate,
-                            step_duration_seconds=int(step_duration_seconds) if step_duration_seconds is not None else None,
-                            max_ttft_p95_ms=float(max_ttft_p95_ms) if max_ttft_p95_ms is not None else None,
-                            confirm_stop=confirm_stop, refine_steps=refine_steps,
-                            callback_tag=str(callback_tag) if callback_tag else None,
-                            steps=[CapacityStep(threads=n) for n in steps])
-    if _is_native_plan(plan):
-        if via_ticket and not approved_sha256:
-            with open(plan.jmx_path, 'rb') as _f:
-                approved_sha256 = hashlib.sha256(_f.read()).hexdigest()
-        spec0, hdrs0 = await asyncio.to_thread(
-            _prepare_native_spec_and_headers,
+        if _is_native_plan(plan):
+            from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+            if max_threads > MAX_WORKLOAD_CONCURRENCY or start_threads > MAX_WORKLOAD_CONCURRENCY:
+                raise ValueError(
+                    f'Native capacity search load ({max(start_threads, max_threads)}) exceeds '
+                    f'engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+                )
+        steps = capacity_steps(start_threads, max_threads, factor)
+        step0_violation = _check_step_policy(
             plan,
             steps[0],
-            duration_seconds=search.step_duration_seconds,
-            approved_by_ticket=bool(via_ticket),
-            expected_sha256=approved_sha256,
+            via_ticket=via_ticket,
+            approved_max_threads=approved_max_threads,
+            schedule_start=start_threads,
+            schedule_max=max_threads,
+            schedule_factor=factor,
+            confirm_stop=confirm_stop,
+            refine_steps=refine_steps,
+            executed_runs=0,
+            step_duration_seconds=int(step_duration_seconds) if step_duration_seconds is not None else None,
         )
-        first = await execution_lifecycle.prepare_native_workload(
-            spec0,
-            engine='async_stream',
-            project_id=plan.project_id,
-            test_plan_id=plan_id,
-            runtime_headers=hdrs0 or None,
+        if step0_violation:
+            raise ValueError(step0_violation)
+        search = CapacitySearch(id=uuid.uuid4().hex, plan_id=plan_id, project_id=plan.project_id,
+                                max_error_rate=max_error_rate,
+                                step_duration_seconds=int(step_duration_seconds) if step_duration_seconds is not None else None,
+                                max_ttft_p95_ms=float(max_ttft_p95_ms) if max_ttft_p95_ms is not None else None,
+                                confirm_stop=confirm_stop, refine_steps=refine_steps,
+                                callback_tag=str(callback_tag) if callback_tag else None,
+                                steps=[CapacityStep(threads=n) for n in steps])
+        if _is_native_plan(plan):
+            if via_ticket and not approved_sha256:
+                with open(plan.jmx_path, 'rb') as _f:
+                    approved_sha256 = hashlib.sha256(_f.read()).hexdigest()
+            spec0, hdrs0 = await asyncio.to_thread(
+                _prepare_native_spec_and_headers,
+                plan,
+                steps[0],
+                duration_seconds=search.step_duration_seconds,
+                approved_by_ticket=bool(via_ticket),
+                expected_sha256=approved_sha256,
+            )
+            first = await execution_lifecycle.prepare_native_workload(
+                spec0,
+                engine='async_stream',
+                project_id=plan.project_id,
+                test_plan_id=plan_id,
+                runtime_headers=hdrs0 or None,
+                expected_env_fingerprint=expected_env_fingerprint,
+                confirm_production=confirm_production,
+                purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
+                approved_by_ticket=bool(via_ticket),
+            )
+        else:
+            first = await execution_lifecycle.prepare(
+                plan.jmx_path, test_plan_id=plan_id, approved_sha256=approved_sha256, confirm_production=confirm_production,
+                threads=steps[0], purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
+                expected_env_fingerprint=expected_env_fingerprint)
+        search.steps[0].execution_id = first.id
+        try:
+            _save(search)
+        except Exception:
+            try:
+                await execution_lifecycle.cancel(first.id)
+            except Exception:
+                logger.debug('Cleanup cancel failed for prepared execution %s', first.id, exc_info=True)
+            raise
+        _running[search.id] = asyncio.create_task(_search(
+            search, plan, first, approved_sha256, confirm_production,
             expected_env_fingerprint=expected_env_fingerprint,
-            confirm_production=confirm_production,
-            purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
-            approved_by_ticket=bool(via_ticket),
-        )
-    else:
-        first = await execution_lifecycle.prepare(
-            plan.jmx_path, test_plan_id=plan_id, approved_sha256=approved_sha256, confirm_production=confirm_production,
-            threads=steps[0], purpose={'kind': 'capacity', 'search_id': search.id, 'step': 0},
-            expected_env_fingerprint=expected_env_fingerprint)
-    search.steps[0].execution_id = first.id
-    _save(search)
-    _running[search.id] = asyncio.create_task(_search(
-        search, plan, first, approved_sha256, confirm_production,
-        expected_env_fingerprint=expected_env_fingerprint,
-        via_ticket=via_ticket,
-        approved_max_threads=approved_max_threads,
-        callback_url=validated_callback_url,
-        schedule_start=start_threads,
-        schedule_max=max_threads,
-        schedule_factor=factor,
-    ))
-    return search
+            via_ticket=via_ticket,
+            approved_max_threads=approved_max_threads,
+            callback_url=validated_callback_url,
+            schedule_start=start_threads,
+            schedule_max=max_threads,
+            schedule_factor=factor,
+        ))
+        return search
 
 
 async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals: dict, prepared=None,
@@ -724,7 +758,10 @@ async def _search(
         for step in search.steps:
             if step.status in ('pending', 'running') and step.execution_id:
                 # Also a prepared first step that never started, so it does not wait forever.
-                await execution_lifecycle.cancel(step.execution_id)
+                try:
+                    await execution_lifecycle.cancel(step.execution_id)
+                except Exception:
+                    logger.debug('Cleanup cancel failed for execution %s', step.execution_id, exc_info=True)
                 step.status = 'failed'
         raise
     except Exception as error:
