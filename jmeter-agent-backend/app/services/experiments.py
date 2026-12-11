@@ -309,9 +309,17 @@ def _searches_dir() -> str:
 def _save(search: CapacitySearch) -> None:
     os.makedirs(_searches_dir(), exist_ok=True)
     path = os.path.join(_searches_dir(), f'{search.id}.json')
-    with open(path + '.tmp', 'w', encoding='utf-8') as stream:
-        stream.write(search.model_dump_json(indent=2))
-    os.replace(path + '.tmp', path)
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as stream:
+            stream.write(search.model_dump_json(indent=2))
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_search(search_id: str) -> Optional[CapacitySearch]:
