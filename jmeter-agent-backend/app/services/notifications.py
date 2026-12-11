@@ -332,7 +332,10 @@ def sign(timestamp: str, body: bytes, secret: str) -> str:
 
 def _host(url: str) -> str:
     """Webhook URLs often carry their token in the path or query; logs name only the host."""
-    return urlsplit(url).hostname or 'webhook'
+    try:
+        return urlsplit(url).hostname or 'webhook'
+    except ValueError:
+        return 'webhook'
 
 
 def _log_safe(text: str) -> str:
@@ -745,15 +748,19 @@ def config_warnings() -> list[str]:
     warnings: list[str] = []
     url = settings.WEBHOOK_URL
     if url:
-        parts = urlsplit(url)
-        host = parts.hostname or ''
-        local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
         if not settings.WEBHOOK_SECRET:
             warnings.append('WEBHOOK_SECRET is not set: receivers cannot verify that webhooks come from this app')
-        if parts.scheme not in ('http', 'https'):
-            warnings.append('WEBHOOK_URL is not an http(s) URL; deliveries will fail')
-        elif parts.scheme == 'http' and not local:
-            warnings.append(f'WEBHOOK_URL sends events to {host} over plain http; use https')
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            warnings.append('WEBHOOK_URL is not a valid URL; deliveries will fail')
+        else:
+            host = parts.hostname or ''
+            local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
+            if parts.scheme not in ('http', 'https'):
+                warnings.append('WEBHOOK_URL is not an http(s) URL; deliveries will fail')
+            elif parts.scheme == 'http' and not local:
+                warnings.append(f'WEBHOOK_URL sends events to {host} over plain http; use https')
 
     for env_name, im_url in (
         ('SLACK_WEBHOOK_URL', settings.SLACK_WEBHOOK_URL),
@@ -762,7 +769,11 @@ def config_warnings() -> list[str]:
         cleaned = (im_url or '').strip()
         if not cleaned:
             continue
-        parts = urlsplit(cleaned)
+        try:
+            parts = urlsplit(cleaned)
+        except ValueError:
+            warnings.append(f'{env_name} is not a valid URL; deliveries will fail')
+            continue
         host = parts.hostname or ''
         local = host in LOOPBACK_HOSTS or host.endswith('.localhost')
         if parts.scheme not in ('http', 'https'):
