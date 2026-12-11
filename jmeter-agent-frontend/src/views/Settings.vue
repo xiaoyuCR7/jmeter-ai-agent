@@ -238,7 +238,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, reactive, computed, onUnmounted } from 'vue'
+import { ref, onMounted, reactive, computed, onUnmounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { api } from '@/api'
@@ -257,6 +257,10 @@ const router = useRouter()
 const SETTINGS_TABS = ['models', 'mcp', 'system', 'access', 'memory', 'appearance']
 const activeTab = ref(SETTINGS_TABS.includes(route.query.tab as string) ? route.query.tab as string : 'models')
 const onTabChange = (name: string | number) => router.replace({ query: name === 'models' ? {} : { tab: String(name) } })
+watch(() => route.query.tab, (next) => {
+  const target = typeof next === 'string' && SETTINGS_TABS.includes(next) ? next : 'models'
+  if (activeTab.value !== target) activeTab.value = target
+})
 
 const dialogWidth = ref('560px')
 
@@ -567,7 +571,7 @@ const handleDelete = async (row: any) => {
     ElMessage.success(t('settings.message.deleteSuccess'))
     await fetchData()
   } catch (error: any) {
-    if (error !== 'cancel') {
+    if (error !== 'cancel' && error !== 'close') {
       const msg = error.response?.data?.detail || t('settings.message.deleteFailed')
       ElMessage.error(msg)
     }

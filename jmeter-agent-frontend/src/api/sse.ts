@@ -12,11 +12,14 @@ export async function readEvents(response: Response, onEvent: (data: any) => voi
       buffer = done ? '' : lines.pop() || ''
       for (const line of lines) {
         if (!line.startsWith('data: ')) continue
+        let parsed: any
         try {
-          onEvent(JSON.parse(line.slice(6)))
+          parsed = JSON.parse(line.slice(6))
         } catch {
           // A malformed line is skipped; the final event says how the request ended.
+          continue
         }
+        onEvent(parsed)
       }
       if (done) return
     }
