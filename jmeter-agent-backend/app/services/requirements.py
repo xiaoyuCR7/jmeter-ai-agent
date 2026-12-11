@@ -168,8 +168,14 @@ def _normalize(text: str) -> str:
 
 
 def _json_object(text: str) -> dict:
-    fenced = re.search(r'```(?:json)?\s*(\{.*\})\s*```', text, re.S)
-    candidate = fenced.group(1) if fenced else text[text.find('{'):text.rfind('}') + 1]
+    fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.S)
+    if fenced:
+        try:
+            return json.loads(fenced.group(1))
+        except json.JSONDecodeError:
+            pass
+    start, end = text.find('{'), text.rfind('}')
+    candidate = text[start:end + 1] if start != -1 and end > start else ''
     if not candidate:
         raise ValueError('Model returned no JSON object')
     return json.loads(candidate)
@@ -215,16 +221,24 @@ async def extract_requirements(document: str, adapter, source_name: str = '',
     seen, unique = set(), []
     for item in items:
         if item.id in seen:
-            item.id = f'{item.id}-{len(unique) + 1}'
+            base_id = item.id
+            suffix = len(unique) + 1
+            candidate = f'{base_id}-{suffix}'
+            while candidate in seen:
+                suffix += 1
+                candidate = f'{base_id}-{suffix}'
+            item.id = candidate
         seen.add(item.id)
         unique.append(item)
     try:
         profile = LoadProfile.model_validate(data.get('load_profile') or {})
     except Exception:
         profile = LoadProfile()
+    raw_assumptions = data.get('assumptions')
+    assumptions = [str(a) for a in raw_assumptions][:20] if isinstance(raw_assumptions, list) else []
     requirements = PerformanceRequirements(
         items=unique, load_profile=profile,
-        assumptions=[str(a) for a in data.get('assumptions') or []][:20], source_name=source_name)
+        assumptions=assumptions, source_name=source_name)
     return mark_verified_sources(requirements, document)
 
 
@@ -268,7 +282,12 @@ _ROUTE_PATTERN = re.compile(r'^\s*(?:(%s)\s+)?(\S+)\s*$' % '|'.join(_HTTP_METHOD
 
 def _normalize_path(path: str) -> str:
     if '://' in path:
-        path = urlsplit(path).path
+        try:
+            path = urlsplit(path).path
+        except ValueError:
+            after_scheme = path.split('://', 1)[1]
+            slash = after_scheme.find('/')
+            path = after_scheme[slash:] if slash != -1 else '/'
     path = path.split('?', 1)[0].strip()
     return path.rstrip('/') or '/'
 
@@ -495,11 +514,17 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
     for timer in root.iter('ConstantThroughputTimer'):
         if timer.get('enabled') == 'false':
             continue
-        per_minute = next((float(p.findtext('value') or p.text or 0) for p in timer
-                           if (p.get('name') or p.findtext('name')) == 'throughput'), None)
-        mode = next((p.text for p in timer if p.get('name') == 'calcMode'), '0')
-        if not per_minute:
+        raw_per_minute = next((p.findtext('value') or p.text or '' for p in timer
+                               if (p.get('name') or p.findtext('name')) == 'throughput'), None)
+        if raw_per_minute is None:
             continue
+        try:
+            per_minute = float(raw_per_minute)
+        except ValueError:
+            continue
+        if per_minute <= 0:
+            continue
+        mode = next((p.text for p in timer if p.get('name') == 'calcMode'), None) or '0'
         # Mode 0 paces each thread on its own; the others share the rate among the active threads.
         caps.append(per_minute / 60 * (threads if mode.strip() == '0' and threads else 1))
     for timer in root.iter('PreciseThroughputTimer'):
@@ -507,9 +532,11 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
             continue
         values = {(p.get('name') or ''): (p.text or '') for p in timer}
         try:
-            caps.append(float(values.get('throughput', 0)) / max(float(values.get('throughputPeriod', 3600)), 1))
+            cap = float(values.get('throughput', 0)) / max(float(values.get('throughputPeriod', 3600)), 1)
         except ValueError:
-            pass
+            continue
+        if cap > 0:
+            caps.append(cap)
     return min(caps) if caps else None
 
 
