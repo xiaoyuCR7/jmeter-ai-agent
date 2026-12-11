@@ -319,7 +319,7 @@ class OpenAPIImporter:
                             raise ValueError('Spec exceeds download size limit')
                         body.extend(chunk)
                     decoded = await asyncio.to_thread(self._decode_spec_body, bytes(body), encoding)
-                    charset = response.encoding or 'utf-8'
+                    charset = response.charset_encoding or 'utf-8'
                     try:
                         text = decoded.decode(charset)
                     except LookupError as error:
