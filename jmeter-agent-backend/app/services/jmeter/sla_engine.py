@@ -204,6 +204,7 @@ class SLAEngine:
                 passed += 1
 
         # Determine verdict
+        total = passed + failed + warned
         if failed > 0:
             verdict = SLAVerdict.FAIL
         elif warned > 0:

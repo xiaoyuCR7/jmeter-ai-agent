@@ -180,7 +180,9 @@ def outline(content: bytes) -> dict:
             if children is not None:
                 walk(children)
 
-    walk(root.find('hashTree'))
+    root_tree = root.find('hashTree')
+    if root_tree is not None:
+        walk(root_tree)
     return {'samplers': samplers, 'headers': headers}
 
 
@@ -441,7 +443,9 @@ def with_json_extractor(content: bytes, sampler: str, variable: str, expression:
     for element in root.iter():
         if done or not element.tag.endswith(('Sampler', 'SamplerProxy')) or element.get('testname') != sampler:
             continue
-        parent = next(tree for tree in root.iter('hashTree') if element in list(tree))
+        parent = next((tree for tree in root.iter('hashTree') if element in list(tree)), None)
+        if parent is None:
+            raise ValueError(f"Sampler '{sampler}' is not inside a hashTree")
         children = list(parent)
         index = children.index(element)
         holder = children[index + 1] if index + 1 < len(children) and children[index + 1].tag == 'hashTree' else None

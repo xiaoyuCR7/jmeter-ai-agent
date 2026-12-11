@@ -10,7 +10,7 @@ import asyncio
 import logging
 import os
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -182,11 +182,17 @@ def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bo
     return pruned_count, freed
 
 
+def _as_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = None) -> dict:
     """Remove the dashboard (and with ``include_jtl`` the raw results) of runs that ended over ``days`` ago."""
     if days < 1:
         raise ValueError('days must be at least 1')
-    cutoff = (now or datetime.now()) - timedelta(days=days)
+    cutoff = _as_naive_utc(now or datetime.now()) - timedelta(days=days)
     protected = await _protected()
     pruned, freed = 0, 0
     for execution in list(store.executions.values()):
@@ -194,7 +200,7 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
         ended = execution.end_time or execution.start_time
         if status not in TERMINAL or execution.id in protected or ended is None:
             continue
-        if ended.replace(tzinfo=None) > cutoff:
+        if _as_naive_utc(ended) > cutoff:
             continue
         effective_include_jtl = include_jtl
         if include_jtl:
