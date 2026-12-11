@@ -70,7 +70,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { api } from '@/api/index'
 import { useI18n } from '@/composables/useI18n'
 
@@ -116,13 +116,29 @@ function insert() {
   emit('update:visible', false)
 }
 
+let loadingFunctions = false
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+})
+
 watch(
   () => props.visible,
   (val) => {
-    if (val && functions.value.length === 0) {
-      api.getFunctions().then((res: any) => {
-        functions.value = res.data || []
-      })
+    if (val && functions.value.length === 0 && !loadingFunctions) {
+      loadingFunctions = true
+      api.getFunctions()
+        .then((res: any) => {
+          if (!disposed) {
+            functions.value = Array.isArray(res.data) ? res.data : []
+          }
+        })
+        .catch(() => {
+          // Leave list empty so reopening the dialog can retry.
+        })
+        .finally(() => {
+          loadingFunctions = false
+        })
     }
   }
 )

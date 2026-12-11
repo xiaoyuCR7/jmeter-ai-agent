@@ -54,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Document, View } from '@element-plus/icons-vue'
 import { api } from '@/api'
@@ -63,15 +63,21 @@ import type { CsvDatasetConfig } from '@/composables/usePlanTree'
 
 // The editor's own settings object: fields edited here are what it saves into the plan.
 const props = defineProps<{ config: CsvDatasetConfig }>()
-const csvDatasetConfig = props.config
 const { t } = useI18n()
 
 const csvPreviewData = ref<any[]>([])
 const csvPreviewColumns = ref<string[]>([])
+let previewSeq = 0
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+})
 
 async function previewCSV() {
+  const seq = ++previewSeq
   try {
-    const res = await api.previewCSV(csvDatasetConfig.filePath, 5)
+    const res = await api.previewCSV(props.config.filePath, 5)
+    if (disposed || seq !== previewSeq) return
     if (res.data) {
       const columns: string[] = Array.isArray(res.data.columns) ? res.data.columns : []
       const rows: string[][] = Array.isArray(res.data.rows) ? res.data.rows : []
@@ -80,6 +86,7 @@ async function previewCSV() {
         Object.fromEntries(columns.map((_column: string, index: number) => [`col_${index}`, row[index] ?? ''])))
     }
   } catch (e: any) {
+    if (disposed || seq !== previewSeq) return
     ElMessage.error(e.response?.data?.detail || t('editor.csv.previewError'))
   }
 }
