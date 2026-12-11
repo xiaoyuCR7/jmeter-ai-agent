@@ -231,10 +231,13 @@ async def test_url_import_handles_malformed_content_length_via_stream_cap(monkey
 
 @pytest.mark.asyncio
 async def test_url_import_rejects_unknown_charset_cleanly(monkeypatch):
-    import httpx
     raw = json.dumps(spec()).encode()
-    spec_transport(monkeypatch, raw, '')
-    monkeypatch.setattr(httpx.Response, 'encoding', property(lambda self: 'nonexistent-encoding-xyz'))
+    spec_transport(
+        monkeypatch,
+        raw,
+        '',
+        headers={'content-type': 'application/json; charset=nonexistent-encoding-xyz'},
+    )
     importer = OpenAPIImporter()
     importer.import_from_dict = AsyncMock()
     result = await importer.import_from_url('https://docs.invalid/spec')
