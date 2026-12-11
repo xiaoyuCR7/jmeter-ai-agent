@@ -381,12 +381,14 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
         analysis = check_numbers(analysis, execution.summary, execution.id, comparison_numbers)
         if analysis.evidence_status == 'mismatch':
             # One rewrite with the wrong numbers named; kept only if it gets more of them right.
-            wrong = analysis.fact_check['mismatches']
+            wrong = (analysis.fact_check or {}).get('mismatches') or []
             rewritten = await analyzer.correct_numbers(wrong)
             if rewritten is not None:
                 rewritten.requirements_verdict = verdict
                 rewritten = check_numbers(rewritten, execution.summary, execution.id, comparison_numbers)
                 if len((rewritten.fact_check or {}).get('mismatches', [])) < len(wrong):
+                    if rewritten.fact_check is None:
+                        rewritten.fact_check = {}
                     rewritten.fact_check['corrected_from'] = len(wrong)
                     analysis = rewritten
         if recalled_exp_ids:

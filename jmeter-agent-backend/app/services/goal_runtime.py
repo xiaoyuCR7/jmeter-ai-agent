@@ -710,7 +710,7 @@ class GoalRuntime:
                     reason = "no_completed_execution" if not latest_preview else "no_new_completed_execution"
                     async with factory() as session:
                         goal = await session.get(WatchGoalModel, goal_id)
-                        if goal is not None:
+                        if goal is not None and goal.lease_owner == lease_token:
                             goal.last_run_at = finished
                             if goal.status == "active":
                                 goal.next_run_at = finished + timedelta(seconds=goal_interval)
@@ -1202,20 +1202,23 @@ class GoalRuntime:
                     serialized_run = serialize_run_log(run_log) if run_log is not None else None
 
                 if became_auto_paused:
-                    await notifications.send_goal_event(
-                        "goal.failed",
-                        {
-                            "goal_id": goal_id,
-                            "goal_name": goal_name,
-                            "project_id": goal_project_id,
-                            "test_plan_id": goal_plan_id,
-                            "consecutive_failures": failures,
-                            "status": "paused",
-                            "error": safe_err,
-                        },
-                        callback_url=goal_callback,
-                        subject_id=goal_id,
-                    )
+                    try:
+                        await notifications.send_goal_event(
+                            "goal.failed",
+                            {
+                                "goal_id": goal_id,
+                                "goal_name": goal_name,
+                                "project_id": goal_project_id,
+                                "test_plan_id": goal_plan_id,
+                                "consecutive_failures": failures,
+                                "status": "paused",
+                                "error": safe_err,
+                            },
+                            callback_url=goal_callback,
+                            subject_id=goal_id,
+                        )
+                    except Exception as notify_exc:
+                        logger.warning("Failed to send goal.failed notification for goal %s: %s", goal_id, notify_exc)
                 return {
                     "goal": serialized_goal,
                     "run": serialized_run,
