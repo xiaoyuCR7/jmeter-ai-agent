@@ -3,6 +3,8 @@
 They expose the same deterministic evidence the report page shows, so an
 external assistant (Claude Code, Cursor, …) analyses identical numbers.
 """
+import math
+
 from app.services.ai.agent.tool_registry import Tool
 from app.services.ai.agent.tools.jmeter import plan_run_preview
 from app.services.execution_lifecycle import validate_id
@@ -13,6 +15,15 @@ def _project(project_id: str):
     validate_id(project_id)
     if project_id not in store.projects:
         raise ValueError(f'Project not found: {project_id}')
+
+
+def _is_finite_number(val) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 async def get_performance_requirements(project_id: str) -> dict:
@@ -132,17 +143,17 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                 )
                 for attr, m_key in overall_attrs:
                     val = getattr(summary_obj, attr, None)
-                    if isinstance(val, (int, float)):
+                    if _is_finite_number(val):
                         _add_val(target['overall'], m_key, float(val))
                 for p_key, p_val in (getattr(summary_obj, 'percentiles', None) or {}).items():
-                    if isinstance(p_key, str) and isinstance(p_val, (int, float)):
+                    if isinstance(p_key, str) and _is_finite_number(p_val):
                         _add_val(target['overall'], canonical_map.get(p_key, p_key), float(p_val))
                 for lbl, metrics in (getattr(summary_obj, 'per_label', None) or {}).items():
                     if not isinstance(lbl, str) or not lbl or not isinstance(metrics, dict):
                         continue
                     lbl_bucket = target['labels'].setdefault(lbl, {})
                     for raw_m, val in metrics.items():
-                        if isinstance(raw_m, str) and isinstance(val, (int, float)):
+                        if isinstance(raw_m, str) and _is_finite_number(val):
                             _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
                 sm_obj = getattr(summary_obj, 'streaming_metrics', None)
                 if sm_obj is not None:
@@ -151,7 +162,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                             continue
                         lbl_bucket = target['labels'].setdefault(lbl, {})
                         for raw_m, val in metrics.items():
-                            if isinstance(raw_m, str) and isinstance(val, (int, float)):
+                            if isinstance(raw_m, str) and _is_finite_number(val):
                                 _add_val(lbl_bucket, canonical_map.get(raw_m, raw_m), float(val))
                     sm_overall = (
                         ('ttft_avg_ms', 'ttft_avg'),
@@ -164,16 +175,16 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                     )
                     for attr, m_key in sm_overall:
                         val = getattr(sm_obj, attr, None)
-                        if isinstance(val, (int, float)):
+                        if _is_finite_number(val):
                             _add_val(target['overall'], m_key, float(val))
                     for p_key, p_val in (getattr(sm_obj, 'ttft_percentiles', None) or {}).items():
-                        if isinstance(p_key, str) and isinstance(p_val, (int, float)):
+                        if isinstance(p_key, str) and _is_finite_number(p_val):
                             _add_val(target['overall'], f'ttft_{p_key}', float(p_val))
 
             evidence = await build_evidence(execution, execution.summary)
             for item in evidence.requirements.items:
                 m_key = canonical_map.get(item.metric, item.metric)
-                if not isinstance(item.expected, (int, float)):
+                if not _is_finite_number(item.expected):
                     continue
                 val_f = float(item.expected)
                 matched = [lbl for lbl in (getattr(item, 'matched_labels', None) or []) if isinstance(lbl, str) and lbl]
@@ -190,7 +201,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                     _add_val(lbl_bucket, m_key, val_f)
                 else:
                     _add_val(comparison_evidence['requirement']['overall'], m_key, val_f)
-            if isinstance(evidence.throughput_cap, (int, float)):
+            if _is_finite_number(evidence.throughput_cap):
                 _add_val(comparison_evidence['requirement']['overall'], 'throughput', float(evidence.throughput_cap))
             baseline_data = evidence.baseline if isinstance(evidence.baseline, dict) else {}
             for subject_key in ('baseline', 'previous'):
@@ -218,7 +229,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                         continue
                     raw_metric = row.get('metric')
                     val = row.get('baseline')
-                    if isinstance(raw_metric, str) and raw_metric and isinstance(val, (int, float)):
+                    if isinstance(raw_metric, str) and raw_metric and _is_finite_number(val):
                         m_key = canonical_map.get(raw_metric, raw_metric)
                         _add_val(comparison_evidence[subject_key]['overall'], m_key, float(val))
                 for row in comp.get('transactions') or []:
@@ -227,7 +238,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                     label = row.get('label') or row.get('transaction')
                     raw_metric = row.get('metric')
                     val = row.get('baseline')
-                    if isinstance(label, str) and label and isinstance(raw_metric, str) and raw_metric and isinstance(val, (int, float)):
+                    if isinstance(label, str) and label and isinstance(raw_metric, str) and raw_metric and _is_finite_number(val):
                         m_key = canonical_map.get(raw_metric, raw_metric)
                         lbl_bucket = comparison_evidence[subject_key]['labels'].setdefault(label, {})
                         _add_val(lbl_bucket, m_key, float(val))
@@ -381,7 +392,7 @@ async def verification_run_preview(args: dict) -> dict | None:
         source = await fact_ledger.load(hyp.source_execution_id)
         if source and isinstance(source.load, dict):
             threads = source.load.get('threads')
-    if isinstance(threads, (int, float)) and not isinstance(threads, bool) and int(threads) >= 1:
+    if _is_finite_number(threads) and int(threads) >= 1:
         preview['threads'] = int(threads)
     script_info = await run_preview({'jmx_path': plan.jmx_path})
     if isinstance(script_info, dict):
