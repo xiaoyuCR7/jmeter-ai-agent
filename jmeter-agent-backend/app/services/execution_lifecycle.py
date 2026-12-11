@@ -1125,11 +1125,11 @@ class ExecutionLifecycle:
                     execution.end_time = datetime.now()
                     await persist_execution(execution)
                     await self.emit('finished', execution)
+            self._prepared.discard(execution_id)
         finally:
             self._runtime_headers.pop(execution_id, None)
             self._runtime_target_urls.pop(execution_id, None)
             self._ticket_approved_executions.discard(execution_id)
-            self._prepared.discard(execution_id)
         return True
 
     async def shutdown(self):

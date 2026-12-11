@@ -291,7 +291,10 @@ async def run(
         run_dir.mkdir(parents=True)
         snapshot = run_dir / 'trial.jmx'
         snapshot.write_bytes(run_content)
-        result = await get_executor().execute(str(snapshot), trial_id, working_directory=str(source.parent), trial=True)
+        executor = get_executor()
+        result = await executor.execute(str(snapshot), trial_id, working_directory=str(source.parent), trial=True)
+        if getattr(executor, 'cleanup_failed', None) and executor.cleanup_failed(trial_id):
+            _schedule_trial_cleanup_retry(executor, trial_id)
         jtl = run_dir / 'result.jtl'
         samples = []
         if jtl.is_file() and jtl.stat().st_size:
@@ -475,3 +478,34 @@ def with_json_extractor(content: bytes, sampler: str, variable: str, expression:
         raise ValueError(tr('计划里找不到这个请求或提取器',
                             'The plan has no such request or extractor'))
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+_CLEANUP_RETRY_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _schedule_trial_cleanup_retry(executor, trial_id: str) -> None:
+    if trial_id in _CLEANUP_RETRY_TASKS:
+        return
+
+    async def _retry():
+        try:
+            for delay in (2.0, 5.0, 10.0, 20.0, 30.0):
+                await asyncio.sleep(delay)
+                if not executor.cleanup_failed(trial_id):
+                    return
+                stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
+                if stopper is None:
+                    return
+                if await stopper(trial_id):
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            logger.warning('Trial cleanup retry for %s failed: %s', trial_id, err)
+        finally:
+            _CLEANUP_RETRY_TASKS.pop(trial_id, None)
+
+    try:
+        _CLEANUP_RETRY_TASKS[trial_id] = asyncio.create_task(_retry())
+    except RuntimeError:
+        pass

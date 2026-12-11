@@ -83,9 +83,14 @@ class LessonStore:
                 with self._lock:
                     if not self._ready:
                         self._create(db)
+                        db.commit()
                         self._ready = True
-            yield db
-            db.commit()
+            try:
+                yield db
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         finally:
             db.close()
 

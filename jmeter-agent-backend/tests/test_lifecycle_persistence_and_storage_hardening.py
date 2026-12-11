@@ -427,3 +427,58 @@ async def test_concurrent_start_reanalysis_allows_only_one(tmp_path, monkeypatch
         post_run._reanalyses.pop(exec_id, None)
         post_run._starting_reanalyses.discard(exec_id)
         store.executions.pop(exec_id, None)
+
+
+def test_lesson_store_commits_initialization_before_delete_project_failure(tmp_path, monkeypatch):
+    from app.services.ai.memory.experience import Lesson, LessonStore
+
+    legacy = [
+        Lesson(id="leg-1", doc_type="known_issue", module="other-proj", title="Legacy", content="Keep me"),
+        Lesson(id="leg-2", doc_type="known_issue", module="del-proj", title="Delete", content="Target"),
+    ]
+    monkeypatch.setattr("app.services.ai.memory.experience._legacy_lessons", lambda: list(legacy))
+    ls = LessonStore(db_path=str(tmp_path / "lessons.db"))
+    ls._adopt = True
+
+    def boom(_db, _lid):
+        raise RuntimeError("simulated fts delete failure")
+
+    monkeypatch.setattr(ls, "_fts_delete", boom)
+    with pytest.raises(RuntimeError, match="simulated fts delete failure"):
+        ls.delete_project("del-proj")
+
+    # Initialization and legacy imports were committed prior to delete_project, and failed delete rolled back cleanly.
+    assert ls.get("leg-1") is not None
+    assert ls.get("leg-2") is not None
+
+
+@pytest.mark.asyncio
+async def test_cancel_retains_prepared_when_terminal_persistence_fails(monkeypatch):
+    from app.models.schemas import TestExecutionInfo, TestExecutionStatus
+    from app.services.execution_lifecycle import ExecutionLifecycle
+    from app.services.storage import store
+
+    lc = ExecutionLifecycle()
+    exec_id = "exec-cancel-persist-fail"
+    store.executions[exec_id] = TestExecutionInfo(
+        id=exec_id,
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        status=TestExecutionStatus.RUNNING,
+    )
+    lc._prepared.add(exec_id)
+    lc._runtime_headers[exec_id] = {"Authorization": "Bearer secret"}
+
+    async def fail_persist(_execution):
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr("app.services.execution_lifecycle.persist_execution", fail_persist)
+    monkeypatch.setattr("app.services.execution_lifecycle.get_executor", lambda: object())
+    try:
+        with pytest.raises(RuntimeError, match="db unavailable"):
+            await lc.cancel(exec_id)
+        assert exec_id in lc._prepared
+        assert exec_id not in lc._runtime_headers
+    finally:
+        store.executions.pop(exec_id, None)
+        lc._prepared.discard(exec_id)
