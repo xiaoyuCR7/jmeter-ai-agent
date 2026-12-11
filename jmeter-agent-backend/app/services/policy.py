@@ -403,7 +403,7 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
         if tag == "ThreadGroup":
             enabled_groups += 1
         threads_text = _prop_text(group, "ThreadGroup.num_threads")
-        if threads_text.isdigit():
+        if threads_text.isascii() and threads_text.isdigit():
             total_threads += int(threads_text)
         else:
             has_unresolved_threads = True
@@ -412,7 +412,12 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
         if scheduler == "true":
             duration_text = _prop_text(group, "ThreadGroup.duration")
             delay_text = _prop_text(group, "ThreadGroup.delay") or "0"
-            if duration_text.isdigit() and delay_text.isdigit():
+            if (
+                duration_text.isascii()
+                and duration_text.isdigit()
+                and delay_text.isascii()
+                and delay_text.isdigit()
+            ):
                 group_seconds = int(delay_text) + int(duration_text)
                 max_scheduled = max(max_scheduled or 0, group_seconds)
             else:
@@ -421,7 +426,7 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
             for sub in group.iter():
                 if sub.get("name") == "LoopController.loops":
                     val = (sub.text or "").strip()
-                    if not val.isdigit() or int(val) <= 0:
+                    if not (val.isascii() and val.isdigit()) or int(val) <= 0:
                         has_unbounded_duration = True
                 if sub.get("name") == "LoopController.continue_forever":
                     val = (sub.text or "").strip().lower()
@@ -783,7 +788,7 @@ def _inspect_plan_context(
                 ctx.has_unbounded_duration = True
                 num_steps = 0
             else:
-                num_steps = 1 if max_t <= start_t else (math.floor((max_t - start_t) / step_t) + 1)
+                num_steps = 1 if max_t <= start_t else ((max_t - start_t) // step_t + 1)
         if num_steps > 0:
             raw_confirm = arguments.get("confirm_stop", True)
             confirm_runs = 1 if bool(raw_confirm) else 0

@@ -294,14 +294,18 @@ async def _update_jmx_tree_locked(plan, request):
             raise
         return {"success": True, "message": "JMX updated successfully"}
     except Exception as error:
-        if not published and os.path.exists(temp_path):
-            os.remove(temp_path)
         if isinstance(error, (ServiceError, HTTPException)):
             raise
         if isinstance(error, ValueError):
             raise HTTPException(status_code=400, detail=str(error)) from error
         logger.exception("Failed to update JMX for plan %s", plan.id)
         raise HTTPException(status_code=500, detail=f"Failed to update JMX: {type(error).__name__}") from error
+    finally:
+        if not published and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 @router.get("/test-plans/{plan_id}/parse")

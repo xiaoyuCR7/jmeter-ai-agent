@@ -117,9 +117,11 @@ async def mcp_streamable_http(request: Request):
     finally:
         stop_left.set()
         left.cancel()
-        if not work.done():
+        work_cancelled = not work.done()
+        if work_cancelled:
             work.cancel()
-        await asyncio.gather(left, return_exceptions=True)
+        pending = [left, work] if work_cancelled else [left]
+        await asyncio.gather(*pending, return_exceptions=True)
     if work.cancelled() or not work.done():
         await asyncio.gather(work, return_exceptions=True)
         return Response(status_code=204)

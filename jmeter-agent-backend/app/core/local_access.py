@@ -52,9 +52,16 @@ def get_token() -> str:
     token = secrets.token_urlsafe(32)
     # Replaced atomically so a concurrent reader never sees a partial token.
     descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.local_access_')
-    with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
-        file.write(token)
-    os.replace(temporary, path)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
+            file.write(token)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
     # Leave generation branch uncached so a concurrent writer's file metadata is never paired with our token.
     _TOKEN_CACHE = None
     return token

@@ -234,12 +234,14 @@ def _run_git_readonly(
         assert proc_p.stderr is not None
         total_err = 0
         try:
-            while total_err < _MAX_STDERR_BYTES:
-                chunk = proc_p.stderr.read(min(1024, _MAX_STDERR_BYTES - total_err))
+            while True:
+                chunk = proc_p.stderr.read(4096)
                 if not chunk:
                     break
-                stderr_chunks.append(chunk)
-                total_err += len(chunk)
+                if total_err < _MAX_STDERR_BYTES:
+                    keep = chunk[: _MAX_STDERR_BYTES - total_err]
+                    stderr_chunks.append(keep)
+                    total_err += len(keep)
         except OSError:
             pass
 

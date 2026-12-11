@@ -36,7 +36,9 @@ def configure_logging() -> None:
     path = log_file()
     if path:
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             handlers.append(RotatingFileHandler(path, maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding='utf-8'))
         except OSError as error:
             # A read-only folder must not stop the app; the console still gets everything.
