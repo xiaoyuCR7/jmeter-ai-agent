@@ -26,14 +26,68 @@ describe('save before run', () => {
     const api = { saveTestPlanTree: vi.fn(), executeTest: vi.fn().mockResolvedValue({}) }
     if (saved) api.saveTestPlanTree.mockResolvedValue({})
     else api.saveTestPlanTree.mockRejectedValue(new Error('save failed'))
-    const context = { api, saving: ref(false), running: ref(false), planId: ref('plan'),
+    const context = { api, saving: ref(false), running: ref(false), planId: ref('plan'), loadedPlanId: ref('plan'),
       planName: ref('name'), treeData: ref(null), buildTreeFromEndpoints: () => ({ children: [] }),
       ElMessage: { success: vi.fn(), error: vi.fn() }, t: (key: string) => key,
       router: { push: vi.fn() } }
-    const { handleRun } = setupFunctions('TestCaseEditor', ['handleSave', 'handleRun'], context)
+    const { handleRun } = setupFunctions(
+      'TestCaseEditor',
+      ['disposed', 'planLoadSeq', 'saveSeq', 'handleSave', 'handleRun'],
+      context,
+    )
     await handleRun()
     expect(api.executeTest).toHaveBeenCalledTimes(saved ? 1 : 0)
     expect(context.running.value).toBe(false)
+  })
+
+  it('ignores stale save completion after switching to another plan', async () => {
+    let resolveSave!: () => void
+    const api = {
+      saveTestPlanTree: vi.fn(() => new Promise<void>(resolve => { resolveSave = resolve })),
+      executeTest: vi.fn(),
+    }
+    const planATree = { id: 'tree-a', children: [] }
+    const planBTree = { id: 'tree-b', children: [] }
+    const context: Record<string, any> = {
+      api,
+      saving: ref(false),
+      running: ref(false),
+      planId: ref('plan-a'),
+      loadedPlanId: ref('plan-a'),
+      planName: ref('Plan A'),
+      treeData: ref(planATree),
+      buildTreeFromEndpoints: () => planATree,
+      ElMessage: { success: vi.fn(), error: vi.fn() },
+      t: (key: string) => key,
+      router: { push: vi.fn() },
+      disposed: false,
+      planLoadSeq: 1,
+      saveSeq: 0,
+    }
+    const { handleSave } = setupFunctions('TestCaseEditor', ['handleSave'], context)
+    const pendingSave = handleSave()
+    expect(api.saveTestPlanTree).toHaveBeenCalledWith('plan-a', { tree: planATree })
+
+    // Simulate route reload to plan B while plan A save is still in flight
+    context.planId.value = 'plan-b'
+    context.loadedPlanId.value = null
+    context.planLoadSeq += 1
+    context.saveSeq += 1
+    context.saving.value = false
+
+    // Saving is blocked while plan B is still loading (loadedPlanId !== planId)
+    await expect(handleSave()).resolves.toBe(false)
+    expect(api.saveTestPlanTree).toHaveBeenCalledTimes(1)
+
+    // Now plan B finishes loading
+    context.treeData.value = planBTree
+    context.loadedPlanId.value = 'plan-b'
+
+    resolveSave()
+    await expect(pendingSave).resolves.toBe(false)
+    expect(context.treeData.value).toBe(planBTree)
+    expect(context.ElMessage.success).not.toHaveBeenCalled()
+    expect(context.saving.value).toBe(false)
   })
 })
 

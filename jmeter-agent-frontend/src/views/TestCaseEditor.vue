@@ -22,10 +22,10 @@
         />
       </div>
       <div v-if="viewMode === 'form'" class="toolbar-right">
-        <el-button @click="handleSave" :loading="saving">
+        <el-button @click="handleSave" :loading="saving" :disabled="!canSave">
           <el-icon><DocumentChecked /></el-icon> {{ t('editor.save') }}
         </el-button>
-        <el-button type="primary" @click="handleRun" :loading="running">
+        <el-button type="primary" @click="handleRun" :loading="running" :disabled="!canSave">
           <el-icon><VideoPlay /></el-icon> {{ t('editor.run') }}
         </el-button>
         <el-button @click="handleViewSource">
@@ -77,7 +77,7 @@
               </span>
             </div>
             <div class="main-view-actions">
-              <el-button size="small" @click="handleSave" :loading="saving">{{ t('editor.save') }}</el-button>
+              <el-button size="small" @click="handleSave" :loading="saving" :disabled="!canSave">{{ t('editor.save') }}</el-button>
               <el-button v-if="mainView === 'debug'" type="primary" size="small" @click="handleSend" :loading="sending">
                 {{ t('editor.send') }}
               </el-button>
@@ -252,7 +252,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, reactive, onMounted, watch } from 'vue'
+import { ref, computed, reactive, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -316,6 +316,8 @@ const testcaseTab = ref('preScript')
 const debugResponse = ref<DebugResponse | null>(null)
 
 // Tree data (raw JMX tree)
+const loadedPlanId = ref<string | null>(null)
+const canSave = computed(() => Boolean(planId.value && loadedPlanId.value === planId.value))
 const treeData = ref<any>(null)
 const threadGroupNode = ref<any>(null)
 
@@ -447,6 +449,18 @@ const viewModeOptions = computed(() => [
   { label: t('editor.view.tree'), value: 'tree' },
 ])
 
+let disposed = false
+let planLoadSeq = 0
+let projectLoadSeq = 0
+let saveSeq = 0
+
+onUnmounted(() => {
+  disposed = true
+  planLoadSeq += 1
+  projectLoadSeq += 1
+  saveSeq += 1
+})
+
 async function switchView(mode: string | number | boolean) {
   if (mode === viewMode.value) return
   switchingView.value = true
@@ -460,48 +474,72 @@ async function switchView(mode: string | number | boolean) {
       await loadPlan()
       viewMode.value = 'form'
     }
+  } catch (e: any) {
+    ElMessage.error(e?.message || t('editor.message.saveFailed', { msg: '' }))
   } finally {
     switchingView.value = false
   }
 }
 
 // === Lifecycle ===
-onMounted(async () => {
-  await loadPlan()
-  if (projectId.value) {
-    await loadEnvironments()
-    await loadProject()
+watch([planId, projectId], async ([newPlanId, newProjectId], [oldPlanId, oldProjectId] = ['', '']) => {
+  if (newPlanId && newPlanId !== oldPlanId) {
+    await loadPlan()
+  } else if (!newPlanId) {
+    loadedPlanId.value = null
   }
-})
+  if (newProjectId && newProjectId !== oldProjectId) {
+    await Promise.all([loadEnvironments(), loadProject()])
+  } else if (!newProjectId) {
+    envList.value = []
+    activeEnvId.value = null
+    activeEnv.value = null
+    projectName.value = ''
+  }
+}, { immediate: true })
 
-watch(selectedEndpointId, (newId) => {
+watch([selectedEndpointId, endpoints], ([newId]) => {
   if (newId && endpoints.value.has(newId)) {
     selectedEndpoint.value = endpoints.value.get(newId)
-  } else if (!newId) {
+  } else {
     selectedEndpoint.value = null
   }
 })
 
 // === Data Loading ===
 async function loadPlan() {
+  const targetPlanId = planId.value
+  if (!targetPlanId) {
+    loadedPlanId.value = null
+    return
+  }
+  const seq = ++planLoadSeq
+  loadedPlanId.value = null
+  saveSeq += 1
+  saving.value = false
   try {
-    const res = await api.parseTestPlan(planId.value)
+    const res = await api.parseTestPlan(targetPlanId)
+    if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return
     treeData.value = res.data
+    loadedPlanId.value = targetPlanId
     if (res.data) {
       planName.value = res.data.testname || t('editor.defaultPlanName')
       parseTreeToEndpoints(res.data)
     }
   } catch (e: any) {
+    if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return
     ElMessage.error(t('editor.message.loadPlanFailed', { msg: e.response?.data?.detail || e.message }))
   }
 }
 
 async function loadEnvironments() {
+  const targetProjectId = projectId.value
+  if (!targetProjectId) return
+  const seq = ++projectLoadSeq
   try {
-    const res = await api.getProjectEnvironments(projectId.value)
-    if (res.data?.environments) {
-      envList.value = res.data.environments
-    }
+    const res = await api.getProjectEnvironments(targetProjectId)
+    if (disposed || seq !== projectLoadSeq || projectId.value !== targetProjectId) return
+    envList.value = res.data?.environments || []
     if (res.data?.active_id) {
       activeEnvId.value = res.data.active_id
       const found = envList.value.find(e => e.id === res.data.active_id)
@@ -509,15 +547,24 @@ async function loadEnvironments() {
     } else if (envList.value.length > 0) {
       activeEnvId.value = envList.value[0].id
       activeEnv.value = envList.value[0]
+    } else {
+      activeEnvId.value = null
+      activeEnv.value = null
     }
   } catch {
+    if (disposed || seq !== projectLoadSeq || projectId.value !== targetProjectId) return
     envList.value = []
+    activeEnvId.value = null
+    activeEnv.value = null
   }
 }
 
 async function loadProject() {
+  const targetProjectId = projectId.value
+  if (!targetProjectId) return
   try {
-    const res = await api.getProject(projectId.value)
+    const res = await api.getProject(targetProjectId)
+    if (disposed || projectId.value !== targetProjectId) return
     projectName.value = res.data?.name || ''
   } catch { /* ignore */ }
 }
@@ -550,10 +597,13 @@ function parseTreeToEndpoints(tree: any) {
   Object.assign(threadGroupConfig, readThreadGroupConfig(threadGroupNode.value))
   Object.assign(csvDatasetConfig, readCsvConfig(csvHolder(tree, threadGroupNode.value)?.children?.find(isCsvDataset)))
 
-  // Select first endpoint
+  // Select first endpoint, or clear stale selection when no endpoints remain
   if (endpoints.value.size > 0) {
     const firstKey = endpoints.value.keys().next().value as string
     if (firstKey) selectEndpoint(firstKey)
+  } else {
+    selectedEndpointId.value = null
+    selectedEndpoint.value = null
   }
 }
 
@@ -618,19 +668,32 @@ async function handleSend() {
 
 // === Save / Run ===
 async function handleSave() {
+  const targetPlanId = planId.value
+  if (!targetPlanId || loadedPlanId.value !== targetPlanId) {
+    return false
+  }
+  const loadSeq = planLoadSeq
+  const currentSaveSeq = ++saveSeq
   saving.value = true
   try {
     const tree = buildTreeFromEndpoints()
-    await api.saveTestPlanTree(planId.value, { tree })
+    await api.saveTestPlanTree(targetPlanId, { tree })
+    if (disposed || loadSeq !== planLoadSeq || planId.value !== targetPlanId) {
+      return false
+    }
     // Refresh local state
     treeData.value = tree
     ElMessage.success(t('editor.message.saveSuccess'))
     return true
   } catch (e: any) {
-    ElMessage.error(t('editor.message.saveFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && loadSeq === planLoadSeq && planId.value === targetPlanId) {
+      ElMessage.error(t('editor.message.saveFailed', { msg: e.response?.data?.detail || e.message }))
+    }
     return false
   } finally {
-    saving.value = false
+    if (!disposed && currentSaveSeq === saveSeq) {
+      saving.value = false
+    }
   }
 }
 
