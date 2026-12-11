@@ -1,7 +1,9 @@
+import asyncio
 import json
 import psutil
 import pytest
 
+from app.models.schemas import check_base_url
 from app.services.jmeter import environment, load_variants, run_guard
 from app.services.jmeter.executor import JMeterExecutor, PID_FILE, stop_recorded_process
 from app.services.jmeter.report_parser import ReportParser
@@ -120,9 +122,8 @@ def test_report_parser_handles_bom_non_utf8_nul_and_truncated_xml(tmp_path):
         '<httpSample t="90" lb="/truncated"',
         encoding="utf-8",
     )
-    xml_summary = parser.parse_jtl(str(xml_jtl))
-    assert xml_summary.total_requests == 1
-    assert set(xml_summary.per_label.keys()) == {"/a"}
+    with pytest.raises(ValueError, match="Truncated or malformed XML JTL"):
+        parser.parse_jtl(str(xml_jtl))
 
 
 def test_resource_monitor_zero_history_and_scheduler_zero_thresholds():
@@ -147,3 +148,57 @@ def test_environment_invalid_port_scrub_malformed_xml_and_scale_threads_bool(tmp
 
     with pytest.raises(ValueError):
         load_variants.scale_threads(b"<jmeterTestPlan/>", True)
+
+
+def test_check_base_url_and_environment_apply_reject_invalid_port():
+    with pytest.raises(ValueError, match="端口不合法"):
+        check_base_url("https://api.example.com:99999/v1")
+
+    valid_jmx = (
+        b'<jmeterTestPlan><hashTree><TestPlan/><hashTree>'
+        b'<HTTPSamplerProxy><stringProp name="HTTPSampler.domain">orig.example.com</stringProp></HTTPSamplerProxy>'
+        b'<hashTree/></hashTree></hashTree></jmeterTestPlan>'
+    )
+    with pytest.raises(ValueError):
+        environment.apply(
+            valid_jmx,
+            {
+                "base_url": "https://api.example.com:99999/v1",
+                "headers": {"Authorization": "Bearer secret-token"},
+                "secret_keys": ["Authorization"],
+            },
+            [],
+        )
+
+
+def test_run_guard_window_trim_removes_out_of_order_expired_samples():
+    win = run_guard.Window(seconds=10)
+    win.add(stamp=20_000, success=True, elapsed=50)
+    win.add(stamp=1_000, success=False, elapsed=100)
+    win.add(stamp=15_000, success=True, elapsed=60)
+    win.trim(now_ms=20_000)
+    assert [s[0] for s in win.samples] == [20_000, 15_000]
+    assert win.error_rate() == 0.0
+
+
+def test_scheduler_hold_until_ready_uses_scheduler_thresholds():
+    mon = ResourceMonitor(cpu_threshold=80.0, memory_threshold=85.0)
+    snap = ResourceSnapshot(
+        cpu_percent=10.0,
+        memory_percent=20.0,
+        memory_used_gb=1.0,
+        memory_total_gb=8.0,
+        disk_percent=30.0,
+    )
+    mon.snapshot = lambda: snap  # type: ignore[method-assign]
+    sched = TestScheduler(
+        monitor=mon,
+        cpu_threshold=0.0,
+        memory_threshold=0.0,
+        max_wait_seconds=0.05,
+    )
+    reason = asyncio.run(sched.hold_until_ready())
+    assert reason is not None
+    assert "Timed out waiting for resources" in reason
+    assert mon.cpu_threshold == 80.0
+    assert mon.memory_threshold == 85.0

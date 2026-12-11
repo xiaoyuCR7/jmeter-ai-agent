@@ -227,7 +227,12 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
     """The run's copy of the plan under ``environment`` (with real secret values), and what changed."""
     secret = set(environment.get('secret_keys') or [])
     headers, variables = environment.get('headers') or {}, environment.get('variables') or {}
-    target = _origin(environment.get('base_url') or '')
+    raw_base_url = (environment.get('base_url') or '').strip()
+    target = _origin(raw_base_url)
+    if raw_base_url and target is None:
+        raise ValueError(tr(
+            f'环境地址「{raw_base_url}」不合法，已中止应用环境配置',
+            f'Environment base_url "{raw_base_url}" is invalid; aborting environment application'))
     applied = {'base_url': environment.get('base_url') or '', 'hosts_replaced': [], 'note': None,
                'headers': sorted(headers), 'variables': sorted(variables), 'plan_headers_overridden': 0}
     if target is None and not headers and not variables and MARK.encode() not in content:

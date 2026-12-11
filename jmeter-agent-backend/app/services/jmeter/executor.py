@@ -374,19 +374,28 @@ class JMeterExecutor:
             info.error_message = str(error)
         finally:
             info.end_time = datetime.now()
+            caller_cancelled = False
             try:
                 if monitor is not None:
                     monitor.cancel()
                     try:
                         await asyncio.gather(monitor, return_exceptions=True)
                     except asyncio.CancelledError:
-                        pass
+                        caller_cancelled = True
                 # Docker CLI exit alone does not prove that its daemon-owned container
                 # exited (for example, the client connection may have been lost).
                 with self._registry_lock:
                     still_owned = self._running_processes.get(execution_id) is entry
                 if entry.get('container_name') and still_owned:
-                    await asyncio.to_thread(self._kill_process, execution_id)
+                    try:
+                        await asyncio.shield(asyncio.to_thread(self._kill_process, execution_id))
+                    except asyncio.CancelledError:
+                        caller_cancelled = True
+                        # Keep ownership in _running_processes while worker cleanup is still in flight.
+                        entry['cleanup_failed'] = True
+                        raise
+                if caller_cancelled:
+                    raise asyncio.CancelledError
             finally:
                 process = entry.get('process')
                 # Retain ownership when termination failed, so a later cancel can retry.

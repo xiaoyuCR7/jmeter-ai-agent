@@ -49,8 +49,9 @@ class Window:
         return sum(sample[2] for sample in self.samples) / len(self.samples) if self.samples else 0.0
 
     def trim(self, now_ms: int) -> None:
-        while self.samples and self.samples[0][0] < now_ms - self.seconds * 1000:
-            self.samples.popleft()
+        cutoff = now_ms - self.seconds * 1000
+        if self.samples:
+            self.samples = deque(sample for sample in self.samples if sample[0] >= cutoff)
 
     def error_rate(self) -> float:
         return 100.0 * sum(1 for sample in self.samples if not sample[1]) / len(self.samples) if self.samples else 0.0

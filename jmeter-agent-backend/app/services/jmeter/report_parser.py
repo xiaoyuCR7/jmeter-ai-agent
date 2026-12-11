@@ -176,8 +176,8 @@ class ReportParser:
                     threads=self._safe_int(sample.get("na")),
                 )
                 sample.clear()
-        except ET.ParseError:
-            logger.warning("Truncated or malformed XML JTL; keeping samples parsed so far")
+        except ET.ParseError as exc:
+            raise ValueError(f"Truncated or malformed XML JTL: {exc}") from exc
 
     def _analyze_trend(self, segments: list) -> Optional[PerformanceTrend]:
         """分析性能趋势"""

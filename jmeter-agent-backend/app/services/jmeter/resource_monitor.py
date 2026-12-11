@@ -157,6 +157,8 @@ class ResourceMonitor:
         self,
         timeout: float = 300.0,
         check_interval: float = 5.0,
+        cpu_threshold: Optional[float] = None,
+        memory_threshold: Optional[float] = None,
     ) -> bool:
         """Block until resources are within safe thresholds.
 
@@ -165,15 +167,19 @@ class ResourceMonitor:
         Args:
             timeout: Maximum seconds to wait.
             check_interval: Seconds between checks.
+            cpu_threshold: Optional CPU threshold override for this wait.
+            memory_threshold: Optional memory threshold override for this wait.
         """
         if not math.isfinite(timeout) or not math.isfinite(check_interval) or timeout <= 0 or check_interval <= 0:
             raise ValueError('Timeout and check interval must be finite and positive')
+        cpu_limit = self.cpu_threshold if cpu_threshold is None else cpu_threshold
+        mem_limit = self.memory_threshold if memory_threshold is None else memory_threshold
         start = time.monotonic()
         while time.monotonic() - start < timeout:
             snap = await asyncio.to_thread(self.snapshot)
             with self._lock:
                 self._latest_snapshot = snap
-            if self._is_snapshot_healthy(snap):
+            if snap.cpu_percent <= cpu_limit and snap.memory_percent <= mem_limit:
                 return True
             remaining = timeout - (time.monotonic() - start)
             if remaining <= 0:
