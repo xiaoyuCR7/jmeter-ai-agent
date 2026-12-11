@@ -184,7 +184,10 @@ def _serialize_ticket(row) -> dict:
 def _redact_callback_url(url: str) -> str:
     """Keep only scheme and host[:port] so tokenized callback URLs are never persisted in tickets."""
     from urllib.parse import urlsplit
-    parts = urlsplit(url.strip())
+    try:
+        parts = urlsplit((url or '').strip())
+    except ValueError:
+        return '<redacted>'
     if not parts.scheme or not parts.hostname:
         return '<redacted>'
     host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
@@ -205,7 +208,10 @@ _SAFE_KEY_NAMES = frozenset({'api_key_env', 'max_tokens'})
 def _redact_url_credentials(url: str) -> str:
     """Keep scheme://host[:port]/path and strip userinfo, query string, and fragment."""
     from urllib.parse import urlsplit
-    parts = urlsplit(url.strip())
+    try:
+        parts = urlsplit((url or '').strip())
+    except ValueError:
+        return '<redacted>'
     if not parts.scheme or not parts.hostname:
         return '<redacted>'
     host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname

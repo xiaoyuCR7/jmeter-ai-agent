@@ -70,8 +70,8 @@ class ResourceMonitor:
         cpu_threshold: Optional[float] = None,
         memory_threshold: Optional[float] = None,
     ):
-        self.cpu_threshold = cpu_threshold or settings.RESOURCE_CPU_THRESHOLD
-        self.memory_threshold = memory_threshold or settings.RESOURCE_MEMORY_THRESHOLD
+        self.cpu_threshold = settings.RESOURCE_CPU_THRESHOLD if cpu_threshold is None else cpu_threshold
+        self.memory_threshold = settings.RESOURCE_MEMORY_THRESHOLD if memory_threshold is None else memory_threshold
 
         self._monitoring = False
         self._monitor_task: Optional[asyncio.Task] = None
@@ -125,6 +125,12 @@ class ResourceMonitor:
 
     # ── health checks ────────────────────────────────────────
 
+    def _is_snapshot_healthy(self, snap: ResourceSnapshot) -> bool:
+        return (
+            snap.cpu_percent <= self.cpu_threshold
+            and snap.memory_percent <= self.memory_threshold
+        )
+
     def is_safe(self, use_average: bool = True) -> bool:
         """Check if the system is healthy enough to start a test.
 
@@ -138,7 +144,7 @@ class ResourceMonitor:
             snap = self._latest_snapshot
         else:
             snap = self.snapshot()
-        return snap.is_healthy
+        return self._is_snapshot_healthy(snap)
 
     async def wait_until_safe(
         self,
@@ -159,7 +165,7 @@ class ResourceMonitor:
         while time.monotonic() - start < timeout:
             snap = await asyncio.to_thread(self.snapshot)
             self._latest_snapshot = snap
-            if snap.is_healthy:
+            if self._is_snapshot_healthy(snap):
                 return True
             await asyncio.sleep(check_interval)
         return False
@@ -222,7 +228,7 @@ class ResourceMonitor:
                 if len(self._history) > self._max_history:
                     self._history = self._history[-self._max_history:]
 
-                if not snap.is_healthy and self._warn_callback:
+                if not self._is_snapshot_healthy(snap) and self._warn_callback:
                     self._warn_callback(snap)
             except Exception:
                 pass  # never let monitoring crash the app

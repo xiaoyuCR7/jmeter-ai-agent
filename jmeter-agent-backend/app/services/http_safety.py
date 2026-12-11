@@ -77,7 +77,10 @@ def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, all
 
 def sanitize_url(url: str) -> str:
     """Return ``scheme://host[:port]/path`` with query, fragment, and userinfo stripped."""
-    parts = urlsplit((url or "").strip())
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return ""
     if not parts.scheme or not parts.hostname:
         return ""
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
