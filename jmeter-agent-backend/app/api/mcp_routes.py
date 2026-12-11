@@ -113,6 +113,7 @@ async def mcp_streamable_http(request: Request):
         left.cancel()
         if not work.done():
             work.cancel()
+        await asyncio.gather(left, return_exceptions=True)
     if work.cancelled() or not work.done():
         await asyncio.gather(work, return_exceptions=True)
         return Response(status_code=204)
@@ -120,7 +121,8 @@ async def mcp_streamable_http(request: Request):
     if response is None:
         return Response(status_code=202)
     # Stateless apart from telling clients apart: the ID only scopes cancellation, so it is not checked.
-    initialized = "protocolVersion" in response.get("result", {})
+    result = response.get("result")
+    initialized = isinstance(result, dict) and "protocolVersion" in result
     headers = {"Mcp-Session-Id": secrets.token_urlsafe(16)} if initialized else None
     return JSONResponse(response, headers=headers)
 

@@ -105,14 +105,18 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
         ):
             tpot = (elapsed_ms - ttft) / (out_tokens - 1)
         if tpot is not None and tpot >= 0 and (out_tokens >= 2 or rec.get("tpot_ms") is not None):
-            b["tpot_hist"][max(0, int(round(tpot * 10)))] += 1
-            b["tpot_sum"] += tpot
-            b["tpot_count"] += 1
+            scaled_tpot = tpot * 10
+            if math.isfinite(scaled_tpot):
+                b["tpot_hist"][max(0, int(round(scaled_tpot)))] += 1
+                b["tpot_sum"] += tpot
+                b["tpot_count"] += 1
 
         tps = _num(rec.get("tokens_per_sec"))
         if tps is None and out_tokens > 0 and elapsed_ms is not None and elapsed_ms > 0:
-            tps = out_tokens / (elapsed_ms / 1000.0)
-        if tps is not None and tps >= 0:
+            elapsed_s = elapsed_ms / 1000.0
+            if elapsed_s > 0:
+                tps = out_tokens / elapsed_s
+        if tps is not None and math.isfinite(tps) and tps >= 0:
             b["per_stream_tps_sum"] += tps
             b["per_stream_tps_count"] += 1
 
