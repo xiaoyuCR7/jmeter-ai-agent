@@ -491,6 +491,8 @@ class JMeterExecutor:
         remapped = list(command[1:])
         for option, target in [('-t', '/input/test.jmx'), ('-l', '/output/result.jtl'),
                                ('-j', '/output/jmeter.log'), ('-o', '/output/html')]:
+            if option == '-o' and option not in remapped:
+                continue
             index = remapped.index(option) + 1
             original = remapped[index]
             if option in ('-l', '-j'):
