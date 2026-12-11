@@ -292,13 +292,13 @@ class FactLedger(MemoryDatabase):
                 )
                 await db.commit()
                 return True
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
                 logger.warning('Failed to mark fact %s as pruned: %s', execution_id, e)
                 try:
                     await db.rollback()
                 except Exception:
                     await self.close()
-                if raise_on_error:
+                if isinstance(e, asyncio.CancelledError) or raise_on_error:
                     raise
                 return False
 
@@ -502,14 +502,21 @@ class FactLedger(MemoryDatabase):
         await self._ensure_table()
         async with self._get_lock():
             db = await self._get_db()
-            cursor = await db.execute(
-                "DELETE FROM fact_sheets WHERE project_id = ? "
-                "OR (json_valid(facts_json) AND json_extract(facts_json, '$.project_id') = ?) "
-                "OR execution_id IN (SELECT value FROM json_each(?))",
-                (project_id, project_id, json.dumps(execution_ids)),
-            )
-            await db.commit()
-            return cursor.rowcount
+            try:
+                cursor = await db.execute(
+                    "DELETE FROM fact_sheets WHERE project_id = ? "
+                    "OR (json_valid(facts_json) AND json_extract(facts_json, '$.project_id') = ?) "
+                    "OR execution_id IN (SELECT value FROM json_each(?))",
+                    (project_id, project_id, json.dumps(execution_ids)),
+                )
+                await db.commit()
+                return cursor.rowcount
+            except (Exception, asyncio.CancelledError):
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                raise
 
     async def annotate(self, execution_id: str, *, only_missing: bool = False, **fields) -> bool:
         """Add context recorded after the fact (project, environment, load); the measurements stay as they were.
@@ -544,12 +551,19 @@ class FactLedger(MemoryDatabase):
                 set_clauses.append('test_plan_id = ?')
                 params.append(str(data.get('module') or ''))
             params.append(execution_id)
-            await db.execute(
-                f"UPDATE fact_sheets SET {', '.join(set_clauses)} WHERE execution_id = ?",
-                tuple(params),
-            )
-            await db.commit()
-            return True
+            try:
+                await db.execute(
+                    f"UPDATE fact_sheets SET {', '.join(set_clauses)} WHERE execution_id = ?",
+                    tuple(params),
+                )
+                await db.commit()
+                return True
+            except (Exception, asyncio.CancelledError):
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                raise
 
     async def without_project(self) -> set:
         """Runs whose fact was recorded before facts carried a project."""

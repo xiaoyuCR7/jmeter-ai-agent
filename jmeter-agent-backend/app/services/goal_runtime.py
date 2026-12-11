@@ -1096,39 +1096,45 @@ class GoalRuntime:
                     serialized_run = serialize_run_log(run_log) if run_log is not None else None
 
                 if became_recovered:
-                    await notifications.send_goal_event(
-                        "goal.recovered",
-                        {
-                            "goal_id": goal_id,
-                            "goal_name": goal_name,
-                            "project_id": goal_project_id,
-                            "test_plan_id": goal_plan_id,
-                            "execution_id": latest_exec_id,
-                            "previous_gate_status": prev_gate_status,
-                            "gate_status": report.gate_status,
-                            "summary_metrics": dict(report.summary_metrics or {}),
-                            "narrative": notifications._clip(report.narrative or "", notifications.CONCLUSION_LIMIT),
-                        },
-                        callback_url=goal_callback,
-                        subject_id=goal_id,
-                    )
+                    try:
+                        await notifications.send_goal_event(
+                            "goal.recovered",
+                            {
+                                "goal_id": goal_id,
+                                "goal_name": goal_name,
+                                "project_id": goal_project_id,
+                                "test_plan_id": goal_plan_id,
+                                "execution_id": latest_exec_id,
+                                "previous_gate_status": prev_gate_status,
+                                "gate_status": report.gate_status,
+                                "summary_metrics": dict(report.summary_metrics or {}),
+                                "narrative": notifications._clip(report.narrative or "", notifications.CONCLUSION_LIMIT),
+                            },
+                            callback_url=goal_callback,
+                            subject_id=goal_id,
+                        )
+                    except Exception as notify_exc:
+                        logger.warning("Failed to send goal.recovered notification for %s: %s", goal_id, notify_exc)
 
                 if became_completed:
-                    await notifications.send_goal_event(
-                        "goal.completed",
-                        {
-                            "goal_id": goal_id,
-                            "goal_name": goal_name,
-                            "project_id": goal_project_id,
-                            "test_plan_id": goal_plan_id,
-                            "execution_id": latest_exec_id,
-                            "runs_completed": completed_runs,
-                            "max_runs": max_runs_limit,
-                            "status": "completed",
-                        },
-                        callback_url=goal_callback,
-                        subject_id=goal_id,
-                    )
+                    try:
+                        await notifications.send_goal_event(
+                            "goal.completed",
+                            {
+                                "goal_id": goal_id,
+                                "goal_name": goal_name,
+                                "project_id": goal_project_id,
+                                "test_plan_id": goal_plan_id,
+                                "execution_id": latest_exec_id,
+                                "runs_completed": completed_runs,
+                                "max_runs": max_runs_limit,
+                                "status": "completed",
+                            },
+                            callback_url=goal_callback,
+                            subject_id=goal_id,
+                        )
+                    except Exception as notify_exc:
+                        logger.warning("Failed to send goal.completed notification for %s: %s", goal_id, notify_exc)
                 return {
                     "goal": serialized_goal,
                     "run": serialized_run,

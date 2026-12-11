@@ -195,7 +195,7 @@ class ReportParser:
         low, high = sorted((first_half_avg, second_half_avg))
         directional = low * 0.8 <= middle_avg <= high * 1.2
 
-        if second_half_avg > first_half_avg * 1.3 and directional:
+        if first_half_avg > 0 and second_half_avg > first_half_avg * 1.3 and directional:
             trend = "degrading"
             growth = (second_half_avg / first_half_avg - 1) * 100
             desc = tr(f"性能呈恶化趋势，后半段平均响应时间({second_half_avg:.0f}ms)比前半段({first_half_avg:.0f}ms)增加了 {growth:.0f}%",
@@ -204,7 +204,7 @@ class ReportParser:
             if second_half_err > first_half_err * 1.5 and second_half_err > 1:
                 desc += tr(f"，且后半段错误率({second_half_err:.1f}%)显著上升",
                            f", and the error rate rose clearly towards the end ({second_half_err:.1f}%)")
-        elif second_half_avg < first_half_avg * 0.8 and directional:
+        elif first_half_avg > 0 and second_half_avg < first_half_avg * 0.8 and directional:
             trend = "improving"
             drop = (1 - second_half_avg / first_half_avg) * 100
             desc = tr(f"性能呈改善趋势，后半段平均响应时间({second_half_avg:.0f}ms)比前半段({first_half_avg:.0f}ms)降低了 {drop:.0f}%",

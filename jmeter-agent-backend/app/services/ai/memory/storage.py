@@ -81,7 +81,7 @@ class MemoryDatabase:
         # Each connection runs on its own (non-daemon) thread. aiosqlite stops that thread when opening
         # fails, but not when the caller is cancelled while it opens: the thread then outlived its
         # connection and kept the process from exiting. So opening always finishes, and a caller that
-        # was cancelled meanwhile closes what was opened.
+        # was cancelled meanwhile closes what it had opened.
         opening = asyncio.ensure_future(self._open())
         try:
             db = await asyncio.shield(opening)
@@ -124,6 +124,16 @@ class MemoryDatabase:
                                           f'SELECT {columns} FROM legacy.{self.TABLE}')
                 await db.commit()
                 logger.info('Copied %s %s rows from %s', cursor.rowcount, self.TABLE, legacy)
+        except BaseException:
+            try:
+                await db.rollback()
+            except Exception:
+                await self.close()
+            raise
         finally:
-            await db.execute('DETACH DATABASE legacy')
+            if self._db_conn is db:
+                try:
+                    await db.execute('DETACH DATABASE legacy')
+                except Exception:
+                    await self.close()
         retire_legacy(legacy)

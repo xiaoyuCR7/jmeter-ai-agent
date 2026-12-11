@@ -403,6 +403,7 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
 
 
 _reanalyses: dict[str, asyncio.Task] = {}
+_starting_reanalyses: set[str] = set()
 
 
 def interrupted() -> str:
@@ -443,7 +444,8 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
         logger.warning("Re-analysis failed for %s: %s", execution.id, error)
         execution.report_status, execution.report_error = 'failed', str(error)
     finally:
-        _reanalyses.pop(execution.id, None)
+        if _reanalyses.get(execution.id) is asyncio.current_task():
+            _reanalyses.pop(execution.id, None)
         if not persisted:
             # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
             current = store.get_execution(execution.id)
@@ -467,25 +469,29 @@ async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestE
     if current.status != TestExecutionStatus.COMPLETED or not current.summary:
         raise ValueError(tr('只有成功完成并有结果的运行才能分析',
                             'Only a run that completed and has results can be analysed'))
-    if current.report_status == 'running' or execution_id in _reanalyses:
+    if current.report_status == 'running' or execution_id in _reanalyses or execution_id in _starting_reanalyses:
         raise RuntimeError(tr('这次运行的分析还在进行', 'This run is still being analysed'))
-    execution = current.model_copy(deep=True)
-    execution.report_status, execution.report_error = 'running', None
-    # A previous failed or invalid analysis must not stay visible while the new one runs.
-    clearing_failed = (
-        execution.ai_analysis is not None and execution.ai_analysis.analysis_status in ('failed', 'invalid')
-    )
-    previous_markdown = _remove_analysis_markdown(execution) if clearing_failed else None
-    if clearing_failed:
-        execution.ai_analysis = None
+    _starting_reanalyses.add(execution_id)
     try:
-        await persist_execution(execution)
-    except Exception:
+        execution = current.model_copy(deep=True)
+        execution.report_status, execution.report_error = 'running', None
+        # A previous failed or invalid analysis must not stay visible while the new one runs.
+        clearing_failed = (
+            execution.ai_analysis is not None and execution.ai_analysis.analysis_status in ('failed', 'invalid')
+        )
+        previous_markdown = _remove_analysis_markdown(execution) if clearing_failed else None
         if clearing_failed:
-            _restore_analysis_markdown(execution, previous_markdown)
-        raise
-    _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
-    return execution
+            execution.ai_analysis = None
+        try:
+            await persist_execution(execution)
+        except Exception:
+            if clearing_failed:
+                _restore_analysis_markdown(execution, previous_markdown)
+            raise
+        _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
+        return execution
+    finally:
+        _starting_reanalyses.discard(execution_id)
 
 
 async def stop_reanalyses():

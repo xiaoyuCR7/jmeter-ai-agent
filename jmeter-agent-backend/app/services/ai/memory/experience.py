@@ -83,9 +83,14 @@ class LessonStore:
                 with self._lock:
                     if not self._ready:
                         self._create(db)
+                        db.commit()
                         self._ready = True
-            yield db
-            db.commit()
+            try:
+                yield db
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         finally:
             db.close()
 
@@ -187,6 +192,27 @@ class LessonStore:
         with self._db() as db:
             db.execute('DELETE FROM lessons WHERE id = ?', (lesson_id,))
             self._fts_delete(db, lesson_id)
+
+    def delete_project(self, project_id: str, doc_types: Optional[set[str]] = None) -> int:
+        with self._db() as db:
+            if doc_types is not None:
+                ordered = sorted(doc_types)
+                if not ordered:
+                    return 0
+                placeholders = ', '.join('?' * len(ordered))
+                rows = db.execute(
+                    f"SELECT id FROM lessons WHERE module = ? AND doc_type IN ({placeholders})",
+                    (project_id, *ordered),
+                ).fetchall()
+            else:
+                rows = db.execute("SELECT id FROM lessons WHERE module = ?", (project_id,)).fetchall()
+            ids = [row[0] for row in rows]
+            if not ids:
+                return 0
+            for lid in ids:
+                db.execute('DELETE FROM lessons WHERE id = ?', (lid,))
+                self._fts_delete(db, lid)
+            return len(ids)
 
     def for_project(self, project_id: str) -> list[Lesson]:
         with self._db() as db:
@@ -479,10 +505,7 @@ def set_status(doc_id: str, status: str, reason: str = '') -> Optional[Lesson]:
 
 def forget_project(project_id: str) -> int:
     """Lessons of a deleted project, retired ones included."""
-    docs = for_project(project_id, include_retired=True)
-    for doc in docs:
-        lesson_store.delete(doc.id)
-    return len(docs)
+    return lesson_store.delete_project(project_id, doc_types=set(KINDS))
 
 
 def format_for_prompt(docs: list[Lesson]) -> str:

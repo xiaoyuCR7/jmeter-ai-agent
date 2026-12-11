@@ -173,6 +173,8 @@ class ExecutionLifecycle:
             raise RuntimeError('Owned execution registration changed')
         updates['storage_version'] = execution.storage_version
         persisted = await db_store.update_execution(execution.id, updates)
+        if persisted is None:
+            raise LookupError(f'Owned execution {execution.id} was deleted before cleanup persisted')
         execution.storage_version = persisted['storage_version']
         cached = store.get_execution(execution.id)
         if cached is not None:
@@ -829,40 +831,46 @@ class ExecutionLifecycle:
             execution.start_time = datetime.now()
             await persist_execution(execution)
             await self.emit('started', execution)
-            if is_native_engine and isinstance(workload_data, dict):
-                planned_dur = workload_data.get('duration_seconds')
-                planned_thr = int(workload_data.get('concurrency') or 0)
-                live = live_stats.start(execution_id, planned_dur, planned_thr)
-            else:
-                live = live_stats.start(execution_id, *_planned_load(execution.jmx_path))
-
-            def progress(pct):
-                # Real elapsed time when the plan has a duration; otherwise nobody knows, so no number.
-                pct = 100 if pct == 100 else live.progress()
-                execution.progress = pct
-                cached = store.get_execution(execution_id)
-                if cached:
-                    cached.progress = pct
-                    store.set_execution(execution_id, cached)
-                if progress_callback:
-                    progress_callback(pct)
-            if executor is None:
-                if is_native_engine:
-                    from app.services.engines import get_engine
-                    executor = get_engine(engine_name)
-                else:
-                    executor = get_executor()
-            self._executors[execution_id] = executor
-            guard = asyncio.create_task(run_guard.watch(
-                str(Path(execution.report_dir) / 'result.jtl'), lambda reason: self._guard_stop(execution_id, reason),
-                live=live))
-            sampler = load_generator.Sampler()
-            execution.resource_snapshot_pre = await sampler.start() or execution.resource_snapshot_pre
+            live_started = False
+            guard = None
+            sampler = None
             machine = None
-            runtime_headers = self._runtime_headers.pop(execution_id, None) if is_native_engine else None
-            runtime_target_url = self._runtime_target_urls.pop(execution_id, None)
-            self._ticket_approved_executions.discard(execution_id) if is_native_engine else None
+            runtime_headers = None
+            runtime_target_url = None
             try:
+                if is_native_engine and isinstance(workload_data, dict):
+                    planned_dur = workload_data.get('duration_seconds')
+                    planned_thr = int(workload_data.get('concurrency') or 0)
+                    live = live_stats.start(execution_id, planned_dur, planned_thr)
+                else:
+                    live = live_stats.start(execution_id, *_planned_load(execution.jmx_path))
+                live_started = True
+
+                def progress(pct):
+                    # Real elapsed time when the plan has a duration; otherwise nobody knows, so no number.
+                    pct = 100 if pct == 100 else live.progress()
+                    execution.progress = pct
+                    cached = store.get_execution(execution_id)
+                    if cached:
+                        cached.progress = pct
+                        store.set_execution(execution_id, cached)
+                    if progress_callback:
+                        progress_callback(pct)
+                if executor is None:
+                    if is_native_engine:
+                        from app.services.engines import get_engine
+                        executor = get_engine(engine_name)
+                    else:
+                        executor = get_executor()
+                self._executors[execution_id] = executor
+                guard = asyncio.create_task(run_guard.watch(
+                    str(Path(execution.report_dir) / 'result.jtl'), lambda reason: self._guard_stop(execution_id, reason),
+                    live=live))
+                sampler = load_generator.Sampler()
+                execution.resource_snapshot_pre = await sampler.start() or execution.resource_snapshot_pre
+                runtime_headers = self._runtime_headers.pop(execution_id, None) if is_native_engine else None
+                runtime_target_url = self._runtime_target_urls.pop(execution_id, None)
+                self._ticket_approved_executions.discard(execution_id) if is_native_engine else None
                 if is_native_engine:
                     result = await executor.execute(
                         execution.jmx_path, execution_id, progress_callback=progress,
@@ -881,10 +889,13 @@ class ExecutionLifecycle:
                 self._runtime_headers.pop(execution_id, None)
                 self._runtime_target_urls.pop(execution_id, None)
                 self._ticket_approved_executions.discard(execution_id)
-                guard.cancel()
-                await asyncio.gather(guard, return_exceptions=True)
-                live_stats.finish(execution_id)
-                machine = await sampler.stop()
+                if guard is not None:
+                    guard.cancel()
+                    await asyncio.gather(guard, return_exceptions=True)
+                if live_started:
+                    live_stats.finish(execution_id)
+                if sampler is not None:
+                    machine = await sampler.stop()
                 get_scheduler().note_run_finished()
                 await slot.aclose()  # The next run may start; reading this one's results does not need the slot.
             # JMeter has read the plan; its copy need not hold the environment's secrets any longer.
@@ -1104,17 +1115,21 @@ class ExecutionLifecycle:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             self._tasks.pop(execution_id, None)
-        # A task cancelled before its first instruction cannot run its finally.
-        execution = store.get_execution(execution_id).model_copy(deep=True)
-        if execution.status not in TERMINAL:
-            execution.status = TestExecutionStatus.CANCELLED
-            execution.end_time = datetime.now()
-            await persist_execution(execution)
-            await self.emit('finished', execution)
-        self._runtime_headers.pop(execution_id, None)
-        self._runtime_target_urls.pop(execution_id, None)
-        self._ticket_approved_executions.discard(execution_id)
-        self._prepared.discard(execution_id)
+        try:
+            # A task cancelled before its first instruction cannot run its finally.
+            latest = store.get_execution(execution_id)
+            if latest is not None:
+                execution = latest.model_copy(deep=True)
+                if execution.status not in TERMINAL:
+                    execution.status = TestExecutionStatus.CANCELLED
+                    execution.end_time = datetime.now()
+                    await persist_execution(execution)
+                    await self.emit('finished', execution)
+            self._prepared.discard(execution_id)
+        finally:
+            self._runtime_headers.pop(execution_id, None)
+            self._runtime_target_urls.pop(execution_id, None)
+            self._ticket_approved_executions.discard(execution_id)
         return True
 
     async def shutdown(self):
