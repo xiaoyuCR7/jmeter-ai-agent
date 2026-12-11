@@ -92,7 +92,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import { ElMessage } from 'element-plus'
 import { api, type TrialDiagnosis, type TrialFix, type TrialResult } from '@/api'
@@ -112,13 +112,28 @@ const running = ref(false)
 const diagnosing = ref(false)
 const applying = ref<number | null>(null)
 const busy = computed(() => running.value || diagnosing.value || applying.value !== null)
+let sessionId = 0
+let disposed = false
+
+function resetSession() {
+  sessionId++
+  result.value = diagnosis.value = null
+  applied.value = []
+  running.value = false
+  diagnosing.value = false
+  applying.value = null
+}
 
 watch(() => [props.modelValue, props.initialPlanId], () => {
-  if (!props.modelValue) return
+  if (!props.modelValue) {
+    resetSession()
+    return
+  }
   planId.value = props.initialPlanId || props.plans[0]?.id || ''
-  result.value = diagnosis.value = null
+  resetSession()
 }, { immediate: true })
-watch(planId, () => { result.value = diagnosis.value = null })
+watch(planId, () => { resetSession() })
+onUnmounted(() => { disposed = true; sessionId++ })
 
 const errorText = (e: any, fallback: string) => {
   const detail = e?.response?.data?.detail
@@ -126,40 +141,54 @@ const errorText = (e: any, fallback: string) => {
 }
 
 async function start() {
+  const sid = sessionId
+  const id = planId.value
   running.value = true
   diagnosis.value = null
   applied.value = []
   try {
-    result.value = (await api.trialRun(planId.value)).data
+    const res = await api.trialRun(id)
+    if (disposed || sid !== sessionId) return
+    result.value = res.data
   } catch (e: any) {
+    if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('试跑失败', 'The trial failed')))
   } finally {
-    running.value = false
+    if (sid === sessionId) running.value = false
   }
 }
 
 async function diagnose() {
+  const sid = sessionId
+  const id = planId.value
   diagnosing.value = true
   try {
-    diagnosis.value = (await api.diagnoseTrial(planId.value)).data
+    const res = await api.diagnoseTrial(id)
+    if (disposed || sid !== sessionId) return
+    diagnosis.value = res.data
     applied.value = []
   } catch (e: any) {
+    if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('诊断失败', 'The diagnosis failed')))
   } finally {
-    diagnosing.value = false
+    if (sid === sessionId) diagnosing.value = false
   }
 }
 
 async function apply(fix: TrialFix) {
+  const sid = sessionId
+  const id = planId.value
   applying.value = fix.id
   try {
-    await api.applyTrialFix(planId.value, fix.id)
+    await api.applyTrialFix(id, fix.id)
+    if (disposed || sid !== sessionId) return
     applied.value.push(fix.id)
     emit('changed')
   } catch (e: any) {
+    if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('应用失败', 'Could not apply it')))
   } finally {
-    applying.value = null
+    if (sid === sessionId) applying.value = null
   }
 }
 </script>

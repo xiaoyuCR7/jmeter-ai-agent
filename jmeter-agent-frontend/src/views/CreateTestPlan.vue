@@ -274,8 +274,8 @@ const router = useRouter()
 const route = useRoute()
 const { t, currentLang } = useI18n()
 
-const getTemplateName = (id: string) => t(`createPlan.template.${id}.name`) || null
-const getTemplateDesc = (id: string) => t(`createPlan.template.${id}.desc`) || null
+const getTemplateName = (id: string) => t(`createPlan.template.${id}.name`, '') || null
+const getTemplateDesc = (id: string) => t(`createPlan.template.${id}.desc`, '') || null
 
 const projectId = computed(() => route.params.projectId as string)
 const activeStep = ref(0)
