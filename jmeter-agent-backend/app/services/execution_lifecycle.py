@@ -345,16 +345,20 @@ class ExecutionLifecycle:
             run_content, applied = content, None
         # Never reuse an existing output directory, even when it has no DB row.
         run_dir.mkdir(exist_ok=False)
-        (run_dir / RUN_PROVENANCE_FILE).write_text(
-            json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
-        )
-        snapshot = run_dir / 'snapshot.jmx'
-        with snapshot.open('xb') as output:
-            output.write(run_content)
-        if active is not None:
-            (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
-                'id': active.id, 'name': active.name, 'kind': active.kind,
-                'prometheus_url': active.prometheus_url, **applied}, ensure_ascii=False), encoding='utf-8')
+        try:
+            (run_dir / RUN_PROVENANCE_FILE).write_text(
+                json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+            )
+            snapshot = run_dir / 'snapshot.jmx'
+            with snapshot.open('xb') as output:
+                output.write(run_content)
+            if active is not None:
+                (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
+                    'id': active.id, 'name': active.name, 'kind': active.kind,
+                    'prometheus_url': active.prometheus_url, **applied}, ensure_ascii=False), encoding='utf-8')
+        except BaseException:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
         source_path = str(path)
         # Re-running a known snapshot preserves the original resource directory.
         # Only a file inside the reports folder can be a snapshot; the comparison touches no disk, so
@@ -416,19 +420,30 @@ class ExecutionLifecycle:
             report_dir=str(run_dir), log_path=str(run_dir / 'jmeter.log'),
         )
         from app.services import notifications
-        if validated_callback_url:
-            notifications.register_execution_callback(
-                execution.id, validated_callback_url, project_id=plan.project_id
-            )
-        else:
-            notifications.unregister_execution_callback(execution.id)
         try:
+            if validated_callback_url:
+                notifications.register_execution_callback(
+                    execution.id, validated_callback_url, project_id=plan.project_id
+                )
+            else:
+                notifications.unregister_execution_callback(execution.id)
             await persist_execution(execution, create=True)
         except BaseException:
             if validated_callback_url:
                 notifications.unregister_execution_callback(execution.id)
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
+        if self._closed:
+            if validated_callback_url:
+                notifications.unregister_execution_callback(execution.id)
+            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+            execution.status = TestExecutionStatus.CANCELLED
+            execution.end_time = datetime.now()
+            execution.error_message = 'Execution lifecycle is shutting down'
+            execution.report_status = 'skipped'
+            await persist_execution(execution)
+            raise RuntimeError('Execution lifecycle is shutting down')
         self._prepared.add(execution.id)
         return execution
 
@@ -525,17 +540,21 @@ class ExecutionLifecycle:
         root.mkdir(parents=True, exist_ok=True)
         run_dir = root / execution_id
         run_dir.mkdir(exist_ok=False)
-        (run_dir / RUN_PROVENANCE_FILE).write_text(
-            json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
-        )
-        snapshot = run_dir / 'snapshot.workload.json'
-        with snapshot.open('xb') as output:
-            output.write(normalized_bytes)
-        if active is not None:
-            (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
-                'id': active.id, 'name': active.name, 'kind': active.kind,
-                'prometheus_url': active.prometheus_url,
-            }, ensure_ascii=False), encoding='utf-8')
+        try:
+            (run_dir / RUN_PROVENANCE_FILE).write_text(
+                json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+            )
+            snapshot = run_dir / 'snapshot.workload.json'
+            with snapshot.open('xb') as output:
+                output.write(normalized_bytes)
+            if active is not None:
+                (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
+                    'id': active.id, 'name': active.name, 'kind': active.kind,
+                    'prometheus_url': active.prometheus_url,
+                }, ensure_ascii=False), encoding='utf-8')
+        except BaseException:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
 
         kind_slug = str(safe_spec.get('workload_kind') or 'stream')
         workload_identity = json.dumps(

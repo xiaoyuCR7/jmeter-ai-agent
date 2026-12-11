@@ -477,6 +477,8 @@ async def ask_about_execution_stream(execution_id: str, request: RunQuestion, la
                     payload = {'step': 'answer', 'answer': await _save_answer(execution_id, request.question, result, used)}
                 except (HTTPException, ServiceError) as error:
                     payload = {'step': 'error', 'message': error.detail}
+                except LookupError as error:
+                    payload = {'step': 'error', 'message': str(error)}
             yield f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
