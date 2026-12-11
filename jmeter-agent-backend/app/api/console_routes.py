@@ -380,24 +380,30 @@ async def get_console_overview(
     except Exception as exc:
         logger.warning("Console overview DB execution query failed: %s", exc)
 
+    cold_ids: set[str] = set()
     for eid, exe in list(store.executions.items()):
         if clean_project and exe.project_id != clean_project:
             continue
-        # Avoid overwriting a full DB row with a cold/unloaded outline copy
+        # Avoid overwriting a full DB row or hydrating all cold entries before slicing [:limit]
         if not getattr(exe, "detail_loaded", True):
-            full_exe = store.get_execution(eid)
-            if full_exe is not None and getattr(full_exe, "detail_loaded", True):
-                exec_by_id[eid] = full_exe.model_dump()
-            elif eid not in exec_by_id:
+            if eid not in exec_by_id:
                 exec_by_id[eid] = exe.model_dump()
+                cold_ids.add(eid)
         else:
             exec_by_id[eid] = exe.model_dump()
+            cold_ids.discard(eid)
 
     sorted_execs = sorted(
         exec_by_id.values(),
         key=lambda r: str(_iso(r.get("start_time")) or _iso(r.get("created_at")) or ""),
         reverse=True,
     )[:limit]
+    for idx, row in enumerate(sorted_execs):
+        eid = row.get("id")
+        if eid and eid in cold_ids:
+            full_exe = await store.get_execution_full(eid)
+            if full_exe is not None and getattr(full_exe, "detail_loaded", True):
+                sorted_execs[idx] = full_exe.model_dump()
     executions_out = [_format_execution_row(r, plan_names) for r in sorted_execs]
 
     pending_tickets = await confirmations.list_tickets(status="pending", limit=None)
@@ -406,7 +412,10 @@ async def get_console_overview(
         proj_name = getattr(proj_obj, "name", None) if proj_obj is not None else None
         pending_tickets = [t for t in pending_tickets if _ticket_matches_project(t, clean_project, proj_name)]
 
-    goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
+    try:
+        goals = await goal_runtime.list_goals(project_id=clean_project, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     hypotheses = await _load_recent_hypotheses(clean_project, limit=limit)
     experiences = await _load_console_experiences(clean_project, include_retired=False, limit=max(limit, 30))
 
@@ -484,6 +493,9 @@ async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
             )
         except Exception as exc:
             logger.warning("Console execution detail requirements check unavailable for %s: %s", execution_id, exc)
+
+    if req_verdict_out is not None:
+        execution_meta["gate_status"] = _derive_gate_status(execution_meta["status"], req_verdict_out)
 
     fact = await fact_ledger.load(execution_id)
     fact_out = _serialize_fact_sheet(fact)

@@ -228,10 +228,21 @@ async def create_environment(project_id: str, request: CreateEnvironmentRequest)
     source = next((e for e in project.environments.environments if e.id == request.copy_from), None)
     if source is not None:
         # A copy made from the page only saw ******; its secrets come from the environment it copies.
+        source_secrets = set(source.secret_keys)
+        restored_secret_keys: set[str] = set()
         for field in ('variables', 'headers'):
             stored = getattr(source, field)
-            setattr(new_env, field, {key: stored[key] if value == SECRET_MASK and key in stored else value
-                                     for key, value in getattr(new_env, field).items()})
+            merged_map = {}
+            for key, value in getattr(new_env, field).items():
+                if value == SECRET_MASK and key in stored:
+                    merged_map[key] = stored[key]
+                    if key in source_secrets:
+                        restored_secret_keys.add(key)
+                else:
+                    merged_map[key] = value
+            setattr(new_env, field, merged_map)
+        if restored_secret_keys:
+            new_env.secret_keys = sorted(set(new_env.secret_keys) | restored_secret_keys)
     new_env.secret_keys = _secret_keys(new_env)
     project.environments.environments.append(new_env)
     if not project.environments.active_id:
@@ -254,15 +265,29 @@ async def update_environment(project_id: str, env_id: str, request: UpdateEnviro
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
 
+    prev_secrets = set(env.secret_keys)
     if request.secret_keys is not None:
         env.secret_keys = list(request.secret_keys)
+    retained_secret_keys: set[str] = set()
     for field in ('variables', 'headers'):
         values = getattr(request, field)
-        if values is not None:
+        stored = getattr(env, field)
+        if values is None:
+            # Omitting the map keeps existing stored secret values intact; keep them marked secret.
+            retained_secret_keys.update(key for key in stored if key in prev_secrets)
+        else:
             # The page only ever saw ****** for a secret: sending it back means "keep it".
-            stored = getattr(env, field)
-            setattr(env, field, {key: stored[key] if value == SECRET_MASK and key in stored else value
-                                 for key, value in values.items()})
+            merged_map = {}
+            for key, value in values.items():
+                if value == SECRET_MASK and key in stored:
+                    merged_map[key] = stored[key]
+                    if key in prev_secrets:
+                        retained_secret_keys.add(key)
+                else:
+                    merged_map[key] = value
+            setattr(env, field, merged_map)
+    if retained_secret_keys:
+        env.secret_keys = sorted(set(env.secret_keys) | retained_secret_keys)
     for field in ('name', 'base_url', 'kind', 'max_threads'):
         if getattr(request, field) is not None:
             setattr(env, field, getattr(request, field))
