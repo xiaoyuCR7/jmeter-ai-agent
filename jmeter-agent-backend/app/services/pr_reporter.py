@@ -29,7 +29,7 @@ def _safe_marker_id(raw: Optional[str]) -> str:
 
 
 def _fmt_num(val: Any, unit: str = '') -> str:
-    if not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return 'N/A'
     formatted = f'{val:.2f}'.rstrip('0').rstrip('.') if isinstance(val, float) else str(val)
     return f'{formatted}{unit}'
@@ -125,7 +125,7 @@ async def build_pr_comment(
         drow = delta_by_metric.get(key) or {}
         base_val = drow.get('baseline')
         delta_pct = drow.get('delta_pct')
-        delta_str = f'{delta_pct:+}%' if isinstance(delta_pct, (int, float)) else '-'
+        delta_str = f'{delta_pct:+}%' if not isinstance(delta_pct, bool) and isinstance(delta_pct, (int, float)) else '-'
         if drow.get('is_regression'):
             delta_str += ' (regression)'
         lines.append(f'| {label} | {_fmt_num(cur_val, unit)} | {_fmt_num(base_val, unit)} | {delta_str} |')
@@ -153,7 +153,7 @@ async def build_pr_comment(
             drow = delta_by_metric.get(key) or {}
             base_val = drow.get('baseline')
             delta_pct = drow.get('delta_pct')
-            delta_str = f'{delta_pct:+}%' if isinstance(delta_pct, (int, float)) else '-'
+            delta_str = f'{delta_pct:+}%' if not isinstance(delta_pct, bool) and isinstance(delta_pct, (int, float)) else '-'
             if drow.get('is_regression'):
                 delta_str += ' (regression)'
             lines.append(f'| {label} | {_fmt_num(cur_val, unit)} | {_fmt_num(base_val, unit)} | {delta_str} |')
