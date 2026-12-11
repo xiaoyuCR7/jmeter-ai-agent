@@ -61,7 +61,7 @@ it.each(['baseline', 'concurrency', 'stress', 'stability', 'custom', 'spike', 'r
   const config = { test_type: kind, target_rps: 100, step_users: 10, step_duration: 60, duration_seconds: 300 }
   const context = { api: { generateTestPlan: vi.fn().mockResolvedValue({ data: { id: 'generated' } }) },
     form: { value: { test_config: config, endpoints: [] } }, computed: (fn: () => any) => ({ get value() { return fn() } }),
-    generating: { value: false }, generatedPlan: { value: null }, projectId: { value: null },
+    generating: { value: false }, generatedPlan: { value: null }, projectId: { value: null }, disposed: false,
     buildEndpointPayload: (v: any) => v, ElMessage: { warning: vi.fn(), error: vi.fn(), success: vi.fn() }, t: (s: string) => s }
   await selected(source, ['generatePlan'], context).generatePlan()
   expect(context.api.generateTestPlan).toHaveBeenCalledWith(expect.objectContaining({ test_config: config }))
