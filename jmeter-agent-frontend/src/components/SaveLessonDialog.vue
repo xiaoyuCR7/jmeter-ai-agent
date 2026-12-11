@@ -30,7 +30,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, type LessonKind } from '@/api'
 import { useI18n } from '@/composables/useI18n'
@@ -47,28 +47,41 @@ const kinds = computed(() => [
 ])
 const visible = ref(false)
 const saving = ref(false)
+let disposed = false
+let dialogSeq = 0
 const form = reactive({ kind: 'known_issue' as LessonKind, title: '', content: '', labels: [] as string[] })
 const canSave = computed(() => form.title.trim().length > 0 && form.content.trim().length >= 20)
 
 function open(content = '', labels: string[] = []) {
+  dialogSeq++
+  saving.value = false
   Object.assign(form, { kind: 'known_issue', title: '', content, labels: labels.filter(label => props.labels.includes(label)) })
   visible.value = true
 }
 
 async function save() {
+  if (saving.value || !canSave.value) return
+  const seq = dialogSeq
   saving.value = true
   try {
     const lesson = (await api.saveLesson(props.executionId, { ...form, title: form.title.trim(), content: form.content.trim() })).data
+    if (disposed || seq !== dialogSeq) return
     emit('saved', lesson)
     visible.value = false
     ElMessage.success(L('已保存，之后的报告会用到它', 'Saved; later reports will use it'))
   } catch (e: any) {
+    if (disposed || seq !== dialogSeq) return
     const detail = e.response?.data?.detail
     ElMessage.error(typeof detail === 'string' ? detail : L('保存失败，内容至少 20 个字', 'Could not save; the content needs at least 20 characters'))
   } finally {
-    saving.value = false
+    if (!disposed && seq === dialogSeq) saving.value = false
   }
 }
+
+onUnmounted(() => {
+  disposed = true
+  dialogSeq++
+})
 
 defineExpose({ open })
 </script>

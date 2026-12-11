@@ -186,10 +186,11 @@ const openReport = (id: string) => router.push(`/executions/${id}`)
 async function cancel(id: string) {
   try {
     await api.cancelExecution(id)
+    if (disposed) return
     ElMessage.success(L('已取消', 'Cancelled'))
     await load()
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('取消失败', 'Cancel failed'))
+    if (!disposed) ElMessage.error(e.response?.data?.detail || L('取消失败', 'Cancel failed'))
   }
 }
 
@@ -208,6 +209,7 @@ async function command(cmd: string, row: any) {
   } else if (cmd === 'markdown') {
     try {
       const res = await api.downloadAnalysisReport(row.id)
+      if (disposed) return
       const url = URL.createObjectURL(new Blob([res.data], { type: 'text/markdown' }))
       const a = document.createElement('a')
       a.href = url
@@ -215,7 +217,7 @@ async function command(cmd: string, row: any) {
       a.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch {
-      ElMessage.error(L('下载失败', 'Download failed'))
+      if (!disposed) ElMessage.error(L('下载失败', 'Download failed'))
     }
   }
 }

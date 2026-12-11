@@ -468,14 +468,17 @@ async function loadReport(quiet = false) {
 }
 
 async function reanalyze() {
+  const targetId = report.value?.execution_id
+  if (!targetId || reanalyzing.value) return
   reanalyzing.value = true
   try {
-    await api.reanalyzeRun(report.value.execution_id)
+    await api.reanalyzeRun(targetId)
+    if (disposed || route.params.id !== targetId) return
     await loadReport(true)
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || L('无法开始分析', 'Could not start the analysis'))
+    if (!disposed && route.params.id === targetId) ElMessage.error(error?.response?.data?.detail || L('无法开始分析', 'Could not start the analysis'))
   } finally {
-    reanalyzing.value = false
+    if (!disposed) reanalyzing.value = false
   }
 }
 
@@ -495,6 +498,7 @@ async function downloadAnalysis() {
   if (!executionId) return
   try {
     const res = await api.downloadAnalysisReport(executionId)
+    if (disposed) return
     const url = URL.createObjectURL(new Blob([res.data], { type: 'text/markdown' }))
     try {
       const a = document.createElement('a')
@@ -505,7 +509,7 @@ async function downloadAnalysis() {
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
   } catch {
-    ElMessage.error(L('AI 分析的 Markdown 文件不存在', 'The AI analysis Markdown file is not available'))
+    if (!disposed) ElMessage.error(L('AI 分析的 Markdown 文件不存在', 'The AI analysis Markdown file is not available'))
   }
 }
 
