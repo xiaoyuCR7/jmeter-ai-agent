@@ -158,6 +158,8 @@ class TestScheduler:
             recheck = await asyncio.to_thread(self.check_readiness)
             if recheck.decision == SchedulerDecision.OVERLOADED:
                 return f"System overloaded: {recheck.message}"
+            if recheck.decision == SchedulerDecision.WAIT:
+                return f"Timed out waiting for resources to free up: {recheck.message}"
         return None
 
 

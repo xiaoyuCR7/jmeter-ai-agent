@@ -127,6 +127,12 @@ class ReportParser:
         # (JMeter may still be flushing the CSV buffer when we start reading)
         cleaned = (line.replace("\x00", "") for line in file)
         reader = csv.DictReader(cleaned, restval="")
+        try:
+            fieldnames = reader.fieldnames
+        except csv.Error as exc:
+            raise ValueError(f"Malformed CSV header in JTL: {exc}") from exc
+        if fieldnames and any("\ufffd" in name for name in fieldnames if isinstance(name, str)):
+            raise ValueError("Corrupt CSV header in JTL: invalid UTF-8 bytes")
         while True:
             try:
                 row = next(reader)

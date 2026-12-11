@@ -248,11 +248,21 @@ def test_run_guard_window_rebase_preserves_samples_after_clock_rollback():
     assert win.first_ms == 40_000
 
 
+def test_report_parser_rejects_corrupt_csv_header_utf8(tmp_path):
+    csv_jtl = tmp_path / "corrupt_header.jtl"
+    csv_jtl.write_bytes(
+        b"timeStamp,elapsed,label,responseCode,responseMessage,succ\xffss,failureMessage,bytes,sentBytes,allThreads,Latency,Connect\n"
+        b"1700000000000,120,fail_req,500,ERR,false,boom,512,64,2,100,10\n"
+    )
+    with pytest.raises(ValueError, match="Corrupt CSV header"):
+        ReportParser().parse_jtl(str(csv_jtl))
+
+
 def test_scheduler_hold_until_ready_enforces_critical_cpu_after_polling():
     mon = ResourceMonitor(cpu_threshold=80.0, memory_threshold=85.0)
     samples = iter([
         ResourceSnapshot(cpu_percent=80.0, memory_percent=60.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
-        ResourceSnapshot(cpu_percent=96.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+        ResourceSnapshot(cpu_percent=90.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
         ResourceSnapshot(cpu_percent=96.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
     ])
     last = ResourceSnapshot(cpu_percent=96.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0)
@@ -261,7 +271,28 @@ def test_scheduler_hold_until_ready_enforces_critical_cpu_after_polling():
         monitor=mon,
         cpu_threshold=99.0,
         memory_threshold=50.0,
-        max_wait_seconds=0.05,
+        max_wait_seconds=0.5,
     )
     reason = asyncio.run(sched.hold_until_ready())
     assert reason is not None
+    assert "System overloaded" in reason
+
+
+def test_scheduler_hold_until_ready_refuses_wait_on_post_poll_recheck():
+    mon = ResourceMonitor(cpu_threshold=80.0, memory_threshold=85.0)
+    samples = iter([
+        ResourceSnapshot(cpu_percent=80.0, memory_percent=60.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+        ResourceSnapshot(cpu_percent=70.0, memory_percent=40.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+        ResourceSnapshot(cpu_percent=70.0, memory_percent=60.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0),
+    ])
+    last = ResourceSnapshot(cpu_percent=70.0, memory_percent=60.0, memory_used_gb=1.0, memory_total_gb=8.0, disk_percent=30.0)
+    mon.snapshot = lambda: next(samples, last)  # type: ignore[method-assign]
+    sched = TestScheduler(
+        monitor=mon,
+        cpu_threshold=90.0,
+        memory_threshold=50.0,
+        max_wait_seconds=0.5,
+    )
+    reason = asyncio.run(sched.hold_until_ready())
+    assert reason is not None
+    assert "Timed out waiting for resources" in reason
