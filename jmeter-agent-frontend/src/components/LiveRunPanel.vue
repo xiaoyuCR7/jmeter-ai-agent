@@ -95,6 +95,7 @@ let disposed = false
 let ended = false
 let polling = false  // Only when the stream is unavailable or was cut off.
 let stream: AbortController | undefined
+let confirmingStop = false
 
 // The newest bucket is still filling; drawing it would show a false drop at the end of every line.
 const points = computed(() => (live.value?.series || []).filter(point => !point.partial))
@@ -218,12 +219,16 @@ async function watchRun() {
 }
 
 async function stop() {
+  if (stopping.value || confirmingStop || !stoppable.value) return
   const targetId = props.executionId
+  confirmingStop = true
   try {
     await ElMessageBox.confirm(L('停止后 JMeter 会结束这次运行，已有的结果会保留并生成报告。', 'JMeter will end this run; the results so far are kept and reported.'),
       L('停止运行？', 'Stop the run?'), { type: 'warning', confirmButtonText: L('停止', 'Stop'), cancelButtonText: L('继续运行', 'Keep running') })
   } catch {
     return
+  } finally {
+    confirmingStop = false
   }
   if (disposed || props.executionId !== targetId) return
   stopping.value = true

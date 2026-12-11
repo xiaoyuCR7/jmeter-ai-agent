@@ -59,7 +59,7 @@
       :type="!probe.reachable ? 'error' : probeIssues ? 'warning' : 'success'"
       :title="!probe.reachable ? L('连不上 Prometheus', 'Cannot reach Prometheus')
         : L(`已连接 Prometheus ${probe.version || ''}`, `Connected to Prometheus ${probe.version || ''}`)"
-      :description="!probe.reachable ? `${probe.error}。${L('检查地址和端口，并确认本机能访问它。', 'Check the address and port, and that this machine can reach it.')}`
+      :description="!probe.reachable ? `${probe.error}。${L('检查地址和端口，并确认本机能访问 it。', 'Check the address and port, and that this machine can reach it.')}`
         : probeIssues ? L(`${probeIssues} 个指标失败或最近 5 分钟没有数据：查询失败看 PromQL 语法；无数据一般是标签不对或没装对应的 exporter。`,
           `${probeIssues} metrics failed or had no data in the last 5 minutes. A failure means bad PromQL; no data usually means wrong labels or a missing exporter.`) : ''" />
 
@@ -100,6 +100,7 @@ const probeIssues = computed(() => testResults.value.filter(r => r.error || !r.s
 let disposed = false
 let loadSeq = 0
 let testSeq = 0
+let removing = false
 onUnmounted(() => { disposed = true; loadSeq++; testSeq++ })
 
 async function load() {
@@ -129,6 +130,7 @@ function addPreset(key: string) {
 }
 
 async function test() {
+  if (testing.value) return
   const id = props.projectId
   const seq = ++testSeq
   testing.value = true
@@ -145,6 +147,7 @@ async function test() {
 }
 
 async function save() {
+  if (saving.value) return
   const id = props.projectId
   saving.value = true
   try {
@@ -163,19 +166,25 @@ async function save() {
 }
 
 async function remove() {
+  if (removing) return
   const id = props.projectId
+  removing = true
   try {
-    await ElMessageBox.confirm(L('停用后报告将不再采集服务端指标，确定吗？', 'Reports will stop collecting server metrics. Continue?'),
-      L('停用监控', 'Disable monitoring'), { type: 'warning' })
-  } catch { return }
-  if (disposed || id !== props.projectId) return
-  try {
-    await api.deleteMonitoring(id)
+    try {
+      await ElMessageBox.confirm(L('停用后报告将不再采集服务端指标，确定吗？', 'Reports will stop collecting server metrics. Continue?'),
+        L('停用监控', 'Disable monitoring'), { type: 'warning' })
+    } catch { return }
     if (disposed || id !== props.projectId) return
-    await load()
-  } catch (e: any) {
-    if (disposed || id !== props.projectId) return
-    ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
+    try {
+      await api.deleteMonitoring(id)
+      if (disposed || id !== props.projectId) return
+      await load()
+    } catch (e: any) {
+      if (disposed || id !== props.projectId) return
+      ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
+    }
+  } finally {
+    removing = false
   }
 }
 </script>

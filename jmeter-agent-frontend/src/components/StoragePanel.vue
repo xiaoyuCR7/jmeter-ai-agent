@@ -32,7 +32,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, type StorageUsage } from '@/api'
 import { useI18n } from '@/composables/useI18n'
@@ -43,24 +43,33 @@ const loading = ref(false)
 const pruning = ref(false)
 const days = ref(30)
 const includeResults = ref(false)
+let disposed = false
+let loadSeq = 0
+let confirmingPrune = false
 
 const size = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    usage.value = (await api.getStorageUsage()).data
+    const res = await api.getStorageUsage()
+    if (disposed || seq !== loadSeq) return
+    usage.value = res.data
   } catch {
+    if (disposed || seq !== loadSeq) return
     usage.value = null
   } finally {
-    loading.value = false
+    if (!disposed && seq === loadSeq) loading.value = false
   }
 }
 
 async function prune() {
+  if (pruning.value || confirmingPrune) return
   const what = includeResults.value
     ? L('HTML 报告和原始结果', 'HTML dashboards and raw results')
     : L('HTML 报告', 'HTML dashboards')
+  confirmingPrune = true
   try {
     await ElMessageBox.confirm(
       L(`将删除 ${days.value} 天前结束的运行的${what}。删除后无法恢复；运行的摘要和 AI 报告会保留。`,
@@ -69,22 +78,27 @@ async function prune() {
       { type: 'warning', confirmButtonText: L('清理', 'Prune'), cancelButtonText: L('取消', 'Cancel') })
   } catch {
     return
+  } finally {
+    confirmingPrune = false
   }
+  if (disposed) return
   pruning.value = true
   try {
     const { data } = await api.pruneStorage(days.value, includeResults.value)
+    if (disposed) return
     ElMessage.success(data.pruned_runs
       ? L(`已清理 ${data.pruned_runs} 次运行，释放 ${size(data.freed_bytes)}`, `Pruned ${data.pruned_runs} runs and freed ${size(data.freed_bytes)}`)
       : L('没有需要清理的运行', 'Nothing to prune'))
     await load()
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || L('清理失败', 'Pruning failed'))
+    if (!disposed) ElMessage.error(error?.response?.data?.detail || L('清理失败', 'Pruning failed'))
   } finally {
-    pruning.value = false
+    if (!disposed) pruning.value = false
   }
 }
 
 onMounted(load)
+onUnmounted(() => { disposed = true; loadSeq += 1 })
 defineExpose({ load, prune, usage, days, includeResults })
 </script>
 

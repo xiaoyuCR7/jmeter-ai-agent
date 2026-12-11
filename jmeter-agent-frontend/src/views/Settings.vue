@@ -287,6 +287,10 @@ const isEdit = ref(false)
 const submitting = ref(false)
 const testing = ref(false)
 const formRef = ref<any>(null)
+let disposed = false
+let fetchSeq = 0
+let confirmingPaths = false
+const deletingIds = new Set<string>()
 const appStore = useAppStore()
 
 const onThemeChange = (value: string) => {
@@ -397,6 +401,7 @@ const rules = computed(() => ({
 }))
 
 const fetchData = async () => {
+  const seq = ++fetchSeq
   loading.value = true
   try {
     const [sysRes, configsRes, providersRes] = await Promise.all([
@@ -405,13 +410,15 @@ const fetchData = async () => {
       // An older backend has no preset list; the custom endpoint still works.
       api.getProviders().catch(() => ({ data: [] }))
     ])
+    if (disposed || seq !== fetchSeq) return
     systemInfo.value = sysRes.data
     modelConfigs.value = configsRes.data
     if (Array.isArray(providersRes.data) && providersRes.data.length) providers.value = providersRes.data
   } catch (error) {
+    if (disposed || seq !== fetchSeq) return
     ElMessage.error(t('settings.message.loadFailed'))
   } finally {
-    loading.value = false
+    if (!disposed && seq === fetchSeq) loading.value = false
   }
 }
 
@@ -430,6 +437,7 @@ const cancelEdit = () => {
 }
 
 const savePaths = async () => {
+  if (savingPaths.value || confirmingPaths) return
   if (!pathsForm.test_plans_dir || !pathsForm.reports_dir) {
     ElMessage.error(t('settings.message.fillPaths'))
     return
@@ -438,6 +446,7 @@ const savePaths = async () => {
   const changed = pathsForm.test_plans_dir !== systemInfo.value?.test_plans_dir
     || pathsForm.reports_dir !== systemInfo.value?.reports_dir
   if (changed) {
+    confirmingPaths = true
     try {
       await ElMessageBox.confirm(t('settings.message.pathsChangeWarning'), t('settings.message.pathsChangeTitle'), {
         type: 'warning',
@@ -446,7 +455,10 @@ const savePaths = async () => {
       })
     } catch {
       return
+    } finally {
+      confirmingPaths = false
     }
+    if (disposed) return
   }
 
   savingPaths.value = true
@@ -455,16 +467,18 @@ const savePaths = async () => {
       test_plans_dir: pathsForm.test_plans_dir,
       reports_dir: pathsForm.reports_dir
     })
+    if (disposed) return
     ElMessage.success(t('settings.message.pathsUpdated'))
     editingPaths.value = false
     pathsForm.test_plans_dir = ''
     pathsForm.reports_dir = ''
     await fetchData()
   } catch (error: any) {
+    if (disposed) return
     const msg = error.response?.data?.detail || t('settings.message.saveFailed')
     ElMessage.error(msg)
   } finally {
-    savingPaths.value = false
+    if (!disposed) savingPaths.value = false
   }
 }
 
@@ -500,19 +514,21 @@ const openEditDialog = (row: any) => {
 }
 
 const handleSubmit = async () => {
-  const valid = await formRef.value?.validate().catch(() => false)
-  if (!valid) return
-  
+  if (submitting.value) return
+  const editing = isEdit.value
   submitting.value = true
   try {
+    const valid = await formRef.value?.validate().catch(() => false)
+    if (!valid || disposed) return
+
     const provider = currentProvider.value
     const model = form.value.model.trim()
     const payload = {
-      id: isEdit.value ? form.value.id : generateId(model),
+      id: editing ? form.value.id : generateId(model),
       name: `${providerLabel(provider)} ${model}`,
       model,
       // 编辑时留空：后端把 "***" 识别为保留原 Key；本机服务可以没有 Key
-      api_key: form.value.api_key || (isEdit.value ? '***' : ''),
+      api_key: form.value.api_key || (editing ? '***' : ''),
       api_base: (provider.base_editable ? form.value.api_base.trim() : provider.api_base) || null,
       adapter_type: provider.adapter_type,
       provider: provider.key,
@@ -521,60 +537,71 @@ const handleSubmit = async () => {
       context_window: form.value.context_window || null,
       enabled: form.value.enabled
     }
-    
-    if (isEdit.value) {
+
+    if (editing) {
       await api.updateModelConfig(form.value.id, payload)
+      if (disposed) return
       ElMessage.success(t('settings.message.updateSuccess'))
     } else {
       await api.addModelConfig(payload)
+      if (disposed) return
       ElMessage.success(t('settings.message.addSuccess'))
     }
-    
+
     dialogVisible.value = false
     await fetchData()
   } catch (error: any) {
-    const msg = error.response?.data?.detail || (isEdit.value ? t('settings.message.updateFailed') : t('settings.message.addFailed'))
+    if (disposed) return
+    const msg = error.response?.data?.detail || (editing ? t('settings.message.updateFailed') : t('settings.message.addFailed'))
     ElMessage.error(msg)
   } finally {
-    submitting.value = false
+    if (!disposed) submitting.value = false
   }
 }
 
 const handleTest = async (row: any) => {
-  if (testing.value) return
+  if (testing.value || row.testing) return
   testing.value = true
   row.testing = true
   try {
     const res = await api.testModelConfig(row.id)
+    if (disposed) return
     if (res.data.success) {
       ElMessage.success(res.data.message || t('settings.message.testSuccess'))
     } else {
       ElMessage.error(res.data.message || t('settings.message.testFailed'))
     }
   } catch (error: any) {
+    if (disposed) return
     const msg = error.response?.data?.detail || t('settings.message.testFailed')
     ElMessage.error(msg)
   } finally {
-    testing.value = false
+    if (!disposed) testing.value = false
     row.testing = false
   }
 }
 
 const handleDelete = async (row: any) => {
+  if (deletingIds.has(row.id)) return
+  deletingIds.add(row.id)
   try {
     await ElMessageBox.confirm(
       t('settings.confirmDeleteModel', { name: row.name }),
       t('settings.confirmDelete'),
       { type: 'warning', confirmButtonText: t('settings.confirmDelete'), cancelButtonText: t('settings.cancel') }
     )
+    if (disposed) return
     await api.deleteModelConfig(row.id)
+    if (disposed) return
     ElMessage.success(t('settings.message.deleteSuccess'))
     await fetchData()
   } catch (error: any) {
-    if (error !== 'cancel' && error !== 'close') {
+    if (!disposed && error !== 'cancel' && error !== 'close') {
       const msg = error.response?.data?.detail || t('settings.message.deleteFailed')
       ElMessage.error(msg)
     }
+  } finally {
+    deletingIds.delete(row.id)
   }
 }
 
@@ -584,6 +611,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
+  fetchSeq += 1
   window.removeEventListener('resize', handleResize)
 })
 </script>
