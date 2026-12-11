@@ -102,7 +102,33 @@ async def update_project(project_id: str, request: UpdateProjectRequest):
     if request.environment is not None:
         project.environment = request.environment
     if request.environments is not None:
-        project.environments = request.environments
+        existing_envs = {
+            e.id: e
+            for e in (project.environments.environments if project.environments else [])
+        }
+        merged_envs = []
+        for incoming in request.environments.environments:
+            env_copy = incoming.model_copy(deep=True)
+            prev = existing_envs.get(env_copy.id)
+            restored_secret_keys: set[str] = set()
+            if prev is not None:
+                prev_secrets = set(prev.secret_keys)
+                for field in ('variables', 'headers'):
+                    stored = getattr(prev, field)
+                    merged_map = {}
+                    for key, value in getattr(env_copy, field).items():
+                        if value == SECRET_MASK and key in stored:
+                            merged_map[key] = stored[key]
+                            if key in prev_secrets:
+                                restored_secret_keys.add(key)
+                        else:
+                            merged_map[key] = value
+                    setattr(env_copy, field, merged_map)
+            if restored_secret_keys:
+                env_copy.secret_keys = sorted(set(env_copy.secret_keys) | restored_secret_keys)
+            env_copy.secret_keys = _secret_keys(env_copy)
+            merged_envs.append(env_copy)
+        project.environments = request.environments.model_copy(update={"environments": merged_envs})
     project.updated_at = datetime.now()
     await _persist_project(project)
     return project

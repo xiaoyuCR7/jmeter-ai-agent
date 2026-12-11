@@ -86,16 +86,26 @@ def _project_requirements_verdict(
         it_dict = it.model_dump() if hasattr(it, "model_dump") else (dict(it) if isinstance(it, dict) else {})
         if not it_dict:
             continue
+        status_val = it_dict.get("status")
+        threshold = it_dict.get("threshold")
+        if threshold is None and "expected" in it_dict:
+            threshold = it_dict.get("expected")
+        passed = it_dict.get("passed")
+        if passed is None and status_val is not None:
+            passed = status_val == "pass"
+        gap_percent = it_dict.get("gap_percent")
+        if gap_percent is None and "gap_pct" in it_dict:
+            gap_percent = it_dict.get("gap_pct")
         items_out.append(
             {
                 "id": it_dict.get("id") or it_dict.get("requirement_id"),
                 "metric": it_dict.get("metric"),
                 "operator": it_dict.get("operator"),
-                "threshold": it_dict.get("threshold"),
+                "threshold": threshold,
                 "actual": it_dict.get("actual"),
-                "passed": it_dict.get("passed"),
-                "status": it_dict.get("status"),
-                "gap_percent": it_dict.get("gap_percent"),
+                "passed": passed,
+                "status": status_val,
+                "gap_percent": gap_percent,
             }
         )
     return {

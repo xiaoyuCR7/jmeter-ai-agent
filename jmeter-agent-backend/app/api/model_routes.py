@@ -97,6 +97,8 @@ async def update_model_config(model_id: str, model: AIModelConfig):
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
         configs = load_user_model_configs()
+        if model.id != model_id and any(c.get("id") == model.id for c in configs):
+            raise HTTPException(status_code=409, detail="Model config ID already exists")
         for i, config in enumerate(configs):
             if config.get("id") == model_id:
                 final_cfg = {**prepared}
@@ -107,7 +109,10 @@ async def update_model_config(model_id: str, model: AIModelConfig):
                 break
         else:
             raise HTTPException(status_code=404, detail="Model config not found")
-    await AIAdapterFactory.invalidate(model_id)
+    if model.id != model_id:
+        await AIAdapterFactory.invalidate(model_id, model.id)
+    else:
+        await AIAdapterFactory.invalidate(model_id)
     return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(final_cfg)}
 
 
