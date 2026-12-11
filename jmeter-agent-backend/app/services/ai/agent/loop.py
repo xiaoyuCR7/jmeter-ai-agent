@@ -139,7 +139,13 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
             for index, call in enumerate(calls):
                 emit('tool_call', f'Round {rounds}/{max_rounds}: {call.name}',
                      {'tool': call.name, 'args': call.arguments, 'round': rounds})
-                result = await execute_tool(tools, call.name, call.arguments)
+                try:
+                    result = await execute_tool(tools, call.name, call.arguments)
+                except asyncio.CancelledError:
+                    for skipped in calls[index:]:
+                        record(AIChatMessage(role='tool', tool_call_id=skipped.id,
+                                             content=json.dumps({'success': False, 'error': 'Not executed: cancelled'})))
+                    raise
                 results.append(result)
                 observation = AIChatMessage(role='tool', content=result.to_json(), tool_call_id=call.id)
                 conversation.append(observation)

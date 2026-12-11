@@ -102,8 +102,8 @@ def _extract_summary_metrics(summary) -> dict[str, Any]:
         'avg_response_time': summary.avg_response_time,
         'p50_response_time': percentiles.get('p50'),
         'p90_response_time': percentiles.get('p90'),
-        'p95_response_time': summary.p95_response_time or percentiles.get('p95'),
-        'p99_response_time': summary.p99_response_time or percentiles.get('p99'),
+        'p95_response_time': summary.p95_response_time if summary.p95_response_time is not None else percentiles.get('p95'),
+        'p99_response_time': summary.p99_response_time if summary.p99_response_time is not None else percentiles.get('p99'),
         'max_response_time': summary.max_response_time,
         'error_rate': summary.error_rate,
         'throughput': summary.throughput,
@@ -283,8 +283,13 @@ class WatchdogAgent:
 
         hypotheses_out: list[dict[str, Any]] = []
         recommended_verification: Optional[dict[str, Any]] = None
-        config = (execution.context_snapshot or {}).get('test_config') or {}
-        planned_threads = int(config.get('concurrent_users') or 0) or None
+        snapshot = execution.context_snapshot if isinstance(execution.context_snapshot, dict) else {}
+        raw_config = snapshot.get('test_config')
+        config = raw_config if isinstance(raw_config, dict) else {}
+        try:
+            planned_threads = int(config.get('concurrent_users') or 0) or None
+        except (TypeError, ValueError):
+            planned_threads = None
 
         if regressions:
             changed_files = (git_meta or {}).get('changed_files') or []
@@ -440,7 +445,7 @@ class WatchdogAgent:
                     f"{git_context_service.format_for_prompt(git_meta)}"
                 )
                 llm_resp = await adapter.generate(prompt)
-                llm_text = llm_resp.content if hasattr(llm_resp, 'content') else str(llm_resp)
+                llm_text = (llm_resp.content if hasattr(llm_resp, 'content') else llm_resp) if llm_resp is not None else ''
                 if isinstance(llm_text, str) and llm_text.strip():
                     narrative = llm_text.strip()
                     used_llm = True

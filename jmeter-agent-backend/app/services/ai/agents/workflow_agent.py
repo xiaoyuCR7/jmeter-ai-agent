@@ -302,16 +302,16 @@ def save_plans_tool(draft: _Draft, load: Optional[dict] = None, en: bool = False
         gate = asyncio.Semaphore(PARALLEL_PLAN_CHECKS)
 
         async def save(plan: dict) -> dict:
-            plan, notes = shape_plan(plan, load, en)
-            plan, pace_notes, refusal = paced(plan, load, en)
-            notes = [*notes, *pace_notes]
-            if refusal:
-                return {'error': refusal}
-            async with gate:
-                try:
+            try:
+                plan, notes = shape_plan(plan, load, en)
+                plan, pace_notes, refusal = paced(plan, load, en)
+                notes = [*notes, *pace_notes]
+                if refusal:
+                    return {'error': refusal}
+                async with gate:
                     receipt = await create_jmx(**plan, base_url=draft.base_url, project_id=draft.project_id)
-                except Exception as error:  # One plan's failure must not leave the others unrecorded.
-                    return {'error': f'The plan was not created: {error}'}
+            except Exception as error:  # One plan's failure must not leave the others unrecorded.
+                return {'error': f'The plan was not created: {error}'}
             if notes and not receipt.get('error'):
                 receipt['warnings'] = [*(receipt.get('warnings') or []), *notes]
             return receipt
@@ -420,10 +420,12 @@ give; fill it in from its parameters. "auth" is the documented authentication.
         finally:
             if not task.done():
                 task.cancel()  # The page was closed: stop the model and the saves.
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            elif not task.cancelled():
+                task.exception()  # Mark any unretrieved exception as handled during cleanup.
 
     async def _run(self, document: str, goal: str, progress) -> dict:
         t = _texts(self.en)
