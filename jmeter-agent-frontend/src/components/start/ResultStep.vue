@@ -28,7 +28,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '@/api'
@@ -47,13 +47,28 @@ const { L, currentLang } = useI18n()
 // The plans this document produced, so the trial picks among them only.
 const plans = ref<{ id: string; name: string }[]>([])
 const trialOpen = ref(false)
+const loadingTrial = ref(false)
+let disposed = false
+
+onUnmounted(() => {
+  disposed = true
+})
+
 async function openTrial() {
+  const targetProjectId = props.projectId
+  if (loadingTrial.value || !targetProjectId) return
+  loadingTrial.value = true
   try {
-    const all = (await api.getProjectTestPlans(props.projectId)).data || []
+    const all = (await api.getProjectTestPlans(targetProjectId)).data || []
+    if (disposed || props.projectId !== targetProjectId) return
     plans.value = all.filter((plan: any) => props.planIds?.includes(plan.id))
     trialOpen.value = plans.value.length > 0
   } catch {
-    ElMessage.error(L('读取测试计划失败', 'Could not load the test plans'))
+    if (!disposed && props.projectId === targetProjectId) {
+      ElMessage.error(L('读取测试计划失败', 'Could not load the test plans'))
+    }
+  } finally {
+    loadingTrial.value = false
   }
 }
 </script>

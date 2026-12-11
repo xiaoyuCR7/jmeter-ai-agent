@@ -453,29 +453,38 @@ let disposed = false
 let planLoadSeq = 0
 let projectLoadSeq = 0
 let saveSeq = 0
+let sourceSeq = 0
+const copyingEnv = ref(false)
 
 onUnmounted(() => {
   disposed = true
   planLoadSeq += 1
   projectLoadSeq += 1
   saveSeq += 1
+  sourceSeq += 1
 })
 
 async function switchView(mode: string | number | boolean) {
-  if (mode === viewMode.value) return
+  if (switchingView.value || mode === viewMode.value) return
+  const targetPlanId = planId.value
   switchingView.value = true
   try {
     if (mode === 'tree') {
       const unchanged = JSON.stringify(buildTreeFromEndpoints()) === JSON.stringify(treeData.value)
-      if (unchanged || await handleSave()) viewMode.value = 'tree'
+      if (unchanged || await handleSave()) {
+        if (!disposed && planId.value === targetPlanId) viewMode.value = 'tree'
+      }
     } else {
       const tree = treeEditorRef.value
       if (tree && tree.isDirty() && !await tree.handleSave()) return
+      if (disposed || planId.value !== targetPlanId) return
       await loadPlan()
-      viewMode.value = 'form'
+      if (!disposed && planId.value === targetPlanId) viewMode.value = 'form'
     }
   } catch (e: any) {
-    ElMessage.error(e?.message || t('editor.message.saveFailed', { msg: '' }))
+    if (!disposed && planId.value === targetPlanId) {
+      ElMessage.error(e?.message || t('editor.message.saveFailed', { msg: '' }))
+    }
   } finally {
     switchingView.value = false
   }
@@ -618,7 +627,9 @@ function handleEnvChange(envId: string) {
 }
 
 async function handleCopyEnv(env: any) {
-  if (!projectId.value) return
+  const targetProjectId = projectId.value
+  if (!targetProjectId || copyingEnv.value) return
+  copyingEnv.value = true
   try {
     const newEnv = {
       name: env.name + t('project.copySuffix'),
@@ -626,10 +637,16 @@ async function handleCopyEnv(env: any) {
       variables: env.variables || {},
       headers: env.headers || {}
     }
-    await api.createEnvironment(projectId.value, newEnv)
+    await api.createEnvironment(targetProjectId, newEnv)
+    if (disposed || projectId.value !== targetProjectId) return
+    ElMessage.success(t('env.selector.copySuccess', { name: env.name }))
     await loadEnvironments()
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || t('project.message.copyFailed'))
+    if (!disposed && projectId.value === targetProjectId) {
+      ElMessage.error(e.response?.data?.detail || t('project.message.copyFailed'))
+    }
+  } finally {
+    copyingEnv.value = false
   }
 }
 
@@ -669,7 +686,7 @@ async function handleSend() {
 // === Save / Run ===
 async function handleSave() {
   const targetPlanId = planId.value
-  if (!targetPlanId || loadedPlanId.value !== targetPlanId) {
+  if (saving.value || !targetPlanId || loadedPlanId.value !== targetPlanId) {
     return false
   }
   const loadSeq = planLoadSeq
@@ -698,26 +715,38 @@ async function handleSave() {
 }
 
 async function handleRun() {
+  const targetPlanId = planId.value
+  if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return
   running.value = true
   try {
     if (!await handleSave()) return
-    await api.executeTest(planId.value)
+    if (disposed || planId.value !== targetPlanId) return
+    await api.executeTest(targetPlanId)
+    if (disposed || planId.value !== targetPlanId) return
     ElMessage.success(t('editor.message.runStarted'))
     router.push('/executions')
   } catch (e: any) {
-    ElMessage.error(t('editor.message.runFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && planId.value === targetPlanId) {
+      ElMessage.error(t('editor.message.runFailed', { msg: e.response?.data?.detail || e.message }))
+    }
   } finally {
     running.value = false
   }
 }
 
 async function handleViewSource() {
+  const targetPlanId = planId.value
+  if (!targetPlanId) return
+  const seq = ++sourceSeq
   try {
-    const res = await api.getJmxContent(planId.value)
+    const res = await api.getJmxContent(targetPlanId)
+    if (disposed || seq !== sourceSeq || planId.value !== targetPlanId) return
     jmxSource.value = res.data?.content || ''
     sourceDialogVisible.value = true
   } catch (e: any) {
-    ElMessage.error(t('editor.message.loadJmxFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && seq === sourceSeq && planId.value === targetPlanId) {
+      ElMessage.error(t('editor.message.loadJmxFailed', { msg: e.response?.data?.detail || e.message }))
+    }
   }
 }
 

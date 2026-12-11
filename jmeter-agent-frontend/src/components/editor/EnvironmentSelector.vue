@@ -67,7 +67,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Monitor, Setting, Key, CopyDocument } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
 import { useI18n } from '@/composables/useI18n'
 import type { EnvironmentInfo } from '@/store'
 
@@ -96,7 +95,6 @@ function handleChange(val: string) {
 
 function handleCopyEnv(env: EnvironmentInfo) {
   emit('copyEnv', env)
-  ElMessage.success(t('env.selector.copySuccess', { name: env.name }))
 }
 </script>
 

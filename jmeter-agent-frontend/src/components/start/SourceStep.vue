@@ -40,7 +40,7 @@
     </template>
 
     <template v-else>
-      <el-form label-position="top" @submit.prevent="emit('import')">
+      <el-form label-position="top" @submit.prevent="!importing && openApiUrl.trim() && emit('import')">
         <el-form-item :label="L('OpenAPI / Swagger 地址', 'OpenAPI / Swagger URL')" required>
           <el-input v-model="openApiUrl" placeholder="https://api.example.com/openapi.json" />
           <div class="hint">{{ L('按接口直接生成测试计划，不调用 AI；之后可在项目里补充性能需求', 'Builds test plans straight from the spec without AI; add performance requirements in the project afterwards') }}</div>
@@ -56,7 +56,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Upload, Close } from '@element-plus/icons-vue'
 import type { UploadFile, UploadInstance } from 'element-plus'
@@ -82,6 +82,17 @@ const models = ref<any[]>([])
 const uploadRef = ref<UploadInstance>()
 const attachedFile = ref<{ name: string; size: number } | null>(null)
 
+let disposed = false
+let activeReader: FileReader | null = null
+
+const abortActiveReader = () => {
+  if (activeReader) {
+    const reader = activeReader
+    activeReader = null
+    reader.abort()
+  }
+}
+
 const handleFileChange = (file: UploadFile) => {
   const raw = file.raw
   if (!raw) return
@@ -89,16 +100,28 @@ const handleFileChange = (file: UploadFile) => {
     ElMessage.warning(t('aiChat.fileSizeError'))
     return
   }
+  abortActiveReader()
   const reader = new FileReader()
+  activeReader = reader
   reader.onload = (e) => {
+    if (disposed || activeReader !== reader) return
+    activeReader = null
     doc.value = e.target?.result as string
     attachedFile.value = { name: raw.name, size: raw.size }
   }
-  reader.onerror = () => ElMessage.error(t('aiChat.fileReadError'))
+  reader.onerror = () => {
+    if (disposed || activeReader !== reader) return
+    activeReader = null
+    ElMessage.error(t('aiChat.fileReadError'))
+  }
+  reader.onabort = () => {
+    if (activeReader === reader) activeReader = null
+  }
   reader.readAsText(raw)
 }
 
 const clearAttachedFile = () => {
+  abortActiveReader()
   attachedFile.value = null
   uploadRef.value?.clearFiles()
 }
@@ -111,11 +134,18 @@ const formatFileSize = (bytes: number) => {
 
 onMounted(async () => {
   try {
-    models.value = (await api.getModels()).data
+    const res = await api.getModels()
+    if (disposed) return
+    models.value = res.data
     if (models.value.length && !model.value) model.value = models.value[0].id
   } catch {
-    models.value = []
+    if (!disposed) models.value = []
   }
+})
+
+onUnmounted(() => {
+  disposed = true
+  abortActiveReader()
 })
 </script>
 
