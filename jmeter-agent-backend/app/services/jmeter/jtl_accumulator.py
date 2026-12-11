@@ -214,10 +214,9 @@ class _Accumulator:
 
     def wants_second_pass(self) -> bool:
         """Whether the file must be read again; call once every row has been added."""
-        wanted = (
-            (self.transactions is not None and self.transactions.wants_second_pass())
-            or (self.maintenance is not None and self.maintenance.wants_second_pass())
-        )
+        tx_wanted = self.transactions is not None and self.transactions.wants_second_pass()
+        maint_wanted = self.maintenance is not None and self.maintenance.wants_second_pass()
+        wanted = tx_wanted or maint_wanted
         if not self.timed:
             return wanted
         duration = self._duration()

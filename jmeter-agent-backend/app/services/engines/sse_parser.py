@@ -91,7 +91,8 @@ async def read_bounded_error_summary(
             if len(buf) >= max_bytes:
                 break
 
-    if getattr(resp, "is_stream_consumed", False):
+    already_decoded = bool(getattr(resp, "is_stream_consumed", False))
+    if already_decoded:
         try:
             raw_loaded = resp.content
             if raw_loaded:
@@ -108,14 +109,14 @@ async def read_bounded_error_summary(
     if buf:
         encoding = (resp.headers.get("content-encoding") or "").strip().lower()
         raw_bytes = bytes(buf)
-        if encoding in ("gzip", "x-gzip"):
+        if not already_decoded and encoding in ("gzip", "x-gzip"):
             try:
                 decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 out = decomp.decompress(raw_bytes, max_bytes)
                 raw_bytes = b"" if decomp.unconsumed_tail else out
             except zlib.error:
                 raw_bytes = b""
-        elif encoding == "deflate":
+        elif not already_decoded and encoding == "deflate":
             try:
                 decomp = zlib.decompressobj()
                 out = decomp.decompress(raw_bytes, max_bytes)
@@ -127,7 +128,7 @@ async def read_bounded_error_summary(
                     raw_bytes = b"" if decomp.unconsumed_tail else out
                 except zlib.error:
                     raw_bytes = b""
-        elif encoding not in ("", "identity"):
+        elif not already_decoded and encoding not in ("", "identity"):
             raw_bytes = b""
 
         if raw_bytes:

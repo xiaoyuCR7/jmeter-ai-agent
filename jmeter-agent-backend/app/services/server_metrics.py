@@ -306,10 +306,11 @@ async def probe(prometheus_url: str, *, transport=None) -> dict:
     """Check that the URL answers like Prometheus, separately from whether each query matches anything."""
     try:
         _validate_prometheus_url(prometheus_url)
-        effective_transport = transport if transport is not None else await _build_prometheus_transport(prometheus_url)
+        cleaned_url = prometheus_url.strip().rstrip('/')
+        effective_transport = transport if transport is not None else await _build_prometheus_transport(cleaned_url)
         async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=effective_transport,
                                      follow_redirects=False, trust_env=False) as client:
-            response = await client.get(f'{prometheus_url}/api/v1/status/buildinfo')
+            response = await client.get(f'{cleaned_url}/api/v1/status/buildinfo')
             response.raise_for_status()
             body = response.json()
         if body.get('status') != 'success':
