@@ -491,14 +491,19 @@ function openHtmlReport() {
 }
 
 async function downloadAnalysis() {
+  const executionId = report.value?.execution_id
+  if (!executionId) return
   try {
-    const res = await api.downloadAnalysisReport(report.value.execution_id)
+    const res = await api.downloadAnalysisReport(executionId)
     const url = URL.createObjectURL(new Blob([res.data], { type: 'text/markdown' }))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `ai_analysis_${report.value.execution_id}.md`
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `ai_analysis_${executionId}.md`
+      a.click()
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
   } catch {
     ElMessage.error(L('AI 分析的 Markdown 文件不存在', 'The AI analysis Markdown file is not available'))
   }

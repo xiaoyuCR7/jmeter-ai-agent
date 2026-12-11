@@ -111,7 +111,9 @@ const applied = ref<number[]>([])
 const running = ref(false)
 const diagnosing = ref(false)
 const applying = ref<number | null>(null)
-const busy = computed(() => running.value || diagnosing.value || applying.value !== null)
+const pendingTrials = ref<Record<string, number>>({})
+const isPlanTrialPending = computed(() => Boolean(planId.value && (pendingTrials.value[planId.value] || 0) > 0))
+const busy = computed(() => running.value || isPlanTrialPending.value || diagnosing.value || applying.value !== null)
 let sessionId = 0
 let disposed = false
 
@@ -143,6 +145,8 @@ const errorText = (e: any, fallback: string) => {
 async function start() {
   const sid = sessionId
   const id = planId.value
+  if (!id || (pendingTrials.value[id] || 0) > 0) return
+  pendingTrials.value = { ...pendingTrials.value, [id]: (pendingTrials.value[id] || 0) + 1 }
   running.value = true
   diagnosis.value = null
   applied.value = []
@@ -154,6 +158,13 @@ async function start() {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('试跑失败', 'The trial failed')))
   } finally {
+    const remaining = (pendingTrials.value[id] || 1) - 1
+    if (remaining <= 0) {
+      const { [id]: _removed, ...rest } = pendingTrials.value
+      pendingTrials.value = rest
+    } else {
+      pendingTrials.value = { ...pendingTrials.value, [id]: remaining }
+    }
     if (sid === sessionId) running.value = false
   }
 }

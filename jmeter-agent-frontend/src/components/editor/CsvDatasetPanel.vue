@@ -47,7 +47,7 @@
     </el-form>
     <div v-if="csvPreviewData.length > 0" class="csv-preview">
       <el-table :data="csvPreviewData" size="small" border style="width: 100%">
-        <el-table-column v-for="(col, idx) in csvPreviewColumns" :key="idx" :prop="col" :label="col" min-width="100" />
+        <el-table-column v-for="(col, idx) in csvPreviewColumns" :key="idx" :prop="`col_${idx}`" :label="col" min-width="100" />
       </el-table>
     </div>
   </div>
@@ -77,7 +77,7 @@ async function previewCSV() {
       const rows: string[][] = Array.isArray(res.data.rows) ? res.data.rows : []
       csvPreviewColumns.value = columns
       csvPreviewData.value = rows.map((row: string[]) =>
-        Object.fromEntries(columns.map((column: string, index: number) => [column, row[index] ?? ''])))
+        Object.fromEntries(columns.map((_column: string, index: number) => [`col_${index}`, row[index] ?? ''])))
     }
   } catch (e: any) {
     ElMessage.error(e.response?.data?.detail || t('editor.csv.previewError'))

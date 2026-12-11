@@ -7,7 +7,7 @@ import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 const routeState = reactive<{ params: Record<string, string> }>({ params: { id: 'exec-1' } })
 const routerPush = vi.fn()
 
-const apiMocks = {
+const apiMocks = vi.hoisted(() => ({
   runAIWorkflowStream: vi.fn(),
   importOpenAPI: vi.fn(),
   getModels: vi.fn(),
@@ -33,7 +33,7 @@ const apiMocks = {
   getRequirements: vi.fn(),
   saveRequirements: vi.fn(),
   deleteRequirements: vi.fn(),
-}
+}))
 
 vi.mock('vue-router', () => ({
   useRoute: () => routeState,
@@ -125,9 +125,9 @@ describe('frontend stream cleanup, route watching, async races, and UI regressio
         stubs: {
           SourceStep: {
             name: 'SourceStep',
-            template: '<button class="run-btn" @click="$emit(\'update:apiDoc\', \'GET /health\'); $emit(\'update:requirements\', \'100 VUs\'); $emit(\'start\')">Run</button>',
-            props: ['apiDoc', 'requirements', 'openApiUrl', 'selectedModel', 'running', 'importing'],
-            emits: ['update:apiDoc', 'update:requirements', 'update:openApiUrl', 'update:selectedModel', 'start', 'import'],
+            template: '<button class="run-btn" @click="$emit(\'update:doc\', \'GET /health\'); $emit(\'update:goal\', \'100 VUs\'); $emit(\'generate\')">Run</button>',
+            props: ['doc', 'goal', 'openApiUrl', 'model', 'generating', 'importing'],
+            emits: ['update:doc', 'update:goal', 'update:openApiUrl', 'update:model', 'generate', 'import'],
           },
           ProgressStep: true,
           ResultStep: true,
@@ -203,6 +203,7 @@ describe('frontend stream cleanup, route watching, async races, and UI regressio
       global: { plugins: [ElementPlus] },
       attachTo: document.body,
     })
+    await flushPromises()
 
     const startBtn = [...document.body.querySelectorAll('.el-dialog button')]
       .find(b => b.textContent?.includes('开始试跑')) as HTMLElement
@@ -268,7 +269,7 @@ describe('frontend stream cleanup, route watching, async races, and UI regressio
   it('renders CSV preview cell values by binding prop on el-table-column', async () => {
     apiMocks.previewCSV.mockResolvedValue({
       data: {
-        columns: ['username', 'role'],
+        columns: ['value', 'value'],
         rows: [['alice', 'admin']],
       },
     })
@@ -292,7 +293,7 @@ describe('frontend stream cleanup, route watching, async races, and UI regressio
     await previewBtn.trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('username')
+    expect(wrapper.text()).toContain('value')
     expect(wrapper.text()).toContain('alice')
     expect(wrapper.text()).toContain('admin')
     wrapper.unmount()
