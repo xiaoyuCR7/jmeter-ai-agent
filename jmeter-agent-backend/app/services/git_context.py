@@ -219,6 +219,10 @@ def _run_git_readonly(
                 if total > limit:
                     truncated = True
                     try:
+                        proc_p.stdout.close()
+                    except OSError:
+                        pass
+                    try:
                         proc_p.terminate()
                     except OSError:
                         pass
@@ -247,7 +251,10 @@ def _run_git_readonly(
         remaining = max(0.0, deadline - time.monotonic())
         t_out.join(timeout=remaining)
         if t_out.is_alive():
-            proc_p.kill()
+            try:
+                proc_p.kill()
+            except OSError:
+                pass
             proc_p.wait()
             t_out.join(timeout=1.0)
             t_err.join(timeout=1.0)
@@ -257,7 +264,10 @@ def _run_git_readonly(
         try:
             returncode = proc_p.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            proc_p.kill()
+            try:
+                proc_p.kill()
+            except OSError:
+                pass
             proc_p.wait()
             t_err.join(timeout=1.0)
             raise
@@ -265,14 +275,32 @@ def _run_git_readonly(
         remaining = max(0.0, deadline - time.monotonic())
         t_err.join(timeout=max(0.1, remaining))
         if t_err.is_alive():
-            proc_p.kill()
+            try:
+                proc_p.kill()
+            except OSError:
+                pass
             proc_p.wait()
             raise subprocess.TimeoutExpired(cmd, GIT_SUBPROCESS_TIMEOUT_SECONDS)
     finally:
+        if proc_p.poll() is None:
+            try:
+                proc_p.kill()
+            except OSError:
+                pass
+            try:
+                proc_p.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         if proc_p.stdout:
-            proc_p.stdout.close()
+            try:
+                proc_p.stdout.close()
+            except OSError:
+                pass
         if proc_p.stderr:
-            proc_p.stderr.close()
+            try:
+                proc_p.stderr.close()
+            except OSError:
+                pass
 
     raw_bytes = b''.join(chunks)
     if not truncated and returncode != 0:
@@ -371,7 +399,8 @@ def format_for_prompt(git_info: Optional[dict[str, Any]], *, include_diff_excerp
         return ''
     sha = git_info.get('git_sha') or ''
     base_sha = git_info.get('base_sha') or ''
-    files = git_info.get('changed_files') or []
+    raw_files = git_info.get('changed_files')
+    files = [str(f) for f in raw_files] if isinstance(raw_files, list) else []
     stat = git_info.get('diff_stat') or ''
     msg = git_info.get('commit_message') or ''
     excerpt = (

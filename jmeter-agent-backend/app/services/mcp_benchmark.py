@@ -61,18 +61,17 @@ def resolve_and_validate_mcp_target_url(
         host = _normalize_host(cleaned)
         if not host:
             raise ValueError("MCP target URL host could not be normalized")
-        if policy_path:
-            evaluator = load_policy(policy_path)
-            if evaluator.config is None:
-                raise ValueError(evaluator.load_error or "Policy file could not be loaded (fail-closed)")
-            if _matches_patterns(host, evaluator.config.denied_hosts):
-                raise ValueError(f"MCP target host '{host}' is denied by policy")
-            if (
-                not skip_host_allowlist
-                and evaluator.config.allowed_hosts
-                and not _matches_patterns(host, evaluator.config.allowed_hosts)
-            ):
-                raise ValueError(f"MCP target host '{host}' is not in policy allowed_hosts")
+        evaluator = load_policy(policy_path)
+        if evaluator.config is None:
+            raise ValueError(evaluator.load_error or "Policy file could not be loaded (fail-closed)")
+        if _matches_patterns(host, evaluator.config.denied_hosts):
+            raise ValueError(f"MCP target host '{host}' is denied by policy")
+        if (
+            not skip_host_allowlist
+            and evaluator.config.allowed_hosts
+            and not _matches_patterns(host, evaluator.config.allowed_hosts)
+        ):
+            raise ValueError(f"MCP target host '{host}' is not in policy allowed_hosts")
 
     return cleaned, pinned_ips
 
@@ -546,9 +545,14 @@ async def discover_mcp_server(
             if not ok_init:
                 raise ValueError(f"MCP initialize failed ({init_err})")
 
-            session_id = (init_headers.get("mcp-session-id") or "").strip()
+            def _validate_header_val(val: str, name: str) -> str:
+                if any(ord(c) < 32 or ord(c) >= 127 for c in val):
+                    raise ValueError(f"Invalid {name} header value returned by MCP server")
+                return val
+
+            session_id = _validate_header_val((init_headers.get("mcp-session-id") or "").strip(), "Mcp-Session-Id")
             init_res = init_resp.get("result") if isinstance(init_resp, dict) and isinstance(init_resp.get("result"), dict) else {}
-            negotiated_version = str(init_res.get("protocolVersion") or "").strip()
+            negotiated_version = _validate_header_val(str(init_res.get("protocolVersion") or "").strip(), "MCP-Protocol-Version")
             session_headers = {k: v for k, v in base_headers.items() if k.lower() != "mcp-protocol-version"}
             if session_id:
                 session_headers["Mcp-Session-Id"] = session_id

@@ -120,6 +120,8 @@ async def persist_project(project: ProjectInfo, *, create=None):
             raise LookupError(f"Project not registered: {project.id}")
     elif await db_store.get_project(project.id):
         persisted = await db_store.update_project(project.id, data)
+        if persisted is None:
+            raise LookupError(f"Project not registered: {project.id}")
     else:
         # Compatibility for internal import/fixture callers. Request handlers
         # pass an explicit create/update intent so stale cache cannot resurrect.

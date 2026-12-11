@@ -107,7 +107,10 @@ def catalog() -> list[dict]:
 
 
 def is_local(api_base: Optional[str]) -> bool:
-    host = (urlparse(api_base or '').hostname or '').lower()
+    try:
+        host = (urlparse(api_base or '').hostname or '').lower()
+    except ValueError:
+        return False
     return host in ('localhost', '127.0.0.1', '::1') or host.endswith('.localhost')
 
 
