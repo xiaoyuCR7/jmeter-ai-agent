@@ -17,6 +17,7 @@ import csv
 import io
 import logging
 import os
+import time
 from collections import deque
 
 import psutil
@@ -48,9 +49,20 @@ class Window:
     def average_elapsed(self) -> float:
         return sum(sample[2] for sample in self.samples) / len(self.samples) if self.samples else 0.0
 
+    def rebase(self, shift_ms: int) -> None:
+        """Shift stored timestamps after a detected wall-clock rollback."""
+        if self.first_ms is not None:
+            self.first_ms = max(0, self.first_ms + shift_ms)
+        if self.samples:
+            self.samples = deque(
+                (max(0, sample[0] + shift_ms), sample[1], sample[2])
+                for sample in self.samples
+            )
+
     def trim(self, now_ms: int) -> None:
-        while self.samples and self.samples[0][0] < now_ms - self.seconds * 1000:
-            self.samples.popleft()
+        cutoff = now_ms - self.seconds * 1000
+        if self.samples:
+            self.samples = deque(sample for sample in self.samples if sample[0] >= cutoff)
 
     def error_rate(self) -> float:
         return 100.0 * sum(1 for sample in self.samples if not sample[1]) / len(self.samples) if self.samples else 0.0
@@ -64,24 +76,44 @@ class JtlTail:
 
     def read(self) -> list[dict]:
         try:
-            with open(self.path, encoding='utf-8', errors='replace', newline='') as stream:
+            with open(self.path, 'rb') as stream:
                 stream.seek(self.offset)
-                chunk = stream.read()
-                self.offset = stream.tell()
+                raw = stream.read()
         except OSError:
             return []
-        text = self.rest + chunk
-        lines = text.split('\n')
-        self.rest = lines.pop()  # Unfinished, or '' after a complete line.
+        if not raw:
+            return []
+        last_nl = raw.rfind(b'\n')
+        if last_nl == -1:
+            return []
+        complete = raw[:last_nl + 1]
+        self.offset += len(complete)
+        text = complete.decode('utf-8', errors='replace').replace('\x00', '')
+        lines = [line.rstrip('\r') for line in text.split('\n')[:-1]]
         while self.header is None and lines:
-            first = lines.pop(0)
-            if first.strip():
-                self.header = next(csv.reader([first]), None)
+            first = lines.pop(0).lstrip('\ufeff')
+            if not first.strip():
+                continue
+            try:
+                parsed_header = next(csv.reader([first]), [])
+            except csv.Error:
+                return []
+            if parsed_header:
+                self.header = parsed_header
         if not self.header or not lines:
             return []
         if 'timeStamp' not in self.header or 'success' not in self.header:
             return []  # Not a CSV result (an XML JTL); the guard has nothing to read.
-        return list(csv.DictReader(io.StringIO('\n'.join(lines)), fieldnames=self.header, restval=''))
+        rows: list[dict] = []
+        reader = csv.DictReader(io.StringIO('\n'.join(lines)), fieldnames=self.header, restval='')
+        while True:
+            try:
+                rows.append(next(reader))
+            except StopIteration:
+                break
+            except csv.Error:
+                continue
+        return rows
 
 
 def judge(window: Window, now_ms: int) -> Optional[str]:
@@ -144,9 +176,20 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
     guarding = settings.RUN_GUARD_ENABLED
     if not guarding and live is None:
         return
-    tail, window, trips = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0
+    tail, window, trips, max_ts = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0, 0
+    last_wall_ms = int(time.time() * 1000)
+    last_mono_ms = int(time.monotonic() * 1000)
     while True:
         await asyncio.sleep(check_seconds)
+        cur_wall_ms = int(time.time() * 1000)
+        cur_mono_ms = int(time.monotonic() * 1000)
+        wall_delta = cur_wall_ms - last_wall_ms
+        mono_delta = cur_mono_ms - last_mono_ms
+        last_wall_ms, last_mono_ms = cur_wall_ms, cur_mono_ms
+        if wall_delta < 0 and wall_delta < mono_delta - 5000:
+            shift_ms = wall_delta - mono_delta
+            max_ts = max(0, max_ts + shift_ms)
+            window.rebase(shift_ms)
         if not os.path.exists(jtl_path):
             continue
         rows = await asyncio.to_thread(tail.read)
@@ -156,16 +199,19 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
             if not guarding:
                 continue
             try:
+                ts = int(row['timeStamp'])
                 elapsed = row.get('elapsed') or 0
-                window.add(int(row['timeStamp']), str(row.get('success', '')).lower() == 'true',
+                window.add(ts, str(row.get('success', '')).lower() == 'true',
                            int(elapsed) if str(elapsed).isdigit() else 0)
+                if ts > max_ts:
+                    max_ts = ts
             except (KeyError, TypeError, ValueError):
                 continue
         if not guarding:
             continue
         reason = judge_machine(psutil.virtual_memory().percent)
         if reason is None and window.samples:
-            now = window.samples[-1][0]
+            now = max_ts or window.samples[-1][0]
             window.trim(now)
             reason = judge(window, now)
         trips = trips + 1 if reason else 0

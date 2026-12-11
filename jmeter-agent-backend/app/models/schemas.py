@@ -222,12 +222,18 @@ def check_environment_values(values: Optional[Dict[str, str]], pattern, what: st
 
 
 def check_base_url(value: Optional[str], what: str = "base_url") -> Optional[str]:
-    if not value or not value.strip():
+    if value is None or value == "":
         return value
+    if not value.strip():
+        raise ValueError(f"{what} 必须是不带账号、查询参数的 http(s) 地址")
     parts = urlsplit(value.strip())
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password \
             or parts.query or parts.fragment:
         raise ValueError(f"{what} 必须是不带账号、查询参数的 http(s) 地址")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{what} 的端口不合法") from exc
     return value.strip().rstrip("/")
 
 

@@ -27,9 +27,14 @@ class ReportParser:
 
     @staticmethod
     def _safe_int(val: Any, default: int = 0) -> int:
-        """Convert field to int, returning default on empty/None/invalid."""
+        """Convert field to int, returning default on empty/None/invalid.
+
+        Raises ValueError when replacement-decoded corrupt UTF-8 bytes appear in a numeric field.
+        """
         if val is None or val == "":
             return default
+        if isinstance(val, str) and "\ufffd" in val:
+            raise ValueError(f"Corrupt numeric field in JTL: {val!r}")
         try:
             return int(val)
         except (ValueError, TypeError, OverflowError):
@@ -41,6 +46,14 @@ class ReportParser:
         if val is None:
             return default
         return str(val)
+
+    @staticmethod
+    def _reject_corrupt_text(val: Any, field_name: str, default: str = "") -> str:
+        """Convert field to str and reject replacement-decoded corrupt UTF-8 bytes."""
+        text = default if val is None else str(val)
+        if "\ufffd" in text:
+            raise ValueError(f"Corrupt {field_name} field in JTL: {text!r}")
+        return text
 
     @staticmethod
     def _bucket_sort_key(key: str) -> int:
@@ -59,7 +72,7 @@ class ReportParser:
         if time.time() - os.path.getmtime(jtl_path) < self.SETTLED_AFTER_SECONDS:
             self._wait_file_stable(jtl_path)
 
-        with open(jtl_path, "r", encoding="utf-8") as f:
+        with open(jtl_path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
             first_line = f.readline().strip()
             f.seek(0)
 
@@ -120,11 +133,25 @@ class ReportParser:
     def _csv_rows(self, file):
         # restval="" prevents None values in DictReader when rows are incomplete
         # (JMeter may still be flushing the CSV buffer when we start reading)
-        for row in csv.DictReader(file, restval=""):
+        cleaned = (line.replace("\x00", "") for line in file)
+        reader = csv.DictReader(cleaned, restval="")
+        try:
+            fieldnames = reader.fieldnames
+        except csv.Error as exc:
+            raise ValueError(f"Malformed CSV header in JTL: {exc}") from exc
+        if fieldnames and any("\ufffd" in name for name in fieldnames if isinstance(name, str)):
+            raise ValueError("Corrupt CSV header in JTL: invalid UTF-8 bytes")
+        while True:
+            try:
+                row = next(reader)
+            except StopIteration:
+                break
+            except csv.Error as exc:
+                raise ValueError(f"Malformed CSV row in JTL: {exc}") from exc
             yield dict(
                 elapsed=self._safe_int(row.get("elapsed")),
-                label=self._safe_str(row.get("label"), "Unnamed") or "Unnamed",
-                success=self._safe_str(row.get("success"), "true").lower() == "true",
+                label=self._reject_corrupt_text(row.get("label"), "label", "Unnamed") or "Unnamed",
+                success=self._reject_corrupt_text(row.get("success"), "success", "true").lower() == "true",
                 code=self._safe_str(row.get("responseCode")),
                 message=self._safe_str(row.get("responseMessage")),
                 received=self._safe_int(row.get("bytes")),
@@ -140,32 +167,35 @@ class ReportParser:
         import xml.etree.ElementTree as ET
 
         depth = 0
-        for event, sample in ET.iterparse(file, events=("start", "end")):
-            if sample.tag not in {"sample", "httpSample", "sampleResult"}:
-                continue
-            if event == "start":
-                depth += 1
-                continue
-            depth -= 1
-            if depth:
-                continue  # A nested sub-result is part of its parent's elapsed time.
-            failure = next(filter(None, (item.findtext("failureMessage")
-                                         for item in sample.iter("assertionResult"))), "")
-            yield dict(
-                elapsed=self._safe_int(sample.get("t")),
-                label=sample.get("lb", "") or "Unnamed",
-                success=sample.get("s", "true") == "true",
-                code=sample.get("rc", ""),
-                message=sample.get("rm", ""),
-                received=self._safe_int(sample.get("by")),
-                sent=self._safe_int(sample.get("sb")),
-                ts=self._safe_int(sample.get("ts")),
-                failure=failure,
-                connect=self._safe_int(sample.get("ct")),
-                latency=self._safe_int(sample.get("lt")),
-                threads=self._safe_int(sample.get("na")),
-            )
-            sample.clear()
+        try:
+            for event, sample in ET.iterparse(file, events=("start", "end")):
+                if sample.tag not in {"sample", "httpSample", "sampleResult"}:
+                    continue
+                if event == "start":
+                    depth += 1
+                    continue
+                depth -= 1
+                if depth:
+                    continue  # A nested sub-result is part of its parent's elapsed time.
+                failure = next(filter(None, (item.findtext("failureMessage")
+                                             for item in sample.iter("assertionResult"))), "")
+                yield dict(
+                    elapsed=self._safe_int(sample.get("t")),
+                    label=self._reject_corrupt_text(sample.get("lb"), "label", "") or "Unnamed",
+                    success=self._reject_corrupt_text(sample.get("s"), "success", "true") == "true",
+                    code=sample.get("rc", ""),
+                    message=sample.get("rm", ""),
+                    received=self._safe_int(sample.get("by")),
+                    sent=self._safe_int(sample.get("sb")),
+                    ts=self._safe_int(sample.get("ts")),
+                    failure=failure,
+                    connect=self._safe_int(sample.get("ct")),
+                    latency=self._safe_int(sample.get("lt")),
+                    threads=self._safe_int(sample.get("na")),
+                )
+                sample.clear()
+        except ET.ParseError as exc:
+            raise ValueError(f"Truncated or malformed XML JTL: {exc}") from exc
 
     def _analyze_trend(self, segments: list) -> Optional[PerformanceTrend]:
         """分析性能趋势"""
