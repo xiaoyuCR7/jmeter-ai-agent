@@ -248,13 +248,19 @@ const metricTitle = (m: string) => ({
 } as Record<string, string>)[m] || m
 const promoting = ref(false)
 const rejudging = ref(false)
+const refreshing = ref(false)
 let disposed = false
 onUnmounted(() => { disposed = true })
+watch(() => props.evidence?.execution_id, () => {
+  rejudging.value = false
+  promoting.value = false
+  refreshing.value = false
+})
 
 // Evidence is recomputed on every request, so fetching it again applies requirement edits made since the page loaded.
 async function rejudge() {
   const executionId = props.evidence?.execution_id
-  if (!executionId) return
+  if (!executionId || rejudging.value) return
   rejudging.value = true
   try {
     const res = await api.getExecutionEvidence(executionId)
@@ -266,16 +272,17 @@ async function rejudge() {
       ElMessage.error(e.response?.data?.detail || L('重新判定失败', 'Re-check failed'))
     }
   } finally {
-    if (!disposed) rejudging.value = false
+    if (!disposed && props.evidence?.execution_id === executionId) rejudging.value = false
   }
 }
 
 async function promote() {
   const executionId = props.evidence?.execution_id
-  if (!executionId) return
+  if (!executionId || promoting.value) return
   promoting.value = true
   try {
     await api.promoteBaseline(executionId)
+    if (disposed || props.evidence?.execution_id !== executionId) return
     const res = await api.getExecutionEvidence(executionId)
     if (disposed || props.evidence?.execution_id !== executionId) return
     emit('updated', res.data)
@@ -285,18 +292,17 @@ async function promote() {
       ElMessage.error(e.response?.data?.detail || L('设置基线失败', 'Could not set baseline'))
     }
   } finally {
-    if (!disposed) promoting.value = false
+    if (!disposed && props.evidence?.execution_id === executionId) promoting.value = false
   }
 }
 
 const server = computed(() => props.evidence?.server_metrics ?? null)
 const chartIndex = ref(0)
 watch(server, () => { chartIndex.value = 0 })
-const refreshing = ref(false)
 
 async function refresh() {
   const executionId = props.evidence?.execution_id
-  if (!executionId) return
+  if (!executionId || refreshing.value) return
   refreshing.value = true
   try {
     const res = await api.refreshServerMetrics(executionId)
@@ -307,7 +313,7 @@ async function refresh() {
       ElMessage.error(e.response?.data?.detail || L('重新采集失败', 'Re-collection failed'))
     }
   } finally {
-    if (!disposed) refreshing.value = false
+    if (!disposed && props.evidence?.execution_id === executionId) refreshing.value = false
   }
 }
 

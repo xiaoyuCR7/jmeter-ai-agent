@@ -186,7 +186,13 @@ async function loadModels() {
   } catch { /* the extract button stays disabled */ }
 }
 
-watch(() => props.projectId, () => { load() }, { immediate: true })
+let removing = false
+watch(() => props.projectId, () => {
+  extracting.value = false
+  saving.value = false
+  removing = false
+  load()
+}, { immediate: true })
 loadModels()
 
 function pickFile(event: MouseEvent) {
@@ -210,14 +216,15 @@ async function onFile(event: Event) {
 }
 
 async function extract() {
+  if (extracting.value) return
+  const id = props.projectId
   if (dirty.value && draft.value.items.length) {
     try {
       await ElMessageBox.confirm(L('提取结果会替换当前未保存的编辑，继续吗？', 'The draft will replace your unsaved edits. Continue?'),
         L('替换草稿', 'Replace draft'), { type: 'warning' })
     } catch { return }
   }
-  if (disposed) return
-  const id = props.projectId
+  if (disposed || id !== props.projectId || extracting.value) return
   extracting.value = true
   try {
     const res = await api.extractRequirements(id, docText.value, sourceName.value, model.value)
@@ -230,7 +237,7 @@ async function extract() {
     if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail || L('提取失败', 'Extraction failed'))
   } finally {
-    extracting.value = false
+    if (!disposed && id === props.projectId) extracting.value = false
   }
 }
 
@@ -244,6 +251,7 @@ function addItem() {
 }
 
 async function save() {
+  if (saving.value) return
   const ids = draft.value.items.map(i => i.id.trim())
   if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
     ElMessage.error(L('需求编号不能为空且不能重复', 'Requirement IDs must be unique and non-empty'))
@@ -267,17 +275,19 @@ async function save() {
     if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
   } finally {
-    saving.value = false
+    if (!disposed && id === props.projectId) saving.value = false
   }
 }
 
 async function remove() {
+  if (removing) return
   const id = props.projectId
   try {
     await ElMessageBox.confirm(L('清空后报告将改用默认阈值，确定吗？', 'Reports will fall back to default thresholds. Clear?'),
       L('清空性能需求', 'Clear requirements'), { type: 'warning' })
   } catch { return }
-  if (disposed || id !== props.projectId) return
+  if (disposed || id !== props.projectId || removing) return
+  removing = true
   try {
     await api.deleteRequirements(id)
     if (disposed || id !== props.projectId) return
@@ -285,6 +295,8 @@ async function remove() {
   } catch (e: any) {
     if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('清空失败', 'Failed to clear requirements'))
+  } finally {
+    if (!disposed && id === props.projectId) removing = false
   }
 }
 </script>

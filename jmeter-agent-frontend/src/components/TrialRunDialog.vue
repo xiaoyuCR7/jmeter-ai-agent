@@ -177,6 +177,7 @@ async function start() {
 async function diagnose() {
   const sid = sessionId
   const id = planId.value
+  if (!id || busy.value) return
   diagnosing.value = true
   try {
     const res = await api.diagnoseTrial(id)

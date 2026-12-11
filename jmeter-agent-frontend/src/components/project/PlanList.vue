@@ -104,26 +104,37 @@ async function load() {
     if (!disposed && seq === loadSeq) loading.value = false
   }
 }
-watch(() => props.projectId, load, { immediate: true })
+let removing = false
+watch(() => props.projectId, () => {
+  running.value = null
+  removing = false
+  load()
+}, { immediate: true })
 
 const openEditor = (planId: string) => router.push(`/projects/${props.projectId}/editor/${planId}`)
 
 async function run(planId: string) {
+  if (running.value) return
+  const id = props.projectId
   running.value = planId
   try {
     await api.executeTest(planId)
+    if (disposed || id !== props.projectId) return
     ElMessage.success(L('已开始执行', 'Run started'))
-    router.push(`/executions?projectId=${props.projectId}`)
+    router.push(`/executions?projectId=${id}`)
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('启动执行失败', 'Failed to start the run'))
+    if (!disposed && id === props.projectId) {
+      ElMessage.error(e.response?.data?.detail || L('启动执行失败', 'Failed to start the run'))
+    }
   } finally {
-    running.value = null
+    if (!disposed && running.value === planId) running.value = null
   }
 }
 
 async function download(plan: any) {
   try {
     const res = await api.downloadTestPlan(plan.id)
+    if (disposed) return
     const url = URL.createObjectURL(new Blob([res.data]))
     const a = document.createElement('a')
     a.href = url
@@ -131,22 +142,32 @@ async function download(plan: any) {
     a.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   } catch {
-    ElMessage.error(L('下载失败', 'Download failed'))
+    if (!disposed) ElMessage.error(L('下载失败', 'Download failed'))
   }
 }
 
 async function remove(plan: any) {
+  if (removing) return
+  const id = props.projectId
   try {
     await ElMessageBox.confirm(L(`确定删除测试计划「${plan.name}」吗？`, `Delete test plan "${plan.name}"?`),
       L('删除测试计划', 'Delete test plan'), { type: 'warning' })
   } catch { return }
+  if (disposed || id !== props.projectId || removing) return
+  removing = true
   try {
     await api.deleteTestPlan(plan.id)
+    if (disposed || id !== props.projectId) return
     ElMessage.success(L('已删除', 'Deleted'))
     await load()
+    if (disposed || id !== props.projectId) return
     emit('changed')
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))
+    if (!disposed && id === props.projectId) {
+      ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))
+    }
+  } finally {
+    if (!disposed && id === props.projectId) removing = false
   }
 }
 </script>

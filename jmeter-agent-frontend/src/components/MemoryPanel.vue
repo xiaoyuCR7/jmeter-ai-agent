@@ -102,6 +102,7 @@ async function load() {
 }
 
 async function toggle(row: any) {
+  if (busy.value) return
   const id = projectId.value
   busy.value = row.id
   try {

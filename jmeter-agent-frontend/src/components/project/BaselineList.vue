@@ -88,28 +88,49 @@ async function load() {
     if (!disposed && seq === loadSeq) loading.value = false
   }
 }
-watch(() => props.projectId, load, { immediate: true })
+let mutating = false
+watch(() => props.projectId, () => {
+  mutating = false
+  load()
+}, { immediate: true })
 
 async function activate(row: any) {
+  if (mutating) return
+  const id = props.projectId
+  mutating = true
   try {
     await api.activateBaseline(row.id)
+    if (disposed || id !== props.projectId) return
     ElMessage.success(L('已设为当前基线', 'Baseline activated'))
     await load()
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('操作失败', 'Failed'))
+    if (!disposed && id === props.projectId) {
+      ElMessage.error(e.response?.data?.detail || L('操作失败', 'Failed'))
+    }
+  } finally {
+    if (!disposed && id === props.projectId) mutating = false
   }
 }
 
 async function remove(row: any) {
+  if (mutating) return
+  const id = props.projectId
   try {
     await ElMessageBox.confirm(L(`确定删除基线「${row.name}」吗？`, `Delete baseline "${row.name}"?`), L('删除基线', 'Delete baseline'), { type: 'warning' })
   } catch { return }
+  if (disposed || id !== props.projectId || mutating) return
+  mutating = true
   try {
     await api.deleteBaseline(row.id)
+    if (disposed || id !== props.projectId) return
     ElMessage.success(L('已删除', 'Deleted'))
     await load()
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))
+    if (!disposed && id === props.projectId) {
+      ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))
+    }
+  } finally {
+    if (!disposed && id === props.projectId) mutating = false
   }
 }
 </script>
