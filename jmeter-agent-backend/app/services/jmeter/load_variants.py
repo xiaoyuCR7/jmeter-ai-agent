@@ -20,12 +20,15 @@ def load_groups(root) -> list:
 
 
 def total_threads(content: bytes) -> int:
-    root = ET.fromstring(content)
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return 0
     total = 0
     for group in load_groups(root):
         prop = _threads_prop(group)
         text = (prop.text or '').strip() if prop is not None else ''
-        total += int(text) if text.isdigit() else 0
+        total += int(text) if text.isascii() and text.isdigit() else 0
     return total
 
 

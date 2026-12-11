@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import ipaddress
+import math
 import os
 from pathlib import Path
 import re
@@ -71,6 +72,16 @@ def _resolve_runtime_headers(
     return runtime_headers
 
 
+
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
+
+
 def _validate_mcp_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
     if not isinstance(tool_calls, list) or not tool_calls:
         raise ValueError("tool_calls must be a non-empty list of {'name': str, 'arguments'?: dict, 'weight'?: int}")
@@ -87,7 +98,7 @@ def _validate_mcp_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
         elif not isinstance(args, dict):
             raise ValueError(f"tool_calls[{idx}].arguments must be an object")
         raw_weight = item.get("weight", 1)
-        if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)) or int(raw_weight) < 1:
+        if not _is_finite_number(raw_weight) or int(raw_weight) < 1:
             raise ValueError(f"tool_calls[{idx}].weight must be an integer >= 1")
         normalized.append({"name": name, "arguments": args, "weight": min(20, int(raw_weight))})
     return normalized
@@ -178,9 +189,9 @@ async def run_llm_benchmark(
         raise ValueError("protocol must be 'openai_sse' or 'anthropic_sse'")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty string")
-    if isinstance(concurrency, bool) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
+    if not _is_finite_number(concurrency) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
         raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
-    if isinstance(duration_seconds, bool) or float(duration_seconds) <= 0:
+    if not _is_finite_number(duration_seconds) or float(duration_seconds) <= 0:
         raise ValueError("duration_seconds must be > 0")
 
     validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_stream_target_url, target_url)
@@ -288,6 +299,8 @@ async def inspect_mcp_server(
         api_key_env=api_key_env,
         headers=headers,
     )
+    if timeout_seconds is not None and not _is_finite_number(timeout_seconds):
+        raise ValueError("timeout_seconds must be a finite number")
     result = await discover_mcp_server(
         target_url,
         headers=runtime_headers,
@@ -343,9 +356,9 @@ async def generate_mcp_test_plan(
     from app.services.jmeter.mcp_template import generate_mcp_jmx
     from app.services.mcp_benchmark import resolve_and_validate_mcp_target_url
 
-    if isinstance(concurrency, bool) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
+    if not _is_finite_number(concurrency) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
         raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
-    if isinstance(duration_seconds, bool) or int(duration_seconds) < 1:
+    if not _is_finite_number(duration_seconds) or int(duration_seconds) < 1:
         raise ValueError("duration_seconds must be >= 1")
     clean_calls = _validate_mcp_tool_calls(tool_calls)
     validated_url, resolved_ips = await asyncio.to_thread(
@@ -435,9 +448,9 @@ async def run_mcp_benchmark(
     mode = (session_mode or "reuse_session").strip().lower()
     if mode not in ("reuse_session", "new_session_per_request"):
         raise ValueError("session_mode must be 'reuse_session' or 'new_session_per_request'")
-    if isinstance(concurrency, bool) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
+    if not _is_finite_number(concurrency) or int(concurrency) < 1 or int(concurrency) > MAX_WORKLOAD_CONCURRENCY:
         raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
-    if isinstance(duration_seconds, bool) or float(duration_seconds) <= 0:
+    if not _is_finite_number(duration_seconds) or float(duration_seconds) <= 0:
         raise ValueError("duration_seconds must be > 0")
 
     shown = approved_details.get() or {}

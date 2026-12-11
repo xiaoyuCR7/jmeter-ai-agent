@@ -30,6 +30,8 @@ class SLAThreshold:
     def validation_error(self, actual) -> str:
         if self.operator not in {"lt", "gt", "lte", "gte"}:
             return f"Unknown SLA operator: {self.operator}"
+        if isinstance(actual, bool) or isinstance(self.value, bool):
+            return f"Invalid numeric SLA value for {self.metric}"
         try:
             if not math.isfinite(float(actual)) or not math.isfinite(float(self.value)):
                 return f"Non-finite SLA value for {self.metric}"
