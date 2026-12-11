@@ -113,3 +113,30 @@ def test_mcp_paginate_rejects_non_ascii_unicode_digits():
     page, next_cursor = server._paginate(["a", "b"], {"cursor": "0"})
     assert page == ["a", "b"]
     assert next_cursor is None
+
+
+@pytest.mark.asyncio
+async def test_execution_log_accepts_full_advertised_10000_line_limit(tmp_path):
+    import httpx
+    from app.main import app
+    from app.models.schemas import TestExecutionInfo, TestExecutionStatus
+    from app.services.storage import store
+
+    log_file = tmp_path / "jmeter.log"
+    log_file.write_text("line1\nline2\nline3\n", encoding="utf-8")
+    exec_id = "exec-log-limit-test"
+    store.executions[exec_id] = TestExecutionInfo(
+        id=exec_id,
+        test_plan_id="plan-1",
+        jmx_path=str(tmp_path / "plan.jmx"),
+        status=TestExecutionStatus.COMPLETED,
+        log_path=str(log_file),
+    )
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+            for lines in (5001, 10000):
+                resp = await client.get(f"/api/v1/executions/{exec_id}/log", params={"lines": lines})
+                assert resp.status_code == 200
+                assert "line3" in resp.json()["log"]
+    finally:
+        store.executions.pop(exec_id, None)

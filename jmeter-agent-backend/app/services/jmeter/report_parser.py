@@ -350,8 +350,8 @@ class ReportParser:
         if not os.path.exists(log_path):
             return ""
         
-        if not 1 <= tail_lines <= 5000:
-            raise ValueError('tail_lines must be within [1, 5000]')
+        if not 1 <= tail_lines <= 10000:
+            raise ValueError('tail_lines must be within [1, 10000]')
         with open(log_path, 'rb') as stream:
             stream.seek(0, os.SEEK_END)
             stream.seek(max(0, stream.tell() - 65536))
