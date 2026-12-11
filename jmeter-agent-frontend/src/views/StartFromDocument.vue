@@ -24,7 +24,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { useRouter, type HistoryState } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '@/api'
@@ -46,6 +46,8 @@ const workflowRunning = ref(false)
 const workflowLoading = ref(false)
 const workflowSteps = ref<any[]>([])
 const workflowResult = ref<any>(null)
+let workflowAbort: AbortController | null = null
+let workflowRunId = 0
 
 const openApiUrl = ref('')
 const importing = ref(false)
@@ -80,6 +82,11 @@ const startWorkflow = async () => {
     return
   }
 
+  workflowAbort?.abort()
+  const controller = new AbortController()
+  workflowAbort = controller
+  const runId = ++workflowRunId
+
   workflowRunning.value = true
   workflowLoading.value = true
   workflowSteps.value = []
@@ -90,8 +97,9 @@ const startWorkflow = async () => {
       api_documentation: workflowApiDoc.value,
       testing_requirements: workflowRequirements.value,
       ai_model: selectedModel.value || undefined
-    })
+    }, controller.signal)
 
+    if (runId !== workflowRunId) return
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const reader = response.body?.getReader()
     if (!reader) throw new Error('No reader')
@@ -99,73 +107,82 @@ const startWorkflow = async () => {
     const decoder = new TextDecoder()
     let buffer = ''
 
-    while (true) {
-      const { done, value } = await reader.read()
-      buffer += decoder.decode(value, { stream: !done })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() || '' // Keep incomplete line in buffer
-      if (done && buffer) {
-        lines.push(buffer)
-        buffer = ''
-      }
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (runId !== workflowRunId) break
+        buffer += decoder.decode(value, { stream: !done })
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() || '' // Keep incomplete line in buffer
+        if (done && buffer) {
+          lines.push(buffer)
+          buffer = ''
+        }
 
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(line.slice(6))
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(line.slice(6))
 
-            // Update progress steps
-            const existingIndex = workflowSteps.value.findIndex((s: any) => s.step === data.step)
-            const stepObj = {
-              step: data.step,
-              message: data.message,
-              progress: data.progress || 0,
-              done: data.step === 'complete' || data.progress >= 100,
-              active: data.step !== 'complete' && data.progress < 100 && !data.error,
-              error: !!data.error
-            }
-
-            if (existingIndex >= 0) {
-              workflowSteps.value[existingIndex] = stepObj
-            } else {
-              // Mark previous steps as done
-              workflowSteps.value.forEach((s: any) => {
-                if (s.active) s.done = true
-                s.active = false
-              })
-              workflowSteps.value.push(stepObj)
-            }
-
-            if (data.step === 'complete') {
-              workflowResult.value = {
+              // Update progress steps
+              const existingIndex = workflowSteps.value.findIndex((s: any) => s.step === data.step)
+              const stepObj = {
+                step: data.step,
                 message: data.message,
-                project_id: data.project_id,
-                test_plan_ids: data.test_plan_ids,
-                diagnostic_summary: data.diagnostic_summary,
-                requirements_draft: data.requirements_draft,
-                usage: data.usage
+                progress: data.progress || 0,
+                done: data.step === 'complete' || data.progress >= 100,
+                active: data.step !== 'complete' && data.progress < 100 && !data.error,
+                error: !!data.error
               }
-              workflowRunning.value = false
-            }
 
-            if (data.error) {
-              workflowRunning.value = false
-              ElMessage.error(data.message)
-            }
-          } catch { /* skip parse errors */ }
+              if (existingIndex >= 0) {
+                workflowSteps.value[existingIndex] = stepObj
+              } else {
+                // Mark previous steps as done
+                workflowSteps.value.forEach((s: any) => {
+                  if (s.active) s.done = true
+                  s.active = false
+                })
+                workflowSteps.value.push(stepObj)
+              }
+
+              if (data.step === 'complete') {
+                workflowResult.value = {
+                  message: data.message,
+                  project_id: data.project_id,
+                  test_plan_ids: data.test_plan_ids,
+                  diagnostic_summary: data.diagnostic_summary,
+                  requirements_draft: data.requirements_draft,
+                  usage: data.usage
+                }
+                workflowRunning.value = false
+              }
+
+              if (data.error) {
+                workflowRunning.value = false
+                ElMessage.error(data.message)
+              }
+            } catch { /* skip parse errors */ }
+          }
+        }
+        if (done) {
+          if (workflowRunning.value) throw new Error('Workflow stream ended before completion')
+          break
         }
       }
-      if (done) {
-        if (workflowRunning.value) throw new Error('Workflow stream ended before completion')
-        break
-      }
+    } finally {
+      reader.releaseLock?.()
     }
   } catch (e: any) {
+    if (runId !== workflowRunId || e?.name === 'AbortError') return
     ElMessage.error(t('aiChat.workflowFailed', { message: e.message || 'Unknown error' }))
     workflowRunning.value = false
   } finally {
-    workflowLoading.value = false
-    workflowRunning.value = false
+    if (runId === workflowRunId) {
+      if (workflowAbort === controller) workflowAbort = null
+      workflowLoading.value = false
+      workflowRunning.value = false
+    }
   }
 }
 
@@ -184,11 +201,21 @@ async function importOpenApi() {
 }
 
 const resetWorkflow = () => {
+  workflowRunId++
+  workflowAbort?.abort()
+  workflowAbort = null
   workflowSteps.value = []
   workflowResult.value = null
   workflowRunning.value = false
+  workflowLoading.value = false
   importResult.value = null
 }
+
+onUnmounted(() => {
+  workflowRunId++
+  workflowAbort?.abort()
+  workflowAbort = null
+})
 
 // The requirements tab opens with the drafted requirements to review, and the user's own text
 // prefilled in case they want to extract again. history.state takes plain data only.
