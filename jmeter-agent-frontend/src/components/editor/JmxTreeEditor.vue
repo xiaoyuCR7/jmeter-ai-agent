@@ -204,6 +204,7 @@ let addChildSeq = 0
 let componentsLoaded = false
 
 const treeData = ref<any[]>([])
+const loadedPlanId = ref<string | null>(null)
 const selectedNode = ref<any>(null)
 const treeRef = ref<any>(null)
 const saving = ref(false)
@@ -440,11 +441,14 @@ function applyRawProperties() {
 }
 
 async function handleSave() {
-  if (!treeData.value[0]) return false
+  const targetPlanId = props.planId
+  if (!treeData.value[0] || !targetPlanId || loadedPlanId.value !== targetPlanId) return false
   saving.value = true
   try {
-    await api.saveTestPlanTree(props.planId, { tree: treeData.value[0] })
-    savedSnapshot = JSON.stringify(treeData.value[0])
+    await api.saveTestPlanTree(targetPlanId, { tree: treeData.value[0] })
+    if (!disposed && loadedPlanId.value === targetPlanId) {
+      savedSnapshot = JSON.stringify(treeData.value[0])
+    }
     ElMessage.success(t('jmxEditor.saveSuccess'))
     return true
   } catch (e: any) {
@@ -456,10 +460,14 @@ async function handleSave() {
 }
 
 async function handleRun() {
+  const targetPlanId = props.planId
+  if (!targetPlanId || loadedPlanId.value !== targetPlanId) return
   running.value = true
   try {
     if (!await handleSave()) return
-    await api.executeTest(props.planId)
+    if (disposed || props.planId !== targetPlanId) return
+    await api.executeTest(targetPlanId)
+    if (disposed) return
     ElMessage.success(t('jmxEditor.runStarted'))
     router.push('/executions')
   } catch (e: any) {
@@ -481,7 +489,7 @@ async function handleViewSource() {
 
 // Lets the parent editor skip a save (and its JMX rewrite) when nothing changed.
 let savedSnapshot = ''
-const isDirty = () => treeData.value.length > 0 && JSON.stringify(treeData.value[0]) !== savedSnapshot
+const isDirty = () => loadedPlanId.value === props.planId && treeData.value.length > 0 && JSON.stringify(treeData.value[0]) !== savedSnapshot
 
 defineExpose({ handleSave, isDirty })
 
@@ -491,6 +499,7 @@ function generateId() {
 
 async function loadPlan(targetPlanId: string) {
   const seq = ++loadSeq
+  loadedPlanId.value = null
   selectedNode.value = null
   try {
     if (!componentsLoaded) {
@@ -504,12 +513,15 @@ async function loadPlan(targetPlanId: string) {
 
     const parseRes = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== loadSeq) return
+    selectedNode.value = null
     const tree = parseRes.data
     if (tree) {
       treeData.value = [tree]
+      loadedPlanId.value = targetPlanId
       savedSnapshot = JSON.stringify(tree)
     } else {
       treeData.value = []
+      loadedPlanId.value = null
       savedSnapshot = ''
     }
   } catch (e: any) {

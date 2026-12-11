@@ -192,7 +192,7 @@
           </el-col>
           <el-col :span="8" :xs="24" :sm="24" :md="8">
             <el-form-item :label="t('createPlan.duration')">
-              <el-input-number v-model="form.test_config.duration_seconds" :min="10" :max="86400" style="width: 100%;" />
+              <el-input-number v-model="form.test_config.duration_seconds" :min="1" :max="86400" style="width: 100%;" />
             </el-form-item>
           </el-col>
         </el-row>
@@ -500,9 +500,10 @@ async function applyRequirementLoadProfile() {
       ['duration_seconds', 'duration_seconds'], ['target_tps', 'target_rps'],
     ]
     for (const [from, to] of mapping) {
-      if (typeof profile[from] === 'number') {
-        config[to] = profile[from]
-        overrides[to] = profile[from]
+      if (typeof profile[from] === 'number' && Number.isFinite(profile[from])) {
+        const val = to === 'target_rps' ? Math.max(1, Math.round(profile[from])) : profile[from]
+        config[to] = val
+        overrides[to] = val
         profileApplied.value = true
       }
     }
