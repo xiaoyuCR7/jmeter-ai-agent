@@ -264,7 +264,8 @@ class ExecutionLifecycle:
     async def prepare(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None, confirm_production=False,
                       threads=None, purpose=None, expected_env_fingerprint: dict | None = None,
-                      callback_url: str | None = None, callback_tag: str | None = None, git_context: dict | None = None):
+                      callback_url: str | None = None, callback_tag: str | None = None, git_context: dict | None = None,
+                      forbid_environment_credentials: bool = False):
         """``approved_sha256`` is the user's approval to run these exact bytes on this machine.
 
         ``threads`` runs the plan scaled to that many users (the plan file is not changed);
@@ -326,10 +327,17 @@ class ExecutionLifecycle:
                     'Active project environment changed after approval; re-approval is required.'
                 )
         if active is not None:
+            revealed = active.revealed()
+            if forbid_environment_credentials and (revealed.get('headers') or getattr(active, 'secret_keys', None)):
+                raise ValueError(
+                    "Refusing to run JMeter benchmark against an off-allowlist target "
+                    "while the active project environment defines headers or secrets; "
+                    "add the host to the configured policy's allowed_hosts or use engine='async_stream'."
+                )
             fingerprint = active.fingerprint()
             others = [env.base_url for env in project.environments.environments if env.id != active.id]
             others.append(project.environment.base_url)
-            run_content, applied = environment_for_run.apply(content, active.revealed(), others)
+            run_content, applied = environment_for_run.apply(content, revealed, others)
             check_environment_limits(active, run_content, confirm_production)
         else:
             environment = project.environment.model_dump() if project else {}
@@ -1058,14 +1066,16 @@ class ExecutionLifecycle:
                      confirm_production=False, threads=None, purpose=None,
                      expected_env_fingerprint: dict | None = None,
                      callback_url: str | None = None, callback_tag: str | None = None,
-                     git_context: dict | None = None, **kwargs):
+                     git_context: dict | None = None,
+                     forbid_environment_credentials: bool = False, **kwargs):
         execution = await self.prepare(jmx_path, execution_id, test_plan_id=test_plan_id,
                                        project_id=project_id, test_config=test_config,
                                        approved_sha256=approved_sha256, confirm_production=confirm_production,
                                        threads=threads, purpose=purpose,
                                        expected_env_fingerprint=expected_env_fingerprint,
                                        callback_url=callback_url, callback_tag=callback_tag,
-                                       git_context=git_context)
+                                       git_context=git_context,
+                                       forbid_environment_credentials=forbid_environment_credentials)
         self.submit_prepared(execution, **kwargs)
         return execution
 

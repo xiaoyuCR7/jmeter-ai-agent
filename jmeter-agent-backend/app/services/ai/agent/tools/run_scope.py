@@ -109,7 +109,7 @@ def run_tools(execution) -> list[Tool]:
         runs = sorted((e for e in store.executions.values()
                        if e.test_plan_id == execution.test_plan_id and e.id != execution.id
                        and e.status.value == 'completed' and e.summary is not None),
-                      key=lambda e: e.start_time or 0, reverse=True)[:max(1, min(int(limit), 20))]
+                      key=lambda e: e.start_time.isoformat() if e.start_time else '', reverse=True)[:max(1, min(int(limit), 20))]
         return {'runs': [{
             'execution_id': e.id, 'start_time': e.start_time.isoformat() if e.start_time else None,
             'environment': (e.context_snapshot or {}).get('environment_id'),
