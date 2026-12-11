@@ -4,6 +4,7 @@ There is no login. These checks keep other machines, other websites open in the 
 browser (cross-site requests, DNS rebinding) and local programs without the access
 token, such as a test plan's HTTP samplers, from driving the local API.
 """
+import posixpath
 import re
 from urllib.parse import urlsplit
 
@@ -42,6 +43,14 @@ _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 _REPORT_DASHBOARD = re.compile(r'/reports/[^/]+/html(/|$)')
 _REPORT_FONT = re.compile(r'/html/.*\.(woff2?|ttf|eot)$')
 REPORT_POLICY = 'sandbox allow-scripts allow-popups allow-downloads'
+
+
+def _is_report_dashboard_path(path: str) -> bool:
+    """Return True only for canonical /reports/<run_id>/html paths with no traversal segments."""
+    if not path.startswith('/') or '\\' in path or '..' in path.split('/'):
+        return False
+    normalized = posixpath.normpath(path)
+    return bool(_REPORT_DASHBOARD.match(normalized))
 
 
 def _route_path(scope) -> str:
@@ -128,7 +137,7 @@ class LocalAccessMiddleware:
         if scope['type'] in ('http', 'websocket'):
             path = _route_path(scope)
             is_local = settings.DEPLOY_MODE == 'local'
-            exempt = is_local and (path == SESSION_PATH or bool(_REPORT_DASHBOARD.match(path)))
+            exempt = is_local and (path == SESSION_PATH or _is_report_dashboard_path(path))
             if _PROTECTED.match(path) and not exempt:
                 if not local_access.is_authorized(scope):
                     if is_local:
