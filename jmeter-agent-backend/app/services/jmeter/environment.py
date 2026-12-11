@@ -42,7 +42,10 @@ def _origin(base_url: str) -> Optional[dict]:
     if not parts.hostname:
         return None
     scheme = parts.scheme or 'https'
-    port = str(parts.port or '')
+    try:
+        port = str(parts.port or '')
+    except ValueError:
+        return None
     return {'protocol': scheme, 'domain': parts.hostname.lower(),
             'port': '' if port == _DEFAULT_PORTS.get(scheme) else port, 'path': parts.path.rstrip('/')}
 
@@ -273,7 +276,10 @@ def scrub(path) -> bool:
         return False
     if SECRET_MARK.encode() not in content:
         return False
-    root = ET.fromstring(content)
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return False
     for element in root.iter():
         if (element.get('testname') or '').startswith(SECRET_MARK):
             for prop in element.iter('stringProp'):

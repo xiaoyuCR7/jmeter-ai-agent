@@ -99,11 +99,15 @@ class ResourceMonitor:
 
     @property
     def latest(self) -> Optional[ResourceSnapshot]:
-        return self._latest_snapshot
+        with self._lock:
+            return self._latest_snapshot
 
     def get_history(self, last_n: int = 20) -> list[ResourceSnapshot]:
         """Return recent snapshots for trend analysis."""
-        return self._history[-last_n:] if self._history else []
+        if last_n <= 0:
+            return []
+        with self._lock:
+            return self._history[-last_n:] if self._history else []
 
     def get_average(self, last_n: int = 6) -> ResourceSnapshot:
         """Return an averaged snapshot over the last N readings.
@@ -111,7 +115,7 @@ class ResourceMonitor:
         Uses a short window (default 6 = ~30s at 5s interval) to avoid
         averaging away recent spikes.
         """
-        recent = self._history[-last_n:] if self._history else []
+        recent = self.get_history(last_n)
         if not recent:
             return self.snapshot()
         n = len(recent)
@@ -138,10 +142,13 @@ class ResourceMonitor:
             use_average: If True, use a rolling average to avoid reacting
                          to momentary spikes. If False, use latest snapshot.
         """
-        if use_average and len(self._history) >= 3:
+        with self._lock:
+            history_len = len(self._history)
+            latest = self._latest_snapshot
+        if use_average and history_len >= 3:
             snap = self.get_average(6)
-        elif self._latest_snapshot:
-            snap = self._latest_snapshot
+        elif latest:
+            snap = latest
         else:
             snap = self.snapshot()
         return self._is_snapshot_healthy(snap)
@@ -164,10 +171,14 @@ class ResourceMonitor:
         start = time.monotonic()
         while time.monotonic() - start < timeout:
             snap = await asyncio.to_thread(self.snapshot)
-            self._latest_snapshot = snap
+            with self._lock:
+                self._latest_snapshot = snap
             if self._is_snapshot_healthy(snap):
                 return True
-            await asyncio.sleep(check_interval)
+            remaining = timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(check_interval, remaining))
         return False
 
     def diagnose(self, snapshot: Optional[ResourceSnapshot] = None) -> str:
@@ -223,10 +234,11 @@ class ResourceMonitor:
         while self._monitoring:
             try:
                 snap = await asyncio.to_thread(self.snapshot)
-                self._latest_snapshot = snap
-                self._history.append(snap)
-                if len(self._history) > self._max_history:
-                    self._history = self._history[-self._max_history:]
+                with self._lock:
+                    self._latest_snapshot = snap
+                    self._history.append(snap)
+                    if len(self._history) > self._max_history:
+                        self._history = self._history[-self._max_history:]
 
                 if not self._is_snapshot_healthy(snap) and self._warn_callback:
                     self._warn_callback(snap)

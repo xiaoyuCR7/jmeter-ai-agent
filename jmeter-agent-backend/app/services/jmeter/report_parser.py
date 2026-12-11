@@ -59,7 +59,7 @@ class ReportParser:
         if time.time() - os.path.getmtime(jtl_path) < self.SETTLED_AFTER_SECONDS:
             self._wait_file_stable(jtl_path)
 
-        with open(jtl_path, "r", encoding="utf-8") as f:
+        with open(jtl_path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
             first_line = f.readline().strip()
             f.seek(0)
 
@@ -120,7 +120,16 @@ class ReportParser:
     def _csv_rows(self, file):
         # restval="" prevents None values in DictReader when rows are incomplete
         # (JMeter may still be flushing the CSV buffer when we start reading)
-        for row in csv.DictReader(file, restval=""):
+        cleaned = (line.replace("\x00", "") for line in file)
+        reader = csv.DictReader(cleaned, restval="")
+        while True:
+            try:
+                row = next(reader)
+            except StopIteration:
+                break
+            except csv.Error:
+                logger.warning("Skipping malformed CSV row in JTL", exc_info=True)
+                continue
             yield dict(
                 elapsed=self._safe_int(row.get("elapsed")),
                 label=self._safe_str(row.get("label"), "Unnamed") or "Unnamed",
@@ -140,32 +149,35 @@ class ReportParser:
         import xml.etree.ElementTree as ET
 
         depth = 0
-        for event, sample in ET.iterparse(file, events=("start", "end")):
-            if sample.tag not in {"sample", "httpSample", "sampleResult"}:
-                continue
-            if event == "start":
-                depth += 1
-                continue
-            depth -= 1
-            if depth:
-                continue  # A nested sub-result is part of its parent's elapsed time.
-            failure = next(filter(None, (item.findtext("failureMessage")
-                                         for item in sample.iter("assertionResult"))), "")
-            yield dict(
-                elapsed=self._safe_int(sample.get("t")),
-                label=sample.get("lb", "") or "Unnamed",
-                success=sample.get("s", "true") == "true",
-                code=sample.get("rc", ""),
-                message=sample.get("rm", ""),
-                received=self._safe_int(sample.get("by")),
-                sent=self._safe_int(sample.get("sb")),
-                ts=self._safe_int(sample.get("ts")),
-                failure=failure,
-                connect=self._safe_int(sample.get("ct")),
-                latency=self._safe_int(sample.get("lt")),
-                threads=self._safe_int(sample.get("na")),
-            )
-            sample.clear()
+        try:
+            for event, sample in ET.iterparse(file, events=("start", "end")):
+                if sample.tag not in {"sample", "httpSample", "sampleResult"}:
+                    continue
+                if event == "start":
+                    depth += 1
+                    continue
+                depth -= 1
+                if depth:
+                    continue  # A nested sub-result is part of its parent's elapsed time.
+                failure = next(filter(None, (item.findtext("failureMessage")
+                                             for item in sample.iter("assertionResult"))), "")
+                yield dict(
+                    elapsed=self._safe_int(sample.get("t")),
+                    label=sample.get("lb", "") or "Unnamed",
+                    success=sample.get("s", "true") == "true",
+                    code=sample.get("rc", ""),
+                    message=sample.get("rm", ""),
+                    received=self._safe_int(sample.get("by")),
+                    sent=self._safe_int(sample.get("sb")),
+                    ts=self._safe_int(sample.get("ts")),
+                    failure=failure,
+                    connect=self._safe_int(sample.get("ct")),
+                    latency=self._safe_int(sample.get("lt")),
+                    threads=self._safe_int(sample.get("na")),
+                )
+                sample.clear()
+        except ET.ParseError:
+            logger.warning("Truncated or malformed XML JTL; keeping samples parsed so far")
 
     def _analyze_trend(self, segments: list) -> Optional[PerformanceTrend]:
         """分析性能趋势"""

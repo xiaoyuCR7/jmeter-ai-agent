@@ -8,6 +8,7 @@ import asyncio
 import platform
 import signal
 import logging
+import threading
 import psutil
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -97,9 +98,18 @@ def stop_recorded_process(report_dir: str) -> bool:
         if abs(process.create_time() - float(recorded['started'])) > 1:
             return False
         for child in process.children(recursive=True):
-            child.kill()
-        process.kill()
-        process.wait(timeout=10)
+            try:
+                child.kill()
+            except psutil.NoSuchProcess:
+                pass
+        try:
+            process.kill()
+        except psutil.NoSuchProcess:
+            return False
+        try:
+            process.wait(timeout=10)
+        except psutil.NoSuchProcess:
+            pass
         return True
     except (OSError, ValueError, KeyError, TypeError, psutil.NoSuchProcess):
         return False
@@ -204,6 +214,7 @@ class JMeterExecutor:
     # their own JMeterExecutor) so cancel()/shutdown can reach any process
     # regardless of which instance started it.
     _running_processes: dict = {}
+    _registry_lock = threading.Lock()
 
     def __init__(self):
         self.system = platform.system()
@@ -270,7 +281,8 @@ class JMeterExecutor:
 
     def cleanup_failed(self, execution_id: str) -> bool:
         """Whether stopping the run was tried and failed, so its process may still be generating load."""
-        return bool(self._running_processes.get(execution_id, {}).get('cleanup_failed'))
+        with self._registry_lock:
+            return bool(self._running_processes.get(execution_id, {}).get('cleanup_failed'))
 
     async def execute(self, jmx_path: str, execution_id: str,
                       progress_callback: Optional[Callable[[int], None]] = None, *,
@@ -278,10 +290,11 @@ class JMeterExecutor:
                       working_directory: Optional[str] = None, trial: bool = False) -> TestExecutionInfo:
         """Run one owned child process; queued and active work share cancellation."""
         validate_id(execution_id)
-        if any(entry.get('cleanup_failed') for entry in self._running_processes.values()):
-            raise RuntimeError('A previous execution could not be stopped; clean it up before starting another test')
-        if execution_id in self._running_processes:
-            raise ValueError('Execution ID is already running')
+        with self._registry_lock:
+            if any(entry.get('cleanup_failed') for entry in self._running_processes.values()):
+                raise RuntimeError('A previous execution could not be stopped; clean it up before starting another test')
+            if execution_id in self._running_processes:
+                raise ValueError('Execution ID is already running')
         jmx_path = os.path.abspath(jmx_path)
         if not os.path.isfile(jmx_path):
             raise FileNotFoundError(f'JMX file not found: {jmx_path}')
@@ -307,14 +320,17 @@ class JMeterExecutor:
         entry = {'pid': None, 'task': asyncio.current_task(), 'report_dir': report_dir,
                  'flag_file': flag_file, 'working_directory': working_directory or os.path.dirname(jmx_path),
                  'cancel_requested': False}
-        self._running_processes[execution_id] = entry
+        with self._registry_lock:
+            self._running_processes[execution_id] = entry
         monitor = None
         try:
             # A trial run sends each request once: it skews nothing, and waiting behind a long run
             # would make the editor's "try it" useless while that run lasts.
             slots = _NoSlot if trial else await _acquire_jmeter_slot()
             try:
-                if any(item.get('cleanup_failed') for item in self._running_processes.values()):
+                with self._registry_lock:
+                    has_failed_cleanup = any(item.get('cleanup_failed') for item in self._running_processes.values())
+                if has_failed_cleanup:
                     raise RuntimeError('Previous execution cleanup is incomplete')
                 info.status = TestExecutionStatus.RUNNING
                 try:
@@ -358,24 +374,32 @@ class JMeterExecutor:
             info.error_message = str(error)
         finally:
             info.end_time = datetime.now()
-            if monitor is not None:
-                monitor.cancel()
-                await asyncio.gather(monitor, return_exceptions=True)
-            # Docker CLI exit alone does not prove that its daemon-owned container
-            # exited (for example, the client connection may have been lost).
-            if entry.get('container_name') and self._running_processes.get(execution_id) is entry:
-                await asyncio.to_thread(self._kill_process, execution_id)
-            process = entry.get('process')
-            # Retain ownership when termination failed, so a later cancel can retry.
-            if entry.get('cleanup_failed'):
-                info.status = TestExecutionStatus.RUNNING
-                info.end_time = None
-                info.error_message = 'Termination failed; process/container remains owned and requires cleanup'
-            elif process is None or process.poll() is not None:
-                self._running_processes.pop(execution_id, None)
-                if entry.get('console'):
-                    entry['console'].close()
-                _forget_process(report_dir)
+            try:
+                if monitor is not None:
+                    monitor.cancel()
+                    try:
+                        await asyncio.gather(monitor, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        pass
+                # Docker CLI exit alone does not prove that its daemon-owned container
+                # exited (for example, the client connection may have been lost).
+                with self._registry_lock:
+                    still_owned = self._running_processes.get(execution_id) is entry
+                if entry.get('container_name') and still_owned:
+                    await asyncio.to_thread(self._kill_process, execution_id)
+            finally:
+                process = entry.get('process')
+                # Retain ownership when termination failed, so a later cancel can retry.
+                if entry.get('cleanup_failed'):
+                    info.status = TestExecutionStatus.RUNNING
+                    info.end_time = None
+                    info.error_message = 'Termination failed; process/container remains owned and requires cleanup'
+                elif process is None or process.poll() is not None:
+                    with self._registry_lock:
+                        self._running_processes.pop(execution_id, None)
+                    if entry.get('console'):
+                        entry['console'].close()
+                    _forget_process(report_dir)
         return info
 
     def _start_process(self, cmd: list, execution_id: str, flag_file: str) -> int:
@@ -542,7 +566,9 @@ class JMeterExecutor:
         Falls back to PID polling if JTL path is not available.
         Writes _done.flag from Python once completion is detected.
         """
-        tracked = next((entry.get('process') for entry in self._running_processes.values()
+        with self._registry_lock:
+            entries = list(self._running_processes.values())
+        tracked = next((entry.get('process') for entry in entries
                         if entry.get('flag_file') == flag_file and entry.get('process') is not None), None)
         if tracked is not None:
             exit_code = await asyncio.wait_for(asyncio.to_thread(tracked.wait), timeout=timeout)
@@ -630,7 +656,8 @@ class JMeterExecutor:
 
     def _kill_process(self, execution_id: str) -> bool:
         """Terminate the complete owned tree before dropping its registry entry."""
-        entry = self._running_processes.get(execution_id)
+        with self._registry_lock:
+            entry = self._running_processes.get(execution_id)
         if entry is None:
             return False
         pid = entry.get('pid')
@@ -663,18 +690,35 @@ class JMeterExecutor:
                 else:
                     parent = psutil.Process(pid)
                     for child in parent.children(recursive=True):
-                        child.kill()
-                    parent.kill()
+                        try:
+                            child.kill()
+                        except psutil.NoSuchProcess:
+                            pass
+                    try:
+                        parent.kill()
+                    except psutil.NoSuchProcess:
+                        pass
                 if process is not None:
                     process.wait(timeout=10)
-            self._running_processes.pop(execution_id, None)
+            with self._registry_lock:
+                self._running_processes.pop(execution_id, None)
             if entry.get('console'):
                 entry['console'].close()
+            if entry.get('report_dir'):
+                _forget_process(entry['report_dir'])
             return True
         except (ProcessLookupError, psutil.NoSuchProcess):
-            self._running_processes.pop(execution_id, None)
+            if process is not None:
+                try:
+                    process.poll()
+                except Exception:
+                    pass
+            with self._registry_lock:
+                self._running_processes.pop(execution_id, None)
             if entry.get('console'):
                 entry['console'].close()
+            if entry.get('report_dir'):
+                _forget_process(entry['report_dir'])
             return True
         except Exception:
             entry['cleanup_failed'] = True

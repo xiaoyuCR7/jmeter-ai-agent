@@ -51,8 +51,8 @@ class TestScheduler:
         max_wait_seconds: Optional[float] = None,
     ):
         self.monitor = monitor or get_resource_monitor()
-        self.cpu_threshold = cpu_threshold or settings.RESOURCE_CPU_THRESHOLD
-        self.memory_threshold = memory_threshold or settings.RESOURCE_MEMORY_THRESHOLD
+        self.cpu_threshold = settings.RESOURCE_CPU_THRESHOLD if cpu_threshold is None else cpu_threshold
+        self.memory_threshold = settings.RESOURCE_MEMORY_THRESHOLD if memory_threshold is None else memory_threshold
         self.cooldown_seconds = settings.RESOURCE_COOLDOWN_SECONDS if cooldown_seconds is None else cooldown_seconds
         self.max_wait_seconds = settings.RESOURCE_MAX_WAIT_SECONDS if max_wait_seconds is None else max_wait_seconds
         self._last_test_end: Optional[float] = None

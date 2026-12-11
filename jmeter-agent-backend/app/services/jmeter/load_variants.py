@@ -60,11 +60,7 @@ def scale_threads(content: bytes, total: int) -> bytes:
     if isinstance(total, bool) or not isinstance(total, int) or not 1 <= total <= MAX_THREADS:
         raise ValueError(tr(f'线程数必须是 1 到 {MAX_THREADS} 之间的整数',
                             f'The thread count must be a whole number from 1 to {MAX_THREADS}'))
-    try:
-        root = ET.fromstring(content)
-    except ET.ParseError as exc:
-        raise ValueError(tr('计划不是有效的 XML，无法调整线程数',
-                            'The plan is not valid XML, so its load cannot be changed')) from exc
+    root = ET.fromstring(content)
     groups = load_groups(root)
     if not groups:
         raise ValueError(tr('计划里没有启用的标准线程组（ThreadGroup），无法改变负载',
