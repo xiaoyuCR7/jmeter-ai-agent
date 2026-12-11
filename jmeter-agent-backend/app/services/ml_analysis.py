@@ -85,6 +85,13 @@ class MLAnomalyDetector:
         error_rates = []
         throughputs = []
 
+        def _safe_float(raw) -> float:
+            try:
+                num = float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+            return num if math.isfinite(num) else 0.0
+
         ranges = []
         for seg in timeline_segments:
             ranges.append(getattr(seg, 'time_range', None) or (seg.get('time_range') if isinstance(seg, dict) else None))
@@ -94,7 +101,7 @@ class MLAnomalyDetector:
                 val = seg.get('avg_response_time', 0) or seg.get('avg', 0)
             else:
                 val = 0
-            response_times.append(float(val))
+            response_times.append(_safe_float(val))
 
             if hasattr(seg, 'error_rate'):
                 val = seg.error_rate
@@ -102,7 +109,7 @@ class MLAnomalyDetector:
                 val = seg.get('error_rate', 0)
             else:
                 val = 0
-            error_rates.append(float(val))
+            error_rates.append(_safe_float(val))
 
             if hasattr(seg, 'throughput'):
                 val = seg.throughput
@@ -110,7 +117,7 @@ class MLAnomalyDetector:
                 val = seg.get('throughput', 0)
             else:
                 val = 0
-            throughputs.append(float(val))
+            throughputs.append(_safe_float(val))
 
         # Response time anomalies
         rt_anomalies = self._detect_spikes(response_times, "response_time", ranges)

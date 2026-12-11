@@ -88,7 +88,8 @@ def repair_json(text: str):
             # Keep the mend that lets the parser read furthest; one that parses wins outright.
             best = max(candidates, key=lambda candidate: float('inf') if failure(candidate) is None
                        else failure(candidate))
-            if (failure(best) or float('inf')) <= position:
+            best_pos = failure(best)
+            if best_pos is not None and best_pos <= position:
                 raise
             text = best
     return json.loads(text)
@@ -222,6 +223,8 @@ class TestAnalyzer:
 
     def _parse_response(self, response: str) -> ReportAnalysis:
         """Extract a balanced JSON object, including fenced or nested output."""
+        if not isinstance(response, str):
+            raise TypeError('Model returned non-string response')
         text = response.strip()
         # Keep a top-level array invalid; do not silently extract one of its objects.
         if text.startswith('['):
