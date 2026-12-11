@@ -211,6 +211,15 @@ def _request_headers(headers: str, secrets: list[str]) -> str:
     return _masked(_CREDENTIAL_HEADER.sub(mask, headers.strip()), secrets)
 
 
+def _parse_elapsed_ms(raw: Optional[str]) -> int:
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def read_samples(path: str, secrets: list[str]) -> list[dict]:
     """The top-level samples of an XML result, each with what was sent and the start of its response."""
     root = ET.parse(path).getroot()
@@ -230,7 +239,7 @@ def read_samples(path: str, secrets: list[str]) -> list[dict]:
             'request_headers': _request_headers(sample.findtext('requestHeader') or '', secrets),
             'request': _masked(sent[:REQUEST_CHARS], secrets) + ('…' if len(sent) > REQUEST_CHARS else ''),
             'code': sample.get('rc', ''), 'message': sample.get('rm', ''),
-            'success': sample.get('s') == 'true', 'elapsed_ms': int(sample.get('t')) if (sample.get('t') or '').lstrip('-').isdigit() else 0,
+            'success': sample.get('s') == 'true', 'elapsed_ms': _parse_elapsed_ms(sample.get('t')),
             'failures': [_masked(text, secrets) for text in failures if text],
             'content_type': content_type.group(1).strip() if content_type else '',
             'response': _masked(response[:RESPONSE_CHARS], secrets),

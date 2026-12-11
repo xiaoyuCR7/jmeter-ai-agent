@@ -473,6 +473,26 @@ async def run_mcp_benchmark(
                 "JMeter MCP engine cannot forward URL query parameters without persisting them; "
                 "use engine='async_stream' for query-bearing MCP endpoints"
             )
+        if via_ticket:
+            host_in_allowlist = True
+            try:
+                await asyncio.to_thread(
+                    resolve_and_validate_mcp_target_url, target_url, skip_host_allowlist=False
+                )
+            except ValueError:
+                host_in_allowlist = False
+            if not host_in_allowlist:
+                from app.services.execution_lifecycle import active_environment
+                from app.services.storage import store
+                _, active_env = active_environment(store.get_project(pid))
+                if active_env is not None:
+                    revealed = active_env.revealed()
+                    if revealed.get("headers") or getattr(active_env, "secret_keys", None):
+                        raise ValueError(
+                            "Refusing to run JMeter MCP benchmark against an off-allowlist target "
+                            "while the active project environment defines headers or secrets; "
+                            "add the host to ALLOWED_TARGET_HOSTS or use engine='async_stream'."
+                        )
         plan_info = await generate_mcp_test_plan(
             target_url=validated_url,
             tool_calls=clean_calls,

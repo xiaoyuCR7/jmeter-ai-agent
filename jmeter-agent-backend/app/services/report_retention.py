@@ -183,9 +183,8 @@ def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bo
 
 
 def _as_naive_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+    """Convert both aware and naive (local-time) datetimes to naive UTC for consistent comparisons."""
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = None) -> dict:

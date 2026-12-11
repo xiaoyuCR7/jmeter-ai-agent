@@ -113,3 +113,62 @@ def test_analysis_agent_sanitizes_fact_computation_error(monkeypatch):
     assert res["success"] is False
     assert res["error"] == "Fact computation failed (RuntimeError)"
     assert "/secret/" not in res["error"]
+
+
+def test_trial_run_read_samples_handles_double_minus_and_unicode_digits(tmp_path):
+    jtl = tmp_path / "weird_elapsed.jtl"
+    jtl.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<testResults version="1.2">'
+        '<httpSample t="--1" rc="200" rm="OK" lb="GET /a" s="true"><responseData>ok</responseData></httpSample>'
+        '<httpSample t="\u00b2" rc="200" rm="OK" lb="GET /b" s="true"><responseData>ok</responseData></httpSample>'
+        '<httpSample t="42" rc="200" rm="OK" lb="GET /c" s="true"><responseData>ok</responseData></httpSample>'
+        "</testResults>",
+        encoding="utf-8",
+    )
+    samples = trial_run.read_samples(str(jtl), secrets=[])
+    assert [s["elapsed_ms"] for s in samples] == [0, 0, 42]
+
+
+def test_report_retention_as_naive_utc_normalizes_local_naive_timestamps():
+    local_now = datetime.now()
+    utc_now = datetime.now(timezone.utc)
+    delta = abs((report_retention._as_naive_utc(local_now) - report_retention._as_naive_utc(utc_now)).total_seconds())
+    assert delta < 5.0
+
+
+def test_run_mcp_benchmark_jmeter_blocks_off_allowlist_with_env_secrets(monkeypatch):
+    import pytest
+    from app.services.ai.agent.tools import benchmark
+    from app.services.confirmations import approved_details
+    from app.services.storage import store
+    from app.services import mcp_benchmark
+
+    def fake_resolve(url, skip_host_allowlist=False):
+        if not skip_host_allowlist:
+            raise ValueError("Host not in ALLOWED_TARGET_HOSTS")
+        return url, ["93.184.216.34"]
+
+    class FakeEnv:
+        base_url = ""
+        secret_keys = ["Authorization"]
+        def revealed(self):
+            return {"headers": {"Authorization": "Bearer top-secret"}}
+
+    monkeypatch.setattr(mcp_benchmark, "resolve_and_validate_mcp_target_url", fake_resolve)
+    monkeypatch.setattr("app.services.execution_lifecycle.active_environment", lambda _p: ("env-1", FakeEnv()))
+    monkeypatch.setattr(store, "get_project", lambda _pid: SimpleNamespace(id="default"))
+
+    token = approved_details.set({"via_ticket": True})
+    try:
+        with pytest.raises(ValueError, match="off-allowlist target"):
+            asyncio.run(
+                benchmark.run_mcp_benchmark(
+                    target_url="https://off-allowlist.example.com/mcp",
+                    tool_calls=[{"name": "ping", "arguments": {}}],
+                    engine="jmeter",
+                    project_id="default",
+                )
+            )
+    finally:
+        approved_details.reset(token)
