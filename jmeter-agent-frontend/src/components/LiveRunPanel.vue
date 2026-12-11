@@ -218,20 +218,22 @@ async function watchRun() {
 }
 
 async function stop() {
+  const targetId = props.executionId
   try {
     await ElMessageBox.confirm(L('停止后 JMeter 会结束这次运行，已有的结果会保留并生成报告。', 'JMeter will end this run; the results so far are kept and reported.'),
       L('停止运行？', 'Stop the run?'), { type: 'warning', confirmButtonText: L('停止', 'Stop'), cancelButtonText: L('继续运行', 'Keep running') })
   } catch {
     return
   }
+  if (disposed || props.executionId !== targetId) return
   stopping.value = true
   try {
-    const { data } = await api.cancelExecution(props.executionId)
-    if (disposed) return
+    const { data } = await api.cancelExecution(targetId)
+    if (disposed || props.executionId !== targetId) return
     if (!data.success) ElMessage.warning(data.message || L('运行已经结束', 'The run already ended'))
     await poll()
   } catch (error: any) {
-    if (!disposed) ElMessage.error(error?.response?.data?.detail || L('停止失败', 'Could not stop the run'))
+    if (!disposed && props.executionId === targetId) ElMessage.error(error?.response?.data?.detail || L('停止失败', 'Could not stop the run'))
   } finally {
     if (!disposed) stopping.value = false
   }

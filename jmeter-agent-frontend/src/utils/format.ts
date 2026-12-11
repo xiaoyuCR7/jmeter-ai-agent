@@ -1,18 +1,26 @@
 export function formatTime(time?: string | null): string {
-  return time ? new Date(time).toLocaleString() : '-'
+  if (!time) return '-'
+  const date = new Date(time)
+  return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString()
 }
 
 export function formatDuration(start?: string | null, end?: string | null): string {
   if (!start || !end) return '-'
-  const seconds = Math.max(0, Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000))
+  const startMs = new Date(start).getTime()
+  const endMs = new Date(end).getTime()
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return '-'
+  const seconds = Math.max(0, Math.round((endMs - startMs) / 1000))
   const m = Math.floor(seconds / 60)
   const s = seconds % 60
   return m ? `${m}m ${s}s` : `${s}s`
 }
 
-export const formatMs = (value?: number | null) => (value == null ? '-' : `${Math.round(value)} ms`)
-export const formatPct = (value?: number | null) => (value == null ? '-' : `${value.toFixed(2)}%`)
-export const formatTps = (value?: number | null) => (value == null ? '-' : value.toFixed(1))
+export const formatMs = (value?: number | null) =>
+  value == null || !Number.isFinite(value) ? '-' : `${Math.round(value)} ms`
+export const formatPct = (value?: number | null) =>
+  value == null || !Number.isFinite(value) ? '-' : `${value.toFixed(2)}%`
+export const formatTps = (value?: number | null) =>
+  value == null || !Number.isFinite(value) ? '-' : value.toFixed(1)
 
 const TEST_TYPES: Record<string, [string, string]> = {
   baseline: ['基准', 'Baseline'],
