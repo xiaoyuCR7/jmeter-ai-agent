@@ -103,7 +103,7 @@
       </el-alert>
 
       <div class="save-actions">
-        <el-button type="primary" :loading="saving" :disabled="!dirty" @click="save">{{ L('保存需求', 'Save requirements') }}</el-button>
+        <el-button type="primary" :loading="saving" :disabled="!dirty || !draftReady" @click="save">{{ L('保存需求', 'Save requirements') }}</el-button>
         <el-button :disabled="!dirty" @click="load">{{ L('撤销修改', 'Discard changes') }}</el-button>
         <el-button v-if="hasSaved" type="danger" text @click="remove">{{ L('清空需求', 'Clear requirements') }}</el-button>
       </div>
@@ -136,6 +136,8 @@ const empty = (): PerformanceRequirements => ({
 const draft = ref<PerformanceRequirements>(empty())
 const savedJson = ref(JSON.stringify(empty()))
 const hasSaved = ref(false)
+const loadedProjectId = ref<string | null>(null)
+const draftReady = computed(() => loadedProjectId.value === props.projectId)
 const dirty = computed(() => JSON.stringify(draft.value) !== savedJson.value)
 const docText = ref(props.initialDoc || '')
 const sourceName = ref('')
@@ -154,7 +156,18 @@ function normalize(data: PerformanceRequirements | null): PerformanceRequirement
 
 let disposed = false
 let loadSeq = 0
-onUnmounted(() => { disposed = true; loadSeq++ })
+let projectGen = 0
+let extractToken = 0
+let saveToken = 0
+let removeToken = 0
+onUnmounted(() => {
+  disposed = true
+  loadSeq++
+  projectGen++
+  extractToken++
+  saveToken++
+  removeToken++
+})
 
 async function load() {
   const id = props.projectId
@@ -165,6 +178,7 @@ async function load() {
     draft.value = normalize(res.data)
     hasSaved.value = !!res.data
     savedJson.value = JSON.stringify(draft.value)
+    loadedProjectId.value = id
     // Offer the wizard's draft once, and never over requirements the user already saved.
     if (props.initialDraft?.items?.length && !draftOffered && !draft.value.items.length) {
       draft.value = normalize({ ...props.initialDraft, updated_at: null })
@@ -173,6 +187,7 @@ async function load() {
     draftOffered = true
   } catch {
     if (disposed || seq !== loadSeq || id !== props.projectId) return
+    loadedProjectId.value = null
     ElMessage.error(L('读取性能需求失败', 'Failed to load requirements'))
   }
 }
@@ -188,6 +203,11 @@ async function loadModels() {
 
 let removing = false
 watch(() => props.projectId, () => {
+  projectGen++
+  extractToken++
+  saveToken++
+  removeToken++
+  loadedProjectId.value = null
   extracting.value = false
   saving.value = false
   removing = false
@@ -218,26 +238,30 @@ async function onFile(event: Event) {
 async function extract() {
   if (extracting.value) return
   const id = props.projectId
+  const gen = projectGen
   if (dirty.value && draft.value.items.length) {
     try {
       await ElMessageBox.confirm(L('提取结果会替换当前未保存的编辑，继续吗？', 'The draft will replace your unsaved edits. Continue?'),
         L('替换草稿', 'Replace draft'), { type: 'warning' })
     } catch { return }
   }
-  if (disposed || id !== props.projectId || extracting.value) return
+  if (disposed || gen !== projectGen || id !== props.projectId || extracting.value) return
+  const token = ++extractToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === extractToken
   extracting.value = true
   try {
     const res = await api.extractRequirements(id, docText.value, sourceName.value, model.value)
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     draft.value = normalize({ ...res.data, updated_at: draft.value.updated_at })
+    loadedProjectId.value = id
     const unverified = draft.value.items.filter(i => !i.source_verified).length
     ElMessage.success(L(`提取到 ${draft.value.items.length} 条需求`, `Extracted ${draft.value.items.length} requirements`)
       + (unverified ? L(`，其中 ${unverified} 条原文需核对`, `; ${unverified} quotes need checking`) : ''))
   } catch (e: any) {
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     ElMessage.error(e.response?.data?.detail || L('提取失败', 'Extraction failed'))
   } finally {
-    if (!disposed && id === props.projectId) extracting.value = false
+    if (isCurrent()) extracting.value = false
   }
 }
 
@@ -251,7 +275,7 @@ function addItem() {
 }
 
 async function save() {
-  if (saving.value) return
+  if (saving.value || !draftReady.value) return
   const ids = draft.value.items.map(i => i.id.trim())
   if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
     ElMessage.error(L('需求编号不能为空且不能重复', 'Requirement IDs must be unique and non-empty'))
@@ -262,41 +286,48 @@ async function save() {
     return
   }
   const id = props.projectId
+  const gen = projectGen
+  const token = ++saveToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
   saving.value = true
   try {
     const res = await api.saveRequirements(id, draft.value)
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     draft.value = normalize(res.data)
     savedJson.value = JSON.stringify(draft.value)
     hasSaved.value = true
+    loadedProjectId.value = id
     showingDraft.value = false
     ElMessage.success(L('性能需求已保存，之后的报告会逐条判定达标情况', 'Saved. Reports will now judge each requirement.'))
   } catch (e: any) {
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
   } finally {
-    if (!disposed && id === props.projectId) saving.value = false
+    if (isCurrent()) saving.value = false
   }
 }
 
 async function remove() {
   if (removing) return
   const id = props.projectId
+  const gen = projectGen
   try {
     await ElMessageBox.confirm(L('清空后报告将改用默认阈值，确定吗？', 'Reports will fall back to default thresholds. Clear?'),
       L('清空性能需求', 'Clear requirements'), { type: 'warning' })
   } catch { return }
-  if (disposed || id !== props.projectId || removing) return
+  if (disposed || gen !== projectGen || id !== props.projectId || removing) return
+  const token = ++removeToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === removeToken
   removing = true
   try {
     await api.deleteRequirements(id)
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     await load()
   } catch (e: any) {
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('清空失败', 'Failed to clear requirements'))
   } finally {
-    if (!disposed && id === props.projectId) removing = false
+    if (isCurrent()) removing = false
   }
 }
 </script>
