@@ -1,6 +1,7 @@
 """Agent tools for JMX test plan file management."""
 
 import asyncio
+import math
 import os
 import tempfile
 from typing import Optional
@@ -239,8 +240,11 @@ async def get_jmx_content(jmx_path: str, offset: int = 0, limit: int = 20000) ->
     if not os.path.exists(jmx_path):
         return {"error": f"JMX file not found: {jmx_path}"}
 
-    with open(jmx_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    try:
+        with open(jmx_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        return {"error": f"Failed to read JMX file: {e}"}
 
     start = max(0, int(offset or 0))
     cap = max(1, min(int(limit or 20000), 100000))
@@ -272,7 +276,10 @@ async def update_preview(args: dict) -> Optional[dict]:
     content = _plan_bytes(args.get('jmx_path'))
     if content is None:
         return None
-    root = ET.fromstring(content)
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return None
     props = lambda element: {p.get('name'): (p.text or '').strip() for p in element if p.get('name')}
     group = next((g for g in root.iter() if g.tag.endswith('ThreadGroup') and g.get('enabled') != 'false'), None)
     timer = next((t for t in root.iter() if t.tag.endswith('Timer') and t.get('enabled') != 'false'
@@ -282,14 +289,16 @@ async def update_preview(args: dict) -> Optional[dict]:
         values = props(group)
         for key, prop in (('concurrent_users', 'ThreadGroup.num_threads'), ('ramp_up_seconds', 'ThreadGroup.ramp_time'),
                           ('duration_seconds', 'ThreadGroup.duration')):
-            if values.get(prop, '').isdigit():
-                current[key] = int(values[prop])
+            raw_val = values.get(prop, '')
+            if raw_val.isascii() and raw_val.isdigit():
+                current[key] = int(raw_val)
     if timer is not None:
         values = props(timer)
         try:
-            current['think_time_ms'] = round(float(values['ConstantTimer.delay'])
-                                             + float(values.get('RandomTimer.range') or 0) / 2)
-        except ValueError:
+            delay = float(values['ConstantTimer.delay']) + float(values.get('RandomTimer.range') or 0) / 2
+            if math.isfinite(delay):
+                current['think_time_ms'] = round(delay)
+        except (ValueError, OverflowError):
             pass
     elif group is not None:
         current['think_time_ms'] = 0  # No timer: requests follow each other at once.
@@ -300,11 +309,16 @@ async def update_preview(args: dict) -> Optional[dict]:
 
 async def extractor_preview(args: dict) -> Optional[dict]:
     """What sets the variable today, which the new JSON path replaces."""
+    import xml.etree.ElementTree as ET
     from app.services import trial_run
     content = _plan_bytes(args.get('jmx_path'))
     if content is None:
         return None
-    sampler = next((item for item in trial_run.outline(content)['samplers'] if item['label'] == args.get('sampler')), None)
+    try:
+        outline = trial_run.outline(content)
+    except ET.ParseError:
+        return None
+    sampler = next((item for item in outline['samplers'] if item['label'] == args.get('sampler')), None)
     existing = next((item for item in (sampler or {}).get('extractors', []) if item['variable'] == args.get('variable')), None)
     return {'current': {'extractor': f"{existing['kind']}: {existing['expression']}" if existing else None}}
 
@@ -327,7 +341,11 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
             before = f.read()
     except OSError as e:
         return {"error": f"JMX file not found: {e}", "error_category": "input_error"}
-    samplers = trial_run.outline(before)['samplers']
+    import xml.etree.ElementTree as ET
+    try:
+        samplers = trial_run.outline(before)['samplers']
+    except ET.ParseError as e:
+        return {"error": f"Invalid JMX XML: {e}", "error_category": "input_error"}
     labels = [item['label'] for item in samplers]
     existing = next((item for item in samplers if item['label'] == sampler), None)
     if existing is None:

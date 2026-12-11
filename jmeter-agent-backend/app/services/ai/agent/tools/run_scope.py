@@ -6,6 +6,7 @@ run, and compare_with_run accepts only runs of the same project.
 
 import asyncio
 import csv
+import math
 import os
 from typing import Optional
 
@@ -40,7 +41,12 @@ def _samples(jtl_path: str, label, failed_only, min_elapsed_ms, from_second, to_
         last = stamp if last is None else max(last, stamp)
     first, last = first or 0, last or 0
     width = None
-    if bucket_seconds:
+    if (
+        isinstance(bucket_seconds, (int, float))
+        and not isinstance(bucket_seconds, bool)
+        and math.isfinite(bucket_seconds)
+        and bucket_seconds > 0
+    ):
         # Wide enough that the whole run fits in MAX_BUCKETS rows.
         width = max(float(bucket_seconds), (last - first) / 1000 / MAX_BUCKETS, 0.1)
     buckets: dict[int, dict] = {}
