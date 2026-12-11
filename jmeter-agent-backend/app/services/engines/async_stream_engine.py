@@ -235,7 +235,7 @@ class AsyncStreamEngine:
                     "Refusing to transmit credentials, custom headers, or URL query parameters "
                     "over plain HTTP to a non-loopback address; use HTTPS"
                 )
-        target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower().rstrip(".")
+        target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower()
         sanitized_url = sanitize_target_url(target_url)
 
         concurrency = max(1, min(int(spec.get("concurrency") or 1), MAX_WORKLOAD_CONCURRENCY))

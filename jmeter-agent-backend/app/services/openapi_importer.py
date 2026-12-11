@@ -8,12 +8,14 @@ Authentication credentials and unsupported serialization require manual setup.
 
 import base64
 import copy
+import ipaddress
 import json
 import logging
 import re
 import asyncio
 import math
 import os
+import socket
 import zlib
 from datetime import date, datetime, time
 from typing import Optional
@@ -23,6 +25,11 @@ from urllib.parse import urlsplit, urljoin, quote
 import httpx
 from app.core.config import settings
 from app.core.text import tr
+from app.services.http_safety import (
+    _build_pinned_transport,
+    _ip_is_blocked,
+    resolve_validated_env_proxy,
+)
 
 logger = logging.getLogger(__name__)
 MAX_SPEC_BYTES = 5 * 1024 * 1024
@@ -183,7 +190,48 @@ class OpenAPIImporter:
         parsed = httpx.URL(url)
         if parsed.scheme not in ('http', 'https') or not parsed.host or parsed.userinfo:
             raise ValueError('Spec URL must use HTTP(S), a host, and no embedded credentials')
+        host = parsed.host.strip().lower().rstrip('.')
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None and _ip_is_blocked(literal_ip, allow_private=True):
+            raise ValueError('Spec URL targets a blocked cloud metadata IP address')
         return parsed
+
+    @staticmethod
+    def _ascii_host(parsed: httpx.URL) -> str:
+        raw = (parsed.raw_host or b'').decode('ascii', errors='strict').strip().lower()
+        return raw or parsed.host.strip().lower()
+
+    @staticmethod
+    def _resolve_spec_ips(parsed: httpx.URL, *, allow_proxy_resolution: bool = False) -> tuple[str, ...]:
+        host = OpenAPIImporter._ascii_host(parsed)
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        try:
+            addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as error:
+            if allow_proxy_resolution and resolve_validated_env_proxy(str(parsed)) is not None:
+                return ()
+            raise ValueError('Spec host could not be resolved') from error
+        if not addrinfos:
+            if allow_proxy_resolution and resolve_validated_env_proxy(str(parsed)) is not None:
+                return ()
+            raise ValueError('Spec host resolved to no addresses')
+        pinned: list[str] = []
+        seen: set[str] = set()
+        for _fam, _st, _proto, _canon, sockaddr in addrinfos:
+            ip_str = sockaddr[0]
+            try:
+                ip_obj = ipaddress.ip_address(ip_str)
+            except ValueError as error:
+                raise ValueError('Spec host resolved to an invalid IP address') from error
+            if _ip_is_blocked(ip_obj, allow_private=True):
+                raise ValueError('Spec host resolved to a blocked cloud metadata IP address')
+            if ip_str not in seen:
+                seen.add(ip_str)
+                pinned.append(ip_str)
+        return tuple(pinned)
 
     @staticmethod
     def _decode_spec_body(raw: bytes, encoding: str) -> bytes:
@@ -225,7 +273,24 @@ class OpenAPIImporter:
     async def _fetch_spec(self, url: str) -> tuple[str, str]:
         current = self._spec_url(url)
         origin = (current.scheme, current.host, current.port)
-        async with httpx.AsyncClient(timeout=SPEC_FETCH_TIMEOUT_SECONDS, follow_redirects=False) as client:
+        proxy = await asyncio.to_thread(resolve_validated_env_proxy, str(current))
+        pinned_ips = await asyncio.to_thread(
+            self._resolve_spec_ips,
+            current,
+            allow_proxy_resolution=proxy is not None,
+        )
+        transport = _build_pinned_transport(
+            self._ascii_host(current),
+            pinned_ips,
+            fail_closed=True,
+            proxy=proxy,
+        )
+        async with httpx.AsyncClient(
+            timeout=SPEC_FETCH_TIMEOUT_SECONDS,
+            follow_redirects=False,
+            transport=transport,
+            trust_env=False,
+        ) as client:
             for redirects in range(MAX_SPEC_REDIRECTS + 1):
                 async with client.stream('GET', current, headers={'Accept-Encoding': 'gzip, deflate, identity'}) as response:
                     if response.is_redirect:
@@ -238,8 +303,13 @@ class OpenAPIImporter:
                         continue
                     response.raise_for_status()
                     length = response.headers.get('content-length')
-                    if length and int(length) > MAX_SPEC_BYTES:
-                        raise ValueError('Spec exceeds download size limit')
+                    if length is not None:
+                        try:
+                            declared_length = int(length.strip())
+                        except ValueError:
+                            declared_length = None
+                        if declared_length is not None and declared_length > MAX_SPEC_BYTES:
+                            raise ValueError('Spec exceeds download size limit')
                     encoding = response.headers.get('content-encoding', '').strip().lower()
                     if encoding not in ('', 'identity', 'gzip', 'deflate'):
                         raise ValueError('Unsupported spec Content-Encoding; use identity, gzip or deflate')
@@ -249,7 +319,14 @@ class OpenAPIImporter:
                             raise ValueError('Spec exceeds download size limit')
                         body.extend(chunk)
                     decoded = await asyncio.to_thread(self._decode_spec_body, bytes(body), encoding)
-                    return decoded.decode(response.encoding or 'utf-8'), str(current)
+                    charset = response.charset_encoding or 'utf-8'
+                    try:
+                        text = decoded.decode(charset)
+                    except LookupError as error:
+                        raise ValueError(f'Unsupported spec character encoding: {charset}') from error
+                    except UnicodeDecodeError as error:
+                        raise ValueError(f'Spec body could not be decoded as {charset}') from error
+                    return text, str(current)
         raise ValueError('Spec redirect limit reached')
 
     async def import_from_url(self, url: str) -> ImportResult:
