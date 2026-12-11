@@ -414,7 +414,7 @@ class OpenAPIImporter:
                     warnings.append(tr(
                         f"已跳过 {ep.method} {ep.path}：生成的请求未通过校验",
                         f"Skipped {ep.method} {ep.path}: generated request failed validation"))
-                except ValueError as error:
+                except (ValueError, TypeError, KeyError, AttributeError) as error:
                     warnings.append(tr(
                         f"已跳过 {ep.method} {ep.path}：{error}",
                         f"Skipped {ep.method} {ep.path}: {error}"))
@@ -493,9 +493,12 @@ class OpenAPIImporter:
             raise ValueError("Expected an OpenAPI 3.x or Swagger 2.0 object")
         # OpenAPI 3.x
         info = self._object(spec.get("info", {}), 'info')
-        title = info.get("title", "Imported API")
-        version = info.get("version", "")
-        description = info.get("description", "")
+        raw_title = info.get("title")
+        title = str(raw_title).strip() if raw_title is not None and str(raw_title).strip() else "Imported API"
+        raw_version = info.get("version")
+        version = str(raw_version) if raw_version is not None else ""
+        raw_description = info.get("description")
+        description = str(raw_description) if raw_description is not None else ""
 
         # Determine base URL
         base_url = ""
@@ -505,7 +508,10 @@ class OpenAPIImporter:
         for server in servers:
             self._object(server, 'server')
         if servers and servers[0].get("url"):
-            base_url = servers[0]["url"]
+            raw_server_url = servers[0]["url"]
+            if not isinstance(raw_server_url, str):
+                raise ValueError('server url must be a string')
+            base_url = raw_server_url
             for name, definition in self._object(servers[0].get("variables", {}), 'server variables').items():
                 self._object(definition, 'server variable')
                 if "default" not in definition:
@@ -986,12 +992,16 @@ class OpenAPIImporter:
                 return node[key]
         if node.get('examples'):
             examples = node['examples']
-            value = next(iter(examples.values())) if isinstance(examples, dict) else examples[0]
-            return value.get('value', value) if isinstance(value, dict) else value
+            if isinstance(examples, dict) and examples:
+                value = next(iter(examples.values()))
+                return value.get('value', value) if isinstance(value, dict) else value
+            if isinstance(examples, list) and examples:
+                value = examples[0]
+                return value.get('value', value) if isinstance(value, dict) else value
         if isinstance(node.get('schema'), dict):
             return self._example(node['schema'], synthesize=synthesize, name=name or node.get('name'),
                                  gaps=gaps, depth=depth + 1, budget=budget)
-        if node.get('enum'):
+        if isinstance(node.get('enum'), list) and node['enum']:
             return node['enum'][0]
         if isinstance(node.get('allOf'), list) and node['allOf'] and synthesize:
             properties, required = self._merge_all_of(node, depth=depth + 1)
@@ -1016,8 +1026,10 @@ class OpenAPIImporter:
                         last = error
                 raise last or ValueError('Provide an example/default for the parameter or request body')
         if node.get('type') == 'object' or 'properties' in node:
-            required = set(node.get('required') or [])
-            props = node.get('properties') or {}
+            raw_required = node.get('required')
+            required = set(raw_required) if isinstance(raw_required, (list, set, tuple)) else set()
+            raw_props = node.get('properties')
+            props = raw_props if isinstance(raw_props, dict) else {}
             built = {}
             for prop_name, prop_schema in props.items():
                 try:
@@ -1120,8 +1132,9 @@ class OpenAPIImporter:
         if re.search(r"\{[^{}]+\}", path) and not templated_path:
             raise ValueError(f"Unresolved path parameter in {path}")
         body, content_type = None, "application/json"
-        if ep.request_body:
-            content = ep.request_body.get("content", {})
+        if ep.request_body and isinstance(ep.request_body, dict):
+            raw_content = ep.request_body.get("content")
+            content = raw_content if isinstance(raw_content, dict) else {}
             json_types = [key for key in content if key == "application/json" or key.endswith("+json")]
             # A login form: sending it as JSON was refused (415) before any request got a token.
             form_types = [key for key in content if key == "application/x-www-form-urlencoded"]
@@ -1199,11 +1212,20 @@ def _fields(schema, depth=0):
     if schema.get('type') == 'object' or 'properties' in schema:
         if depth >= RESPONSE_DEPTH:
             return 'object'
-        names = list(schema.get('properties') or {})[:RESPONSE_FIELDS]
-        return {name: _fields(schema['properties'][name], depth + 1) for name in names}
-    kind = schema.get('type') or 'any'
+        raw_props = schema.get('properties')
+        if not isinstance(raw_props, dict):
+            return 'object'
+        names = list(raw_props)[:RESPONSE_FIELDS]
+        return {name: _fields(raw_props[name], depth + 1) for name in names}
+    raw_type = schema.get('type')
+    if isinstance(raw_type, list):
+        kind = ' | '.join(str(t) for t in raw_type if t is not None) or 'any'
+    elif raw_type:
+        kind = str(raw_type)
+    else:
+        kind = 'any'
     # "code: integer" alone hid that 0 is success, so checks only tested that the field exists.
-    if schema.get('enum'):
+    if isinstance(schema.get('enum'), list) and schema['enum']:
         kind += ' (one of ' + ', '.join(map(str, schema['enum'][:10])) + ')'
     if schema.get('description'):
         kind += ' — ' + str(schema['description'])[:120]
@@ -1216,6 +1238,8 @@ def _response_shape(importer: 'OpenAPIImporter', ep: ParsedEndpoint, spec: dict)
     Without it the model guessed: a boundary extractor of 'token":"' missed '{"token": "..."}'
     and every request needing the token failed.
     """
+    if not isinstance(ep.responses, dict):
+        return None
     codes = sorted(code for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300)
     if not codes:
         return None
@@ -1227,7 +1251,8 @@ def _response_shape(importer: 'OpenAPIImporter', ep: ParsedEndpoint, spec: dict)
         return None
     content = response.get('content')
     if content is None and 'schema' in response:  # Swagger 2
-        content = {'application/json': {'schema': response['schema'], 'example': (response.get('examples') or {}).get('application/json')}}
+        sw_examples = response.get('examples')
+        content = {'application/json': {'schema': response['schema'], 'example': sw_examples.get('application/json') if isinstance(sw_examples, dict) else None}}
     if not isinstance(content, dict):
         return None
     media = next((key for key in content if key == 'application/json' or key.endswith('+json')), None)

@@ -4,10 +4,15 @@ Prefer what the provider reports for the exact model, then the documented size o
 well-known models, else None (callers fall back to the conservative global budget).
 Hard-coding one number per provider went stale quickly: names and sizes change often.
 """
+import ipaddress
+import json
 import logging
 from typing import Optional
+from urllib.parse import urlsplit
 
 import httpx
+
+from app.services.http_safety import _ip_is_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -24,29 +29,68 @@ KNOWN_CONTEXT_WINDOWS = {
 # Field names model-listing APIs use for the input/context size.
 _REPORTED_FIELDS = ('context_window', 'max_input_tokens', 'context_length', 'max_context_length', 'max_model_len')
 _TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
-def _reported_size(entry: dict) -> Optional[int]:
+def _reported_size(entry: object) -> Optional[int]:
+    if not isinstance(entry, dict):
+        return None
     for field in _REPORTED_FIELDS:
         value = entry.get(field)
-        if isinstance(value, int) and value > 0:
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
     return None
 
 
+def _validated_api_base(raw_base: str) -> str:
+    cleaned = raw_base.strip().rstrip('/')
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+        raise ValueError('Invalid model provider api_base URL')
+    host = parts.hostname.strip().lower()
+    try:
+        ip_obj = ipaddress.ip_address(host.strip('[]'))
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and _ip_is_blocked(ip_obj, allow_private=True):
+        raise ValueError('Blocked model provider api_base IP')
+    return cleaned
+
+
+async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) -> object:
+    async with client.stream('GET', url, headers=headers) as response:
+        response.raise_for_status()
+        buf = bytearray()
+        async for chunk in response.aiter_bytes():
+            buf.extend(chunk)
+            if len(buf) > _MAX_RESPONSE_BYTES:
+                raise ValueError('Model list response exceeded maximum allowed size')
+        return json.loads(bytes(buf).decode('utf-8', errors='replace'))
+
+
 async def _ask_provider(config: dict, transport=None) -> Optional[int]:
     model, key = config['model'], config.get('api_key') or ''
-    async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport, follow_redirects=False) as client:
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, transport=transport, follow_redirects=False, trust_env=False
+    ) as client:
         if config.get('adapter_type') == 'anthropic':
-            base = (config.get('api_base') or 'https://api.anthropic.com').rstrip('/')
-            response = await client.get(f'{base}/v1/models/{model}',
-                                        headers={'x-api-key': key, 'anthropic-version': '2023-06-01'})
-            response.raise_for_status()
-            return _reported_size(response.json())
-        base = (config.get('api_base') or 'https://api.openai.com/v1').rstrip('/')
-        response = await client.get(f'{base}/models', headers={'Authorization': f'Bearer {key}'} if key else {})
-        response.raise_for_status()
-        entry = next((m for m in response.json().get('data', []) if m.get('id') == model), None)
+            base = _validated_api_base(config.get('api_base') or 'https://api.anthropic.com')
+            payload = await _get_bounded_json(
+                client,
+                f'{base}/v1/models/{model}',
+                headers={'x-api-key': key, 'anthropic-version': '2023-06-01'},
+            )
+            return _reported_size(payload)
+        base = _validated_api_base(config.get('api_base') or 'https://api.openai.com/v1')
+        payload = await _get_bounded_json(
+            client,
+            f'{base}/models',
+            headers={'Authorization': f'Bearer {key}'} if key else {},
+        )
+        data = payload.get('data', []) if isinstance(payload, dict) else []
+        if not isinstance(data, list):
+            return None
+        entry = next((m for m in data if isinstance(m, dict) and m.get('id') == model), None)
         return _reported_size(entry) if entry else None
 
 

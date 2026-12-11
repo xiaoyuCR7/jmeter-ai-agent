@@ -382,6 +382,7 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
         client_kwargs: dict = {'timeout': httpx.Timeout(10.0), 'follow_redirects': False}
         target_url = url
         if validate_ssrf:
+            client_kwargs['trust_env'] = False
             # Re-resolve & validate right before every attempt and pin TCP dialing to approved IPs.
             try:
                 target_url, pinned_ips = await asyncio.to_thread(
@@ -450,6 +451,7 @@ async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id:
             'timeout': httpx.Timeout(10.0),
             'follow_redirects': False,
             'transport': pinned_transport,
+            'trust_env': False,
         }
         # Build body fresh on each attempt so time-based signatures (e.g., Feishu timestamp+sign) stay fresh.
         body_dict = adapter.build_body(event, payload)

@@ -76,6 +76,8 @@ class OpenAIAdapter(BaseAIAdapter):
             request['response_format'] = {'type': 'json_object'}
         response = await self._create(client, request)
         usage.record_openai(response)
+        if not response.choices or response.choices[0].message is None:
+            return ""
         return response.choices[0].message.content or ""
 
     async def generate(self, prompt: str, **kwargs) -> str:
@@ -101,6 +103,8 @@ class OpenAIAdapter(BaseAIAdapter):
         ))
 
         usage.record_openai(response)
+        if not response.choices or response.choices[0].message is None:
+            return ToolCallResponse(text="", tool_calls=[])
         choice = response.choices[0]
         text = choice.message.content or ""
         tool_calls = []

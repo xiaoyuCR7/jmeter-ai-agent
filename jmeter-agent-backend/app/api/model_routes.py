@@ -11,6 +11,7 @@ from app.services.ai.adapters.factory import AIAdapterFactory, HEALTH_CHECK_TIME
 from app.core.text import tr
 
 router = APIRouter()
+_model_config_lock = asyncio.Lock()
 
 
 async def _fill_context_window(config: dict) -> dict:
@@ -58,44 +59,63 @@ async def get_model_configs():
 @router.post("/ai/model-configs")
 async def add_model_config(model: AIModelConfig):
     """添加或更新 AI 模型配置"""
-    configs = load_user_model_configs()
-    data = model.model_dump()
-    for i, config in enumerate(configs):
-        if config.get("id") == model.id:
-            config = await _fill_context_window(_load_and_merge_model_config(model.id, data))
-            configs[i] = config
+    merged = _load_and_merge_model_config(model.id, model.model_dump())
+    prepared = await _fill_context_window(merged)
+    async with _model_config_lock:
+        configs = load_user_model_configs()
+        for i, config in enumerate(configs):
+            if config.get("id") == model.id:
+                final_cfg = {**prepared}
+                if model.api_key == "***":
+                    final_cfg["api_key"] = config.get("api_key", "")
+                configs[i] = final_cfg
+                save_user_model_configs(configs)
+                updated = True
+                was_empty = False
+                saved_cfg = final_cfg
+                break
+        else:
+            was_empty = not configs
+            configs.append(prepared)
             save_user_model_configs(configs)
-            await AIAdapterFactory.invalidate(model.id)
-            return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(config)}
-    was_empty = not configs
-    data = await _fill_context_window(data)
-    configs.append(data)
-    save_user_model_configs(configs)
+            updated = False
+            saved_cfg = prepared
+    if updated:
+        await AIAdapterFactory.invalidate(model.id)
+        return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(saved_cfg)}
     # Adding the first stored model supersedes any environment preset, so evict all cached adapters.
     await AIAdapterFactory.invalidate(None if was_empty else model.id)
-    return {"success": True, "message": tr("模型配置已添加", "Model added"), "config": sanitize_model_config(data)}
+    return {"success": True, "message": tr("模型配置已添加", "Model added"), "config": sanitize_model_config(saved_cfg)}
 
 
 @router.put("/ai/model-configs/{model_id}")
 async def update_model_config(model_id: str, model: AIModelConfig):
     """更新 AI 模型配置"""
-    configs = load_user_model_configs()
-    for i, config in enumerate(configs):
-        if config.get("id") == model_id:
-            data = await _fill_context_window(_load_and_merge_model_config(model_id, model.model_dump()))
-            configs[i] = data
-            save_user_model_configs(configs)
-            await AIAdapterFactory.invalidate(model_id)
-            return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(data)}
-    raise HTTPException(status_code=404, detail="Model config not found")
+    merged = _load_and_merge_model_config(model_id, model.model_dump())
+    prepared = await _fill_context_window(merged)
+    async with _model_config_lock:
+        configs = load_user_model_configs()
+        for i, config in enumerate(configs):
+            if config.get("id") == model_id:
+                final_cfg = {**prepared}
+                if model.api_key == "***":
+                    final_cfg["api_key"] = config.get("api_key", "")
+                configs[i] = final_cfg
+                save_user_model_configs(configs)
+                break
+        else:
+            raise HTTPException(status_code=404, detail="Model config not found")
+    await AIAdapterFactory.invalidate(model_id)
+    return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(final_cfg)}
 
 
 @router.delete("/ai/model-configs/{model_id}")
 async def delete_model_config(model_id: str):
     """删除 AI 模型配置"""
-    configs = load_user_model_configs()
-    configs = [c for c in configs if c.get("id") != model_id]
-    save_user_model_configs(configs)
+    async with _model_config_lock:
+        configs = load_user_model_configs()
+        configs = [c for c in configs if c.get("id") != model_id]
+        save_user_model_configs(configs)
     await AIAdapterFactory.invalidate(model_id)
     return {"success": True, "message": tr("模型配置已删除", "Model removed")}
 
