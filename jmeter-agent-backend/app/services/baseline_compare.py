@@ -1,7 +1,7 @@
 """Automatic comparison of a run with its active baseline and the previous run of the same plan."""
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import or_, select
@@ -105,17 +105,24 @@ def _environment(execution) -> Optional[str]:
             if not isinstance(execution, dict) else (execution.get('context_snapshot') or {}).get('environment_id'))
 
 
+def _as_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def _previous_run(execution_id: str, project_id: str, test_plan_id: Optional[str], start: Optional[datetime],
                   environment_id: Optional[str] = None):
     """The plan's last finished run in the same environment: staging is not a slower production."""
     from app.services.storage import store
     if not test_plan_id or start is None:
         return None
+    start_key = _as_naive_utc(start)
     candidates = [e for e in store.executions.values()
                   if e.id != execution_id and e.project_id == project_id and e.test_plan_id == test_plan_id
-                  and e.status == TestExecutionStatus.COMPLETED and e.start_time and e.start_time < start
+                  and e.status == TestExecutionStatus.COMPLETED and e.start_time and _as_naive_utc(e.start_time) < start_key
                   and e.summary is not None and e.summary.total_requests > 0 and _environment(e) == environment_id]
-    latest = max(candidates, key=lambda e: e.start_time, default=None)
+    latest = max(candidates, key=lambda e: _as_naive_utc(e.start_time), default=None)
     # Chosen from headline copies; the comparison needs the run's per-request numbers.
     return store.get_execution(latest.id) or latest if latest is not None else None
 
@@ -126,7 +133,10 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
     execution_id, project_id, plan_id = get('id'), get('project_id') or 'default', get('test_plan_id')
     start = get('start_time')
     if isinstance(start, str):
-        start = datetime.fromisoformat(start)
+        try:
+            start = datetime.fromisoformat(start.replace('Z', '+00:00'))
+        except ValueError:
+            start = None
     result = {'baseline': None, 'previous': None}
 
     baseline = await _active_baseline(project_id, plan_id)
