@@ -48,7 +48,8 @@ it('memory calls name the run, lesson or hypothesis they change', () => {
 it('CSV preview maps the response columns and row arrays to table objects', async () => {
   const source = readFileSync(new URL('../src/components/editor/CsvDatasetPanel.vue', import.meta.url), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)![1]
   const context = { api: { previewCSV: vi.fn().mockResolvedValue({ data: { columns: ['name', 'age'], rows: [['Alice', '3']] } }) },
-    csvDatasetConfig: { filePath: 'fixture.csv' }, csvPreviewColumns: { value: [] }, csvPreviewData: { value: [] },
+    props: { config: { filePath: 'fixture.csv' } }, previewSeq: 0, disposed: false,
+    csvPreviewColumns: { value: [] }, csvPreviewData: { value: [] },
     ElMessage: { error: vi.fn() }, t: (s: string) => s }
   await selected(source, ['previewCSV'], context).previewCSV()
   expect(context.csvPreviewColumns.value).toEqual(['name', 'age'])

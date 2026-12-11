@@ -63,7 +63,7 @@
         </el-tabs>
 
         <ProjectOverview v-if="tab === 'overview'" :project-id="project.id" />
-        <RequirementsPanel v-else-if="tab === 'requirements'" :project-id="project.id" :initial-doc="initialDoc" :initial-draft="initialDraft" />
+        <RequirementsPanel v-else-if="tab === 'requirements'" :project-id="project.id" :initial-doc="activeInitialDoc" :initial-draft="activeInitialDraft" />
         <PlanList v-else-if="tab === 'plans'" :project-id="project.id" @changed="loadProjects" />
         <BaselineList v-else-if="tab === 'baselines'" :project-id="project.id" />
         <ProjectSettingsPanel v-else :project-id="project.id" @updated="loadProjects" @deleted="onDeleted" />
@@ -91,7 +91,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, Expand, Fold, Plus, Search } from '@element-plus/icons-vue'
@@ -125,8 +125,13 @@ const form = ref({ name: '', base_url: '', description: '' })
 // and the requirements drafted from it, shown for review until saved.
 const initialDoc: string = (window.history.state as any)?.requirementsDoc || ''
 const initialDraft = (window.history.state as any)?.requirementsDraft || null
+const initialStateProjectId = route.params.projectId as string | undefined
 const projectId = computed(() => route.params.projectId as string | undefined)
 const project = computed(() => projects.value.find(p => p.id === projectId.value))
+const activeInitialDoc = computed(() => (project.value?.id && project.value.id === initialStateProjectId) ? initialDoc : '')
+const activeInitialDraft = computed(() => (project.value?.id && project.value.id === initialStateProjectId) ? initialDraft : null)
+let disposed = false
+let loadSeq = 0
 const tab = computed(() => (PROJECT_TABS as readonly string[]).includes(route.params.tab as string) ? route.params.tab as string : 'overview')
 const tabs = computed(() => [
   { name: 'overview', label: L('概览', 'Overview') },
@@ -154,13 +159,19 @@ function readLastProject() {
 }
 
 async function loadProjects() {
+  const seq = ++loadSeq
   try {
     const res = await api.getProjects()
+    if (disposed || seq !== loadSeq) return
     projects.value = res.data?.projects || res.data || []
   } catch {
-    projects.value = []
+    if (!disposed && seq === loadSeq) {
+      projects.value = []
+    }
   } finally {
-    loading.value = false
+    if (!disposed && seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -216,7 +227,12 @@ async function onDeleted() {
 
 onMounted(async () => {
   await loadProjects()
-  ensureSelection()
+  if (!disposed) ensureSelection()
+})
+
+onUnmounted(() => {
+  disposed = true
+  loadSeq += 1
 })
 </script>
 

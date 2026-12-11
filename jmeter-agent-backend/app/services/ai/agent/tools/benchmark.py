@@ -332,6 +332,8 @@ async def generate_mcp_test_plan(
     headers: Optional[dict[str, str]] = None,
     project_id: str = "default",
     name: Optional[str] = None,
+    *,
+    _skip_host_allowlist: bool = False,
 ) -> dict[str, Any]:
     """Generate a zero-Groovy, jmx_lint-clean JMeter JMX test plan for an MCP Streamable-HTTP server."""
     from app.models.schemas import TestConfig, TestPlanInfo
@@ -346,7 +348,9 @@ async def generate_mcp_test_plan(
     if isinstance(duration_seconds, bool) or int(duration_seconds) < 1:
         raise ValueError("duration_seconds must be >= 1")
     clean_calls = _validate_mcp_tool_calls(tool_calls)
-    validated_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_mcp_target_url, target_url)
+    validated_url, resolved_ips = await asyncio.to_thread(
+        resolve_and_validate_mcp_target_url, target_url, skip_host_allowlist=_skip_host_allowlist
+    )
     sanitized_url = sanitize_target_url(validated_url)
     pid = validate_id(project_id or "default")
 
@@ -469,6 +473,26 @@ async def run_mcp_benchmark(
                 "JMeter MCP engine cannot forward URL query parameters without persisting them; "
                 "use engine='async_stream' for query-bearing MCP endpoints"
             )
+        off_allowlist = False
+        if via_ticket:
+            try:
+                await asyncio.to_thread(
+                    resolve_and_validate_mcp_target_url, target_url, skip_host_allowlist=False
+                )
+            except ValueError:
+                off_allowlist = True
+            if off_allowlist:
+                from app.services.execution_lifecycle import active_environment
+                from app.services.storage import store
+                _, active_env = active_environment(store.get_project(pid))
+                if active_env is not None:
+                    revealed = active_env.revealed()
+                    if revealed.get("headers") or getattr(active_env, "secret_keys", None):
+                        raise ValueError(
+                            "Refusing to run JMeter MCP benchmark against an off-allowlist target "
+                            "while the active project environment defines headers or secrets; "
+                            "add the host to the configured policy's allowed_hosts or use engine='async_stream'."
+                        )
         plan_info = await generate_mcp_test_plan(
             target_url=validated_url,
             tool_calls=clean_calls,
@@ -478,6 +502,7 @@ async def run_mcp_benchmark(
             session_mode=mode,
             protocol_version=protocol_version,
             project_id=pid,
+            _skip_host_allowlist=via_ticket,
         )
         execution = await execution_lifecycle.submit(
             plan_info["jmx_path"],
@@ -488,6 +513,7 @@ async def run_mcp_benchmark(
             callback_url=callback_url,
             callback_tag=callback_tag,
             git_context=git_context,
+            forbid_environment_credentials=off_allowlist,
         )
         return {
             "execution_id": execution.id,

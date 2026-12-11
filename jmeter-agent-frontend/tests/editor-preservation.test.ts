@@ -31,6 +31,7 @@ function editor(path = 'src/views/TestCaseEditor.vue') {
     treeData: ref(null), endpoints: ref(new Map()), threadGroupNode: ref(null),
     selectedEndpointId: ref(null), selectedEndpoint: ref(null), mainView: ref('edit'), debugTab: ref('params'),
     planId: ref('plan'), loadedPlanId: ref('plan'), planName: ref('Plan'), saving: ref(false), running: ref(false),
+    get props() { return { planId: (this as any).planId.value } },
     threadGroupConfig: Vue.reactive({ numThreads: 1, rampTime: 1, loops: 1, duration: 0, delay: 0, scheduler: false, onSampleError: 'continue' }),
     csvDatasetConfig: { filePath: '', variableNames: '', delimiter: ',', encoding: 'UTF-8', ignoreFirstLine: false, recycle: true },
     api: { saveTestPlanTree: vi.fn().mockResolvedValue({}), executeTest: vi.fn().mockResolvedValue({}) },
@@ -417,6 +418,25 @@ describe('JMX editor save before run', () => {
     if (!saved) e.api.saveTestPlanTree.mockRejectedValue(new Error('save failed'))
     await e.handleRun()
     expect(e.api.executeTest).toHaveBeenCalledTimes(saved ? 1 : 0)
+    expect(e.running.value).toBe(false)
+  })
+
+  it('blocks saving when the loaded tree does not match the current planId', async () => {
+    const e = editor('src/components/editor/JmxTreeEditor.vue'); e.treeData.value = [plan()]
+    e.planId.value = 'plan-b'
+    expect(await e.handleSave()).toBe(false)
+    expect(e.api.saveTestPlanTree).not.toHaveBeenCalled()
+  })
+
+  it('skips executeTest if planId changes while handleSave is pending', async () => {
+    const e = editor('src/components/editor/JmxTreeEditor.vue'); e.treeData.value = [plan()]
+    e.api.saveTestPlanTree.mockImplementation(async () => {
+      e.planId.value = 'plan-b'
+      return {}
+    })
+    await e.handleRun()
+    expect(e.api.saveTestPlanTree).toHaveBeenCalledWith('plan', expect.any(Object))
+    expect(e.api.executeTest).not.toHaveBeenCalled()
     expect(e.running.value).toBe(false)
   })
 })

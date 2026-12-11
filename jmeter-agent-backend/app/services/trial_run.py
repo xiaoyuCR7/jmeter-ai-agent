@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -210,6 +211,15 @@ def _request_headers(headers: str, secrets: list[str]) -> str:
     return _masked(_CREDENTIAL_HEADER.sub(mask, headers.strip()), secrets)
 
 
+def _parse_elapsed_ms(raw: Optional[str]) -> int:
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def read_samples(path: str, secrets: list[str]) -> list[dict]:
     """The top-level samples of an XML result, each with what was sent and the start of its response."""
     root = ET.parse(path).getroot()
@@ -229,7 +239,7 @@ def read_samples(path: str, secrets: list[str]) -> list[dict]:
             'request_headers': _request_headers(sample.findtext('requestHeader') or '', secrets),
             'request': _masked(sent[:REQUEST_CHARS], secrets) + ('…' if len(sent) > REQUEST_CHARS else ''),
             'code': sample.get('rc', ''), 'message': sample.get('rm', ''),
-            'success': sample.get('s') == 'true', 'elapsed_ms': int(sample.get('t') or 0),
+            'success': sample.get('s') == 'true', 'elapsed_ms': _parse_elapsed_ms(sample.get('t')),
             'failures': [_masked(text, secrets) for text in failures if text],
             'content_type': content_type.group(1).strip() if content_type else '',
             'response': _masked(response[:RESPONSE_CHARS], secrets),
@@ -299,17 +309,24 @@ async def run(
             _schedule_trial_cleanup_retry(executor, trial_id)
         jtl = run_dir / 'result.jtl'
         samples = []
+        read_error = None
         if jtl.is_file() and jtl.stat().st_size:
             try:
                 samples = await asyncio.to_thread(read_samples, str(jtl), secrets)
-            except ET.ParseError as error:
-                logger.warning('Trial result of %s could not be read: %s', plan.id, error)
+            except (ET.ParseError, ValueError, OSError) as exc:
+                logger.warning('Trial result of %s could not be read: %s', plan.id, exc)
+                read_error = tr('试跑结果读取失败', 'Trial result could not be read')
+                detail = _masked(str(exc), secrets)
+                if detail:
+                    read_error = f'{read_error}: {detail}'
     finally:
         await asyncio.to_thread(shutil.rmtree, run_dir, True)
 
     failed = sum(1 for sample in samples if not sample['success'])
     error = None
-    if not samples:
+    if read_error:
+        error = read_error
+    elif not samples:
         error = _masked(result.error_message or '', secrets) or tr('计划没有发出任何请求', 'The plan sent no request')
     _last[plan.id] = {'sha256': digest, 'samples': samples, 'outline': outline(content), 'fixes': []}
     return {'status': 'error' if error else 'failed' if failed else 'passed', 'error': error,
@@ -426,10 +443,21 @@ def apply_fix(plan, fix_id: int) -> dict:
     fix = trial['fixes'][fix_id]
     content = with_json_extractor(Path(plan.jmx_path).read_bytes(), fix['sampler'], fix['variable'], fix['expression'],
                                   replace=fix['action'] == 'change')
-    temp = plan.jmx_path + '.tmp'
-    with open(temp, 'wb') as target:
-        target.write(content)
-    os.replace(temp, plan.jmx_path)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='wb',
+            dir=os.path.dirname(os.path.abspath(plan.jmx_path)),
+            prefix='.trial_fix.',
+            suffix='.tmp',
+            delete=False,
+        ) as target:
+            temp = target.name
+            target.write(content)
+        os.replace(temp, plan.jmx_path)
+    finally:
+        if temp and os.path.exists(temp):
+            os.remove(temp)
     _last.pop(plan.id, None)
     return {'applied': True, 'sampler': fix['sampler'], 'variable': fix['variable'], 'expression': fix['expression']}
 

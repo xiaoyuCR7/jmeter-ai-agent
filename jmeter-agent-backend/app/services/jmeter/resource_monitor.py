@@ -99,11 +99,15 @@ class ResourceMonitor:
 
     @property
     def latest(self) -> Optional[ResourceSnapshot]:
-        return self._latest_snapshot
+        with self._lock:
+            return self._latest_snapshot
 
     def get_history(self, last_n: int = 20) -> list[ResourceSnapshot]:
         """Return recent snapshots for trend analysis."""
-        return self._history[-last_n:] if self._history else []
+        if last_n <= 0:
+            return []
+        with self._lock:
+            return self._history[-last_n:] if self._history else []
 
     def get_average(self, last_n: int = 6) -> ResourceSnapshot:
         """Return an averaged snapshot over the last N readings.
@@ -111,7 +115,7 @@ class ResourceMonitor:
         Uses a short window (default 6 = ~30s at 5s interval) to avoid
         averaging away recent spikes.
         """
-        recent = self._history[-last_n:] if self._history else []
+        recent = self.get_history(last_n)
         if not recent:
             return self.snapshot()
         n = len(recent)
@@ -138,10 +142,13 @@ class ResourceMonitor:
             use_average: If True, use a rolling average to avoid reacting
                          to momentary spikes. If False, use latest snapshot.
         """
-        if use_average and len(self._history) >= 3:
+        with self._lock:
+            history_len = len(self._history)
+            latest = self._latest_snapshot
+        if use_average and history_len >= 3:
             snap = self.get_average(6)
-        elif self._latest_snapshot:
-            snap = self._latest_snapshot
+        elif latest:
+            snap = latest
         else:
             snap = self.snapshot()
         return self._is_snapshot_healthy(snap)
@@ -150,6 +157,8 @@ class ResourceMonitor:
         self,
         timeout: float = 300.0,
         check_interval: float = 5.0,
+        cpu_threshold: Optional[float] = None,
+        memory_threshold: Optional[float] = None,
     ) -> bool:
         """Block until resources are within safe thresholds.
 
@@ -158,16 +167,24 @@ class ResourceMonitor:
         Args:
             timeout: Maximum seconds to wait.
             check_interval: Seconds between checks.
+            cpu_threshold: Optional CPU threshold override for this wait.
+            memory_threshold: Optional memory threshold override for this wait.
         """
         if not math.isfinite(timeout) or not math.isfinite(check_interval) or timeout <= 0 or check_interval <= 0:
             raise ValueError('Timeout and check interval must be finite and positive')
+        cpu_limit = self.cpu_threshold if cpu_threshold is None else cpu_threshold
+        mem_limit = self.memory_threshold if memory_threshold is None else memory_threshold
         start = time.monotonic()
         while time.monotonic() - start < timeout:
             snap = await asyncio.to_thread(self.snapshot)
-            self._latest_snapshot = snap
-            if self._is_snapshot_healthy(snap):
+            with self._lock:
+                self._latest_snapshot = snap
+            if snap.cpu_percent <= cpu_limit and snap.memory_percent <= mem_limit:
                 return True
-            await asyncio.sleep(check_interval)
+            remaining = timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(check_interval, remaining))
         return False
 
     def diagnose(self, snapshot: Optional[ResourceSnapshot] = None) -> str:
@@ -223,10 +240,11 @@ class ResourceMonitor:
         while self._monitoring:
             try:
                 snap = await asyncio.to_thread(self.snapshot)
-                self._latest_snapshot = snap
-                self._history.append(snap)
-                if len(self._history) > self._max_history:
-                    self._history = self._history[-self._max_history:]
+                with self._lock:
+                    self._latest_snapshot = snap
+                    self._history.append(snap)
+                    if len(self._history) > self._max_history:
+                        self._history = self._history[-self._max_history:]
 
                 if not self._is_snapshot_healthy(snap) and self._warn_callback:
                     self._warn_callback(snap)

@@ -53,7 +53,7 @@
 </style>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Download, Upload } from '@element-plus/icons-vue'
 import { useI18n } from '@/composables/useI18n'
@@ -70,6 +70,10 @@ const emit = defineEmits<{
 }>()
 
 const fileInput = ref<HTMLInputElement | null>(null)
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+})
 
 const variables = computed({
   get() {
@@ -140,22 +144,31 @@ function handleImport(event: Event) {
   if (!file) return
 
   const reader = new FileReader()
+  reader.onerror = () => {
+    if (!disposed) {
+      ElMessage.error(t('editor.variables.importError'))
+    }
+  }
   reader.onload = (e) => {
-    const content = e.target?.result as string
+    if (disposed) return
+    const content = typeof e.target?.result === 'string' ? e.target.result : ''
     try {
-      const rows = content.split('\n').filter(r => r.trim())
+      const rows = content.split(/\r?\n/).filter(r => r.trim())
       const importList: any[] = []
       
       for (let i = 1; i < rows.length; i++) {
         const line = rows[i]
-        const match = line.match(/^"([^"]*)","([^"]*)","([^"]*)"$/)
+        const match = line.match(/^"((?:[^"]|"")*)","((?:[^"]|"")*)","((?:[^"]|"")*)"$/)
         if (match) {
+          const name = match[1].replace(/""/g, '"')
+          const value = match[2].replace(/""/g, '"')
+          const desc = match[3].replace(/""/g, '"')
           importList.push({
             _elementType: 'Argument',
-            _name: match[1],
-            'Argument.name': match[1],
-            'Argument.value': match[2],
-            'Argument.desc': match[3],
+            _name: name,
+            'Argument.name': name,
+            'Argument.value': value,
+            'Argument.desc': desc,
           })
         }
       }

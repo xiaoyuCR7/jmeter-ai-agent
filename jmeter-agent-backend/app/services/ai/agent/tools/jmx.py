@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import tempfile
 from typing import Optional
 
 from app.core.config import settings
@@ -358,13 +359,20 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
     failures, _issues = await asyncio.to_thread(jmx_lint.check, content.decode("utf-8"))
     if failures:
         return {"error": "The plan was not changed: " + jmx_lint.describe(failures), "issues": failures}
-    temp_path = f"{jmx_path}.{os.getpid()}.tmp"
+    temp_path = None
     try:
-        with open(temp_path, "wb") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=os.path.dirname(os.path.abspath(jmx_path)),
+            prefix=".jmx_",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp_path = f.name
             f.write(content)
         os.replace(temp_path, jmx_path)
     finally:
-        if os.path.exists(temp_path):
+        if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
     return {"jmx_path": jmx_path, "updated": True, "sampler": sampler, "variable": variable, "json_path": json_path,
             "replaced": {"kind": replaced["kind"], "expression": replaced["expression"]} if replaced else None}
@@ -523,13 +531,21 @@ async def update_jmx(
         failures, _issues = await asyncio.to_thread(jmx_lint.check, new_xml)
         if failures:
             return {"error": "The plan was not changed: " + jmx_lint.describe(failures), "issues": failures}
-        temp_path = f"{jmx_path}.{os.getpid()}.tmp"
+        temp_path = None
         try:
-            with open(temp_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=os.path.dirname(os.path.abspath(jmx_path)),
+                prefix=".jmx_",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = f.name
                 f.write(new_xml)
             os.replace(temp_path, jmx_path)  # A failed write leaves the old plan whole.
         finally:
-            if os.path.exists(temp_path):
+            if temp_path and os.path.exists(temp_path):
                 os.remove(temp_path)
         await _record_load(jmx_path, applied)
 

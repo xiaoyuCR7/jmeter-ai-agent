@@ -42,7 +42,10 @@ def _origin(base_url: str) -> Optional[dict]:
     if not parts.hostname:
         return None
     scheme = parts.scheme or 'https'
-    port = str(parts.port or '')
+    try:
+        port = str(parts.port or '')
+    except ValueError:
+        return None
     return {'protocol': scheme, 'domain': parts.hostname.lower(),
             'port': '' if port == _DEFAULT_PORTS.get(scheme) else port, 'path': parts.path.rstrip('/')}
 
@@ -224,7 +227,13 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
     """The run's copy of the plan under ``environment`` (with real secret values), and what changed."""
     secret = set(environment.get('secret_keys') or [])
     headers, variables = environment.get('headers') or {}, environment.get('variables') or {}
-    target = _origin(environment.get('base_url') or '')
+    raw_base_url = environment.get('base_url') or ''
+    stripped_base_url = raw_base_url.strip()
+    target = _origin(stripped_base_url)
+    if raw_base_url and target is None:
+        raise ValueError(tr(
+            f'环境地址「{raw_base_url}」不合法，已中止应用环境配置',
+            f'Environment base_url "{raw_base_url}" is invalid; aborting environment application'))
     applied = {'base_url': environment.get('base_url') or '', 'hosts_replaced': [], 'note': None,
                'headers': sorted(headers), 'variables': sorted(variables), 'plan_headers_overridden': 0}
     if target is None and not headers and not variables and MARK.encode() not in content:
@@ -240,7 +249,16 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
         return content, applied
     _remove_marked(tree)
     if target is not None:
-        known = [origin for origin in map(_origin, [environment.get('base_url') or '', *other_base_urls]) if origin]
+        known = [target]
+        for other_url in other_base_urls:
+            if not other_url:
+                continue
+            other_origin = _origin(other_url.strip())
+            if other_origin is None:
+                raise ValueError(tr(
+                    f'其他环境地址「{other_url}」不合法，已中止应用环境配置',
+                    f'Alternate environment base_url "{other_url}" is invalid; aborting environment application'))
+            known.append(other_origin)
         applied['hosts_replaced'], applied['note'] = _retarget_hosts(root, target, known)
         if applied['hosts_replaced']:
             _sync_pinned_dns_for_retargeted_plan(
@@ -273,7 +291,10 @@ def scrub(path) -> bool:
         return False
     if SECRET_MARK.encode() not in content:
         return False
-    root = ET.fromstring(content)
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise ValueError(f'Failed to scrub secrets from malformed JMX snapshot: {exc}') from exc
     for element in root.iter():
         if (element.get('testname') or '').startswith(SECRET_MARK):
             for prop in element.iter('stringProp'):

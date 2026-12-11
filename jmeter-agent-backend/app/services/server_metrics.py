@@ -416,25 +416,36 @@ def _timeline_buckets(summary: DetailedTestSummary) -> tuple[dict[int, tuple[flo
 
 
 def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
-    test_start, test_end = raw['test_start'], raw['test_end']
+    if not isinstance(raw, dict):
+        return {'status': 'no_data', 'metrics': [], 'findings': [], 'chart': []}
+    test_start, test_end = raw.get('test_start'), raw.get('test_end')
+    if test_start is None or test_end is None:
+        return {'status': 'no_data', 'collected_at': raw.get('collected_at'), 'prometheus_url': raw.get('prometheus_url'),
+                'step': raw.get('step'), 'metrics': [], 'findings': [], 'chart': []}
     buckets, width = _timeline_buckets(summary)
     rows, findings, chart = [], [], []
-    for metric in raw.get('metrics', []):
+    for metric in raw.get('metrics') or []:
+        if not isinstance(metric, dict):
+            continue
+        metric_name = metric.get('name') or 'metric'
         if metric.get('error'):
-            rows.append({'name': metric['name'], 'unit': metric.get('unit', ''), 'error': metric['error']})
+            rows.append({'name': metric_name, 'unit': metric.get('unit', ''), 'error': metric['error']})
             continue
-        if not any(test_start <= t <= test_end for series in metric.get('series', []) for t, _ in series['points']):
+        series_list = [s for s in (metric.get('series') or []) if isinstance(s, dict)]
+        if not any(test_start <= t <= test_end for series in series_list for t, _ in (series.get('points') or [])):
             # The query ran but matched nothing in the window: wrong labels, exporter missing, or past retention.
-            rows.append({'name': metric['name'], 'unit': metric.get('unit', ''), 'no_data': True})
+            rows.append({'name': metric_name, 'unit': metric.get('unit', ''), 'no_data': True})
             continue
-        for series in metric.get('series', []):
-            inside = [(t, v) for t, v in series['points'] if test_start <= t <= test_end]
+        for series in series_list:
+            points = series.get('points') or []
+            labels = series.get('labels', '')
+            inside = [(t, v) for t, v in points if test_start <= t <= test_end]
             if not inside:
                 continue
             values = [v for _, v in inside]
             peak_t, peak_v = max(inside, key=lambda point: point[1])
             row = {
-                'name': metric['name'], 'unit': metric.get('unit', ''), 'series': series['labels'],
+                'name': metric_name, 'unit': metric.get('unit', ''), 'series': labels,
                 'avg': round(sum(values) / len(values), 2), 'max': round(peak_v, 2),
                 'p95': round(_percentile(values, 0.95), 2), 'peak_at_s': int(peak_t - test_start),
                 'saturation': metric.get('saturation'), 'above_saturation_pct': None, 'corr_response_time': None,
@@ -454,9 +465,9 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
             row['corr_strong'] = (row['corr_response_time'] is not None and len(common) >= MIN_CORRELATION_POINTS
                                   and row['corr_response_time'] >= STRONG_CORRELATION)
             rows.append(row)
-            chart.append({'name': metric['name'], 'unit': metric.get('unit', ''), 'series': series['labels'],
-                          'points': [[round(t - test_start), round(v, 3)] for t, v in series['points']]})
-            label = f"{metric['name']}[{series['labels']}]"
+            chart.append({'name': metric_name, 'unit': metric.get('unit', ''), 'series': labels,
+                          'points': [[round(t - test_start), round(v, 3)] for t, v in points]})
+            label = f"{metric_name}[{labels}]"
             if row['above_saturation_pct']:
                 findings.append(f"{label} 有 {row['above_saturation_pct']}% 的时间达到饱和阈值 "
                                 f"{metric['saturation']}{row['unit']}（峰值 {row['max']}{row['unit']}，第 {row['peak_at_s']}s）")

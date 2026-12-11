@@ -213,7 +213,7 @@ class AnalysisAgent(BaseAgent):
             )
         except Exception as e:
             logger.exception("Failed to build fact sheet")
-            return {"success": False, "error": f"Fact computation failed: {e}"}
+            return {"success": False, "error": f"Fact computation failed ({type(e).__name__})"}
 
         # Step 2: Retrieve historical context
         from app.services.ai.memory.provenance import load_execution_scope
@@ -397,4 +397,3 @@ class AnalysisAgent(BaseAgent):
             from app.services.evidence import format_for_prompt
             parts.append("\n" + format_for_prompt(evidence))
         return "\n".join(parts)
-

@@ -163,7 +163,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Delete, Document, DocumentChecked, Plus, VideoPlay, SwitchButton } from '@element-plus/icons-vue'
@@ -198,9 +198,13 @@ const LISTENER_LABELS: Record<string, string> = {
 
 const props = defineProps<{ planId: string }>()
 const router = useRouter()
-const planId = props.planId
+let disposed = false
+let loadSeq = 0
+let addChildSeq = 0
+let componentsLoaded = false
 
 const treeData = ref<any[]>([])
+const loadedPlanId = ref<string | null>(null)
 const selectedNode = ref<any>(null)
 const treeRef = ref<any>(null)
 const saving = ref(false)
@@ -346,11 +350,18 @@ function handleNodeClick(data: any) {
 
 function handleAddChild() {
   if (!selectedNode.value) return
+  const targetNodeId = selectedNode.value.id
+  const seq = ++addChildSeq
   api.getComponentChildren(selectedNode.value.testclass).then((res: any) => {
+    if (disposed || seq !== addChildSeq || selectedNode.value?.id !== targetNodeId) return
     allowedChildren.value = res.data || []
     selectedAddComponent.value = allowedChildren.value[0]?.testclass || ''
     addComponentName.value = ''
     addDialogVisible.value = true
+  }).catch((e: any) => {
+    if (!disposed && seq === addChildSeq) {
+      ElMessage.error(e.response?.data?.detail || e.message)
+    }
   })
 }
 
@@ -386,11 +397,15 @@ function handleCopy() {
 
 function handleDelete() {
   if (!selectedNode.value) return
+  const targetId = selectedNode.value.id
   ElMessageBox.confirm(t('jmxEditor.confirmDelete'), t('jmxEditor.deletePrompt'), { type: 'warning' }).then(() => {
-    removeNodeById(treeData.value, selectedNode.value.id)
-    selectedNode.value = null
+    if (disposed) return
+    removeNodeById(treeData.value, targetId)
+    if (selectedNode.value?.id === targetId) {
+      selectedNode.value = null
+    }
     ElMessage.success(t('jmxEditor.deleted'))
-  })
+  }).catch(() => {})
 }
 
 function handleToggleEnable() {
@@ -426,10 +441,14 @@ function applyRawProperties() {
 }
 
 async function handleSave() {
+  const targetPlanId = props.planId
+  if (!treeData.value[0] || !targetPlanId || loadedPlanId.value !== targetPlanId) return false
   saving.value = true
   try {
-    await api.saveTestPlanTree(planId, { tree: treeData.value[0] })
-    savedSnapshot = JSON.stringify(treeData.value[0])
+    await api.saveTestPlanTree(targetPlanId, { tree: treeData.value[0] })
+    if (!disposed && loadedPlanId.value === targetPlanId) {
+      savedSnapshot = JSON.stringify(treeData.value[0])
+    }
     ElMessage.success(t('jmxEditor.saveSuccess'))
     return true
   } catch (e: any) {
@@ -441,10 +460,14 @@ async function handleSave() {
 }
 
 async function handleRun() {
+  const targetPlanId = props.planId
+  if (!targetPlanId || loadedPlanId.value !== targetPlanId) return
   running.value = true
   try {
     if (!await handleSave()) return
-    await api.executeTest(planId)
+    if (disposed || props.planId !== targetPlanId) return
+    await api.executeTest(targetPlanId)
+    if (disposed) return
     ElMessage.success(t('jmxEditor.runStarted'))
     router.push('/executions')
   } catch (e: any) {
@@ -455,18 +478,23 @@ async function handleRun() {
 }
 
 async function handleViewSource() {
+  const seq = loadSeq
+  const targetPlanId = props.planId
   try {
-    const res = await api.getJmxContent(planId)
+    const res = await api.getJmxContent(targetPlanId)
+    if (disposed || seq !== loadSeq || props.planId !== targetPlanId) return
     jmxSource.value = res.data?.content || ''
     sourceDialogVisible.value = true
   } catch (e: any) {
-    ElMessage.error(t('jmxEditor.loadFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && seq === loadSeq && props.planId === targetPlanId) {
+      ElMessage.error(t('jmxEditor.loadFailed', { msg: e.response?.data?.detail || e.message }))
+    }
   }
 }
 
 // Lets the parent editor skip a save (and its JMX rewrite) when nothing changed.
 let savedSnapshot = ''
-const isDirty = () => JSON.stringify(treeData.value[0]) !== savedSnapshot
+const isDirty = () => loadedPlanId.value === props.planId && treeData.value.length > 0 && JSON.stringify(treeData.value[0]) !== savedSnapshot
 
 defineExpose({ handleSave, isDirty })
 
@@ -474,22 +502,54 @@ function generateId() {
   return Math.random().toString(36).substring(2, 10)
 }
 
-onMounted(async () => {
+async function loadPlan(targetPlanId: string) {
+  const seq = ++loadSeq
+  loadedPlanId.value = null
+  selectedNode.value = null
   try {
-    const compRes = await api.getComponents()
-    for (const c of compRes.data || []) {
-      componentMetaMap.value[c.testclass] = c
+    if (!componentsLoaded) {
+      const compRes = await api.getComponents()
+      if (disposed || seq !== loadSeq) return
+      for (const c of compRes.data || []) {
+        componentMetaMap.value[c.testclass] = c
+      }
+      componentsLoaded = true
     }
 
-    const parseRes = await api.parseTestPlan(planId)
+    const parseRes = await api.parseTestPlan(targetPlanId)
+    if (disposed || seq !== loadSeq) return
+    selectedNode.value = null
     const tree = parseRes.data
     if (tree) {
       treeData.value = [tree]
+      loadedPlanId.value = targetPlanId
       savedSnapshot = JSON.stringify(tree)
+    } else {
+      treeData.value = []
+      loadedPlanId.value = null
+      savedSnapshot = ''
     }
   } catch (e: any) {
-    ElMessage.error(t('jmxEditor.loadError', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && seq === loadSeq) {
+      ElMessage.error(t('jmxEditor.loadError', { msg: e.response?.data?.detail || e.message }))
+    }
   }
+}
+
+watch(() => props.planId, (nextId, prevId) => {
+  if (nextId && nextId !== prevId) {
+    loadPlan(nextId)
+  }
+})
+
+onMounted(() => {
+  loadPlan(props.planId)
+})
+
+onUnmounted(() => {
+  disposed = true
+  loadSeq += 1
+  addChildSeq += 1
 })
 </script>
 
