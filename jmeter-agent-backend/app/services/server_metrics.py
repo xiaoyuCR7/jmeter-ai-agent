@@ -6,18 +6,30 @@ saved by the user); requests and AI tool arguments can never
 point the server at another URL. Raw query results are cached next to the JTL
 so later analyses see the same evidence even after Prometheus retention ends.
 """
+import asyncio
+import ipaddress
 import json
 import logging
 import math
 import os
-from datetime import datetime, timedelta
+import socket
+import tempfile
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.models.schemas import DetailedTestSummary
+from app.services.http_safety import (
+    _build_pinned_transport,
+    _ip_is_blocked,
+    env_proxy_enabled,
+    resolve_validated_env_proxy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +56,16 @@ class MonitoringConfig(BaseModel):
     @field_validator('prometheus_url')
     @classmethod
     def _http_url(cls, value):
-        parts = urlsplit(value.strip())
+        cleaned = value.strip()
+        try:
+            parts = urlsplit(cleaned)
+            _ = parts.port
+        except ValueError as error:
+            raise ValueError('prometheus_url must be a valid http(s) URL without credentials') from error
         if parts.scheme not in ('http', 'https') or not parts.netloc or parts.username or parts.password:
             raise ValueError('prometheus_url must be an http(s) URL without credentials')
-        return value.strip().rstrip('/')
+        _validate_prometheus_url(cleaned)
+        return cleaned.rstrip('/')
 
 
 PRESETS: dict[str, list[MetricQuery]] = {
@@ -90,6 +108,14 @@ async def get_config(project_id: str) -> Optional[MonitoringConfig]:
         return MonitoringConfig.model_validate(row.data) if row else None
 
 
+async def _get_raw_config_dict(project_id: str) -> Optional[dict]:
+    from app.models.db import MonitoringConfigModel
+    from app.services.db_store import db_store
+    async with await db_store._session() as session:
+        row = await session.get(MonitoringConfigModel, project_id)
+        return dict(row.data) if row and isinstance(row.data, dict) else None
+
+
 async def save_config(project_id: str, config: MonitoringConfig) -> MonitoringConfig:
     from app.models.db import MonitoringConfigModel
     from app.services.db_store import db_store
@@ -115,13 +141,104 @@ async def delete_config(project_id: str) -> bool:
         return True
 
 
+def _validate_prometheus_url(url: str) -> httpx.URL:
+    cleaned = (url or '').strip()
+    try:
+        parsed = httpx.URL(cleaned)
+    except Exception as error:
+        raise ValueError('prometheus_url must be a valid http(s) URL without credentials') from error
+    if parsed.scheme not in ('http', 'https') or not parsed.host or parsed.userinfo:
+        raise ValueError('prometheus_url must be an http(s) URL without credentials')
+    host = parsed.host.strip().lower().rstrip('.')
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and _ip_is_blocked(literal_ip, allow_private=True):
+        raise ValueError('prometheus_url targets a blocked cloud metadata IP address')
+    return parsed
+
+
+def _ascii_host(parsed: httpx.URL) -> str:
+    raw = (parsed.raw_host or b'').decode('ascii', errors='strict').strip().lower()
+    return raw or parsed.host.strip().lower()
+
+
+def _resolve_prometheus_ips(parsed: httpx.URL, *, allow_proxy_resolution: bool = False) -> tuple[str, ...]:
+    host = _ascii_host(parsed)
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    try:
+        addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        if allow_proxy_resolution and resolve_validated_env_proxy(str(parsed)) is not None:
+            return ()
+        raise ValueError('Prometheus host could not be resolved') from error
+    if not addrinfos:
+        if allow_proxy_resolution and resolve_validated_env_proxy(str(parsed)) is not None:
+            return ()
+        raise ValueError('Prometheus host resolved to no addresses')
+    pinned: list[str] = []
+    seen: set[str] = set()
+    for _fam, _st, _proto, _canon, sockaddr in addrinfos:
+        ip_str = sockaddr[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError as error:
+            raise ValueError('Prometheus host resolved to an invalid IP address') from error
+        if _ip_is_blocked(ip_obj, allow_private=True):
+            raise ValueError('Prometheus host resolved to a blocked cloud metadata IP address')
+        if ip_str not in seen:
+            seen.add(ip_str)
+            pinned.append(ip_str)
+    return tuple(pinned)
+
+
+async def _build_prometheus_transport(prometheus_url: str):
+    parsed = _validate_prometheus_url(prometheus_url)
+    proxy = await asyncio.to_thread(resolve_validated_env_proxy, str(parsed))
+    pinned_ips = await asyncio.to_thread(
+        _resolve_prometheus_ips,
+        parsed,
+        allow_proxy_resolution=proxy is not None,
+    )
+    return _build_pinned_transport(
+        _ascii_host(parsed),
+        pinned_ips,
+        fail_closed=True,
+        proxy=proxy,
+    )
+
+
+def _normalize_dt(value: datetime) -> datetime:
+    """Convert aware or local-naive datetimes to timezone-aware UTC without shifting the instant."""
+    return value.astimezone(timezone.utc)
+
+
 # ── Collection ───────────────────────────────────────────────
+
+def _has_ambient_proxy_env() -> bool:
+    return any(
+        bool(os.environ.get(name, '').strip())
+        for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
+    )
+
 
 def _describe(error: Exception) -> str:
     """One readable line; httpx status errors otherwise append a documentation link."""
     if isinstance(error, httpx.HTTPStatusError):
         return f'HTTP {error.response.status_code} {error.response.reason_phrase} from {error.request.url}'[:300]
-    return f'{type(error).__name__}: {error}'[:300]
+    text = f'{type(error).__name__}: {error}'
+    if (
+        not env_proxy_enabled()
+        and _has_ambient_proxy_env()
+        and (
+            isinstance(error, (httpx.ConnectError, httpx.TimeoutException, OSError))
+            or 'could not be resolved' in text
+            or 'resolved to no addresses' in text
+        )
+    ):
+        text += ' (ambient HTTP(S) proxy is disabled by default; set BENCH_USE_ENV_PROXY=1 to opt in)'
+    return text[:300]
 
 
 def _series_label(labels: dict) -> str:
@@ -157,8 +274,21 @@ async def collect(config: MonitoringConfig, start: datetime, end: datetime, *, t
     window_end = (end + timedelta(seconds=60)).timestamp()
     step = config.step_seconds or max(5, math.ceil((window_end - window_start) / MAX_POINTS))
     metrics = []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), transport=transport,
-                                 follow_redirects=False) as client:
+    try:
+        _validate_prometheus_url(config.prometheus_url)
+        effective_transport = transport if transport is not None else await _build_prometheus_transport(config.prometheus_url)
+    except Exception as error:
+        reason = _describe(error)
+        for query in config.queries:
+            entry = query.model_dump()
+            entry['series'] = []
+            entry['error'] = reason
+            metrics.append(entry)
+        return {'collected_at': datetime.now().isoformat(timespec='seconds'), 'prometheus_url': config.prometheus_url,
+                'test_start': start.timestamp(), 'test_end': end.timestamp(), 'step': step, 'metrics': metrics}
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), transport=effective_transport,
+                                 follow_redirects=False, trust_env=False) as client:
         for query in config.queries:
             entry = query.model_dump()
             try:
@@ -175,7 +305,10 @@ async def collect(config: MonitoringConfig, start: datetime, end: datetime, *, t
 async def probe(prometheus_url: str, *, transport=None) -> dict:
     """Check that the URL answers like Prometheus, separately from whether each query matches anything."""
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=transport, follow_redirects=False) as client:
+        _validate_prometheus_url(prometheus_url)
+        effective_transport = transport if transport is not None else await _build_prometheus_transport(prometheus_url)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=effective_transport,
+                                     follow_redirects=False, trust_env=False) as client:
             response = await client.get(f'{prometheus_url}/api/v1/status/buildinfo')
             response.raise_for_status()
             body = response.json()
@@ -206,6 +339,21 @@ def load_cached(report_dir: Optional[str]) -> Optional[dict]:
         return None
 
 
+_CACHE_LOCKS_GUARD = threading.Lock()
+_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_CACHE_REPLACE_RETRIES = 6
+
+
+def _cache_lock_for(path: str) -> threading.Lock:
+    key = os.path.realpath(path)
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CACHE_LOCKS[key] = lock
+        return lock
+
+
 def store_cache(report_dir: Optional[str], raw: dict) -> None:
     if not report_dir or not os.path.isdir(report_dir):
         return
@@ -213,9 +361,25 @@ def store_cache(report_dir: Optional[str], raw: dict) -> None:
     if any(metric.get('error') for metric in raw.get('metrics', [])):
         return
     path = os.path.join(report_dir, CACHE_FILE)
-    with open(path + '.tmp', 'w', encoding='utf-8') as stream:
-        json.dump(raw, stream, ensure_ascii=False)
-    os.replace(path + '.tmp', path)
+    with _cache_lock_for(path):
+        fd, tmp_path = tempfile.mkstemp(dir=report_dir, prefix=f'.{CACHE_FILE}.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(raw, stream, ensure_ascii=False)
+            for attempt in range(_CACHE_REPLACE_RETRIES):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:
+                    if attempt == _CACHE_REPLACE_RETRIES - 1:
+                        raise
+                    time.sleep(0.01 * (2 ** attempt))
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
 
 # ── Analysis ─────────────────────────────────────────────────
@@ -302,27 +466,71 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
             'step': raw.get('step'), 'metrics': rows, 'findings': findings, 'chart': chart}
 
 
-async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
+async def evidence_for(execution, summary: DetailedTestSummary, *, force_refresh: bool = False) -> dict:
     get = execution.get if isinstance(execution, dict) else lambda key, default=None: getattr(execution, key, default)
-    config = await get_config(get('project_id') or 'default')
-    if config is None or not config.queries:
-        return {'status': 'not_configured'}
-    environment_url = run_environment(get('report_dir')).get('prometheus_url')
-    if environment_url:
-        # The queries are the project's; the environment the run used says which Prometheus watches it.
-        config = config.model_copy(update={'prometheus_url': environment_url})
-    start, end = get('start_time'), get('end_time')
-    if isinstance(start, str):
-        start = datetime.fromisoformat(start)
-    if isinstance(end, str):
-        end = datetime.fromisoformat(end)
-    if not start or not end or end <= start:
-        return {'status': 'error', 'error': 'Execution has no usable start/end time'}
-    raw = load_cached(get('report_dir'))
-    if raw is None or raw.get('prometheus_url') != config.prometheus_url:
-        raw = await collect(config, start, end)
+    project_id = get('project_id') or 'default'
+    report_dir = get('report_dir')
+    raw_project_url = ''
+    queries: list[MetricQuery] = []
+    step_seconds: Optional[int] = None
+    try:
+        config = await get_config(project_id)
+    except ValidationError:
+        # Stored project URL may now fail current URL checks; still allow offline cached
+        # snapshots or a valid run-specific environment override to work.
+        raw_cfg = await _get_raw_config_dict(project_id)
+        if not raw_cfg:
+            return {'status': 'not_configured'}
+        raw_project_url = str(raw_cfg.get('prometheus_url') or '').strip().rstrip('/')
         try:
-            store_cache(get('report_dir'), raw)
+            queries = [MetricQuery.model_validate(q) for q in (raw_cfg.get('queries') or [])]
+        except ValidationError:
+            queries = []
+        raw_step = raw_cfg.get('step_seconds')
+        step_seconds = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+    else:
+        if config is None or not config.queries:
+            return {'status': 'not_configured'}
+        raw_project_url = config.prometheus_url
+        queries = list(config.queries)
+        step_seconds = config.step_seconds
+
+    if not queries:
+        return {'status': 'not_configured'}
+
+    environment_url = run_environment(report_dir).get('prometheus_url')
+    target_url = str(environment_url).strip().rstrip('/') if environment_url else raw_project_url
+
+    start, end = get('start_time'), get('end_time')
+    try:
+        if isinstance(start, str):
+            start = datetime.fromisoformat(start)
+        if isinstance(end, str):
+            end = datetime.fromisoformat(end)
+    except ValueError:
+        return {'status': 'error', 'error': 'Execution has no usable start/end time'}
+    if not start or not end:
+        return {'status': 'error', 'error': 'Execution has no usable start/end time'}
+    if (start.tzinfo is None) != (end.tzinfo is None):
+        start, end = _normalize_dt(start), _normalize_dt(end)
+    if end <= start:
+        return {'status': 'error', 'error': 'Execution has no usable start/end time'}
+
+    raw = None if force_refresh else load_cached(report_dir)
+    cached_url = str(raw.get('prometheus_url') or '').strip().rstrip('/') if isinstance(raw, dict) else None
+    if raw is None or cached_url != target_url:
+        try:
+            validated_url = MonitoringConfig._http_url(target_url)
+        except ValueError as error:
+            return {'status': 'error', 'error': str(error)}
+        effective_config = MonitoringConfig.model_construct(
+            prometheus_url=validated_url,
+            queries=queries,
+            step_seconds=step_seconds,
+        )
+        raw = await collect(effective_config, start, end)
+        try:
+            store_cache(report_dir, raw)
         except OSError as error:
             logger.warning('Could not cache server metrics: %s', error)
     result = analyze(raw, summary)

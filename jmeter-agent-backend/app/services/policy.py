@@ -151,13 +151,22 @@ def _extract_hosts(arguments: dict[str, Any], details: dict[str, Any] | None) ->
     return list(dict.fromkeys(hosts)), unresolved
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Return True for non-bool ints (any magnitude) and finite floats without float-overflowing huge ints."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def _extract_int(arguments: dict[str, Any], keys: tuple[str, ...]) -> int | None:
     values: list[int] = []
     for key in keys:
         val = arguments.get(key)
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, (int, float)) and val >= 0:
+        if _is_finite_number(val) and val >= 0:
             values.append(int(val))
     return max(values) if values else None
 
@@ -388,9 +397,11 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
     enabled_groups = 0
 
     for group in _iter_enabled_elements(root):
-        if _local_tag(group.tag) != "ThreadGroup":
+        tag = _local_tag(group.tag)
+        if tag not in _STANDARD_THREAD_GROUPS:
             continue
-        enabled_groups += 1
+        if tag == "ThreadGroup":
+            enabled_groups += 1
         threads_text = _prop_text(group, "ThreadGroup.num_threads")
         if threads_text.isdigit():
             total_threads += int(threads_text)
@@ -602,12 +613,12 @@ def _inspect_plan_context(
                 else:
                     ctx.has_unresolved_host = True
                 raw_conc = spec.get("concurrency")
-                if isinstance(raw_conc, bool) or not isinstance(raw_conc, (int, float)) or raw_conc <= 0:
+                if not _is_finite_number(raw_conc) or raw_conc <= 0:
                     ctx.has_unresolved_threads = True
                 else:
                     ctx.threads = max(ctx.threads or 0, int(raw_conc))
                 raw_dur = spec.get("duration_seconds")
-                if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
+                if not _is_finite_number(raw_dur) or raw_dur <= 0:
                     ctx.has_unbounded_duration = True
                 else:
                     ctx.duration_seconds = max(ctx.duration_seconds or 0, int(raw_dur))
@@ -684,10 +695,14 @@ def _inspect_plan_context(
             except Exception:
                 pass
 
-            if tool_name == "update_jmx" and isinstance(arguments.get("concurrent_users"), (int, float)):
-                req_users = int(arguments["concurrent_users"])
-                if req_users >= 0:
-                    ctx.threads = max(ctx.threads or 0, req_users * max(1, enabled_groups))
+            raw_cu = arguments.get("concurrent_users")
+            if tool_name == "update_jmx" and not isinstance(raw_cu, bool) and isinstance(raw_cu, (int, float)):
+                if not _is_finite_number(raw_cu):
+                    ctx.has_unresolved_threads = True
+                else:
+                    req_users = int(raw_cu)
+                    if req_users >= 0:
+                        ctx.threads = max(ctx.threads or 0, req_users * max(1, enabled_groups))
 
             jmx_duration = load_variants.planned_seconds(effective_content)
             if jmx_duration is not None:
@@ -705,12 +720,12 @@ def _inspect_plan_context(
     # (fail-closed so huge iterations cannot bypass max_duration_seconds).
     if tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
         raw_dur = arguments.get("duration_seconds")
-        if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
+        if not _is_finite_number(raw_dur) or raw_dur <= 0:
             ctx.has_unbounded_duration = True
         else:
             ctx.duration_seconds = int(raw_dur)
         raw_conc = arguments.get("concurrency", 2)
-        if isinstance(raw_conc, bool) or not isinstance(raw_conc, (int, float)) or raw_conc <= 0:
+        if not _is_finite_number(raw_conc) or raw_conc <= 0:
             ctx.has_unresolved_threads = True
         else:
             ctx.threads = int(raw_conc)
@@ -745,15 +760,25 @@ def _inspect_plan_context(
         raw_factor = arguments.get("factor")
         raw_step_threads = arguments.get("step_threads")
         if raw_factor is not None or raw_step_threads is None:
-            factor_val = float(raw_factor) if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool) else 1.5
-            try:
-                from app.services.experiments import capacity_steps
-                num_steps = len(capacity_steps(start_t, max_t, factor_val))
-            except ValueError:
+            if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool):
+                try:
+                    factor_val = float(raw_factor)
+                except OverflowError:
+                    factor_val = math.inf
+            else:
+                factor_val = 1.5
+            if not math.isfinite(factor_val):
                 ctx.has_unbounded_duration = True
                 num_steps = 0
+            else:
+                try:
+                    from app.services.experiments import capacity_steps
+                    num_steps = len(capacity_steps(start_t, max_t, factor_val))
+                except ValueError:
+                    ctx.has_unbounded_duration = True
+                    num_steps = 0
         else:
-            step_t = int(raw_step_threads) if isinstance(raw_step_threads, (int, float)) and not isinstance(raw_step_threads, bool) else 0
+            step_t = int(raw_step_threads) if _is_finite_number(raw_step_threads) else 0
             if step_t <= 0:
                 ctx.has_unbounded_duration = True
                 num_steps = 0
@@ -942,6 +967,20 @@ class PolicyEvaluator:
                 matched_rule="deny_window",
             )
 
+        # 2c. Distributed engine count cap (hard deny must precede require_approval rules)
+        if ctx.distributed_engine_count > 0:
+            from app.core.config import settings as _settings
+            max_engines = int(getattr(_settings, 'JMETER_DISTRIBUTED_MAX_ENGINES', 4) or 4)
+            if ctx.distributed_engine_count > max_engines:
+                return PolicyDecision(
+                    action='deny',
+                    reason=(
+                        f'Requested distributed engines ({ctx.distributed_engine_count}) exceeds '
+                        f'JMETER_DISTRIBUTED_MAX_ENGINES ({max_engines})'
+                    ),
+                    matched_rule='distributed_engines_exceed_limit',
+                )
+
         # 3. Active environment marked production always requires explicit approval
         if ctx.is_production_env:
             return PolicyDecision(
@@ -973,20 +1012,6 @@ class PolicyEvaluator:
                 reason=f"Tool '{tool_name}' is not in auto_approve_tools",
                 matched_rule="tool_not_auto_approved",
             )
-
-        # 5b. Distributed engine count cap
-        if ctx.distributed_engine_count > 0:
-            from app.core.config import settings as _settings
-            max_engines = int(getattr(_settings, 'JMETER_DISTRIBUTED_MAX_ENGINES', 4) or 4)
-            if ctx.distributed_engine_count > max_engines:
-                return PolicyDecision(
-                    action='deny',
-                    reason=(
-                        f'Requested distributed engines ({ctx.distributed_engine_count}) exceeds '
-                        f'JMETER_DISTRIBUTED_MAX_ENGINES ({max_engines})'
-                    ),
-                    matched_rule='distributed_engines_exceed_limit',
-                )
 
         # 5c. Fail-closed on unknown/plugin ThreadGroups and non-HTTP samplers
         if ctx.has_unknown_thread_group:
