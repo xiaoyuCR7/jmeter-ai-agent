@@ -112,7 +112,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { api, type PerformanceRequirements, type RequirementItem } from '@/api'
@@ -152,11 +152,16 @@ function normalize(data: PerformanceRequirements | null): PerformanceRequirement
   return { ...base, ...data, load_profile: { ...base.load_profile, ...(data.load_profile || {}) } }
 }
 
+let disposed = false
+let loadSeq = 0
+onUnmounted(() => { disposed = true; loadSeq++ })
+
 async function load() {
   const id = props.projectId
+  const seq = ++loadSeq
   try {
     const res = await api.getRequirements(id)
-    if (id !== props.projectId) return
+    if (disposed || seq !== loadSeq || id !== props.projectId) return
     draft.value = normalize(res.data)
     hasSaved.value = !!res.data
     savedJson.value = JSON.stringify(draft.value)
@@ -167,6 +172,7 @@ async function load() {
     }
     draftOffered = true
   } catch {
+    if (disposed || seq !== loadSeq || id !== props.projectId) return
     ElMessage.error(L('读取性能需求失败', 'Failed to load requirements'))
   }
 }
@@ -174,6 +180,7 @@ async function load() {
 async function loadModels() {
   try {
     const res = await api.getModels()
+    if (disposed) return
     models.value = (res.data || []).filter((m: any) => m.enabled !== false)
     if (!model.value && models.value.length) model.value = models.value[0].id
   } catch { /* the extract button stays disabled */ }
@@ -194,7 +201,9 @@ async function onFile(event: Event) {
   if (file.size > 2 * 1024 * 1024) {
     ElMessage.error(L('文件超过 2MB，请只粘贴性能相关段落', 'File exceeds 2 MB; paste only the performance section'))
   } else {
-    docText.value = await file.text()
+    const text = await file.text()
+    if (disposed) return
+    docText.value = text
     sourceName.value = file.name
   }
   input.value = ''
@@ -207,16 +216,18 @@ async function extract() {
         L('替换草稿', 'Replace draft'), { type: 'warning' })
     } catch { return }
   }
+  if (disposed) return
   const id = props.projectId
   extracting.value = true
   try {
     const res = await api.extractRequirements(id, docText.value, sourceName.value, model.value)
-    if (id !== props.projectId) return
+    if (disposed || id !== props.projectId) return
     draft.value = normalize({ ...res.data, updated_at: draft.value.updated_at })
     const unverified = draft.value.items.filter(i => !i.source_verified).length
     ElMessage.success(L(`提取到 ${draft.value.items.length} 条需求`, `Extracted ${draft.value.items.length} requirements`)
       + (unverified ? L(`，其中 ${unverified} 条原文需核对`, `; ${unverified} quotes need checking`) : ''))
   } catch (e: any) {
+    if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail || L('提取失败', 'Extraction failed'))
   } finally {
     extracting.value = false
@@ -246,13 +257,14 @@ async function save() {
   saving.value = true
   try {
     const res = await api.saveRequirements(id, draft.value)
-    if (id !== props.projectId) return
+    if (disposed || id !== props.projectId) return
     draft.value = normalize(res.data)
     savedJson.value = JSON.stringify(draft.value)
     hasSaved.value = true
     showingDraft.value = false
     ElMessage.success(L('性能需求已保存，之后的报告会逐条判定达标情况', 'Saved. Reports will now judge each requirement.'))
   } catch (e: any) {
+    if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
   } finally {
     saving.value = false
@@ -265,12 +277,13 @@ async function remove() {
     await ElMessageBox.confirm(L('清空后报告将改用默认阈值，确定吗？', 'Reports will fall back to default thresholds. Clear?'),
       L('清空性能需求', 'Clear requirements'), { type: 'warning' })
   } catch { return }
-  if (id !== props.projectId) return
+  if (disposed || id !== props.projectId) return
   try {
     await api.deleteRequirements(id)
-    if (id !== props.projectId) return
+    if (disposed || id !== props.projectId) return
     await load()
   } catch (e: any) {
+    if (disposed || id !== props.projectId) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('清空失败', 'Failed to clear requirements'))
   }
 }
