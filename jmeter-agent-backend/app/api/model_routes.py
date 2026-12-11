@@ -91,6 +91,8 @@ async def add_model_config(model: AIModelConfig):
 @router.put("/ai/model-configs/{model_id}")
 async def update_model_config(model_id: str, model: AIModelConfig):
     """更新 AI 模型配置"""
+    if not any(c.get("id") == model_id for c in load_user_model_configs()):
+        raise HTTPException(status_code=404, detail="Model config not found")
     merged = _load_and_merge_model_config(model_id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:

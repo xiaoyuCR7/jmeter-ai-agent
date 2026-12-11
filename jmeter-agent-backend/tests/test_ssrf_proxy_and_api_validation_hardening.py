@@ -25,12 +25,30 @@ def test_model_limits_rejects_bool_metadata_ip_and_oversized_response():
     with pytest.raises(ValueError):
         model_limits._validated_api_base("ftp://example.com")
 
-    big_payload = b"x" * (model_limits._MAX_RESPONSE_BYTES + 10)
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, content=big_payload))
+    small_json = b'{"data": [{"id": "custom-model", "context_window": 128000, "padding": "ok"}]}'
+    small_transport = httpx.MockTransport(lambda req: httpx.Response(200, content=small_json))
+    assert asyncio.run(
+        model_limits.detect_context_window(
+            {"model": "custom-model", "api_key": "k", "api_base": "https://api.example.com/v1"},
+            transport=small_transport,
+        )
+    ) == 128000
+
+    bom_transport = httpx.MockTransport(lambda req: httpx.Response(200, content=b"\xef\xbb\xbf" + small_json))
+    assert asyncio.run(
+        model_limits.detect_context_window(
+            {"model": "custom-model", "api_key": "k", "api_base": "https://api.example.com/v1"},
+            transport=bom_transport,
+        )
+    ) == 128000
+
+    pad = b"a" * (model_limits._MAX_RESPONSE_BYTES + 10)
+    big_json = b'{"data": [{"id": "custom-model", "context_window": 128000, "padding": "' + pad + b'"}]}'
+    big_transport = httpx.MockTransport(lambda req: httpx.Response(200, content=big_json))
     res = asyncio.run(
         model_limits.detect_context_window(
             {"model": "custom-model", "api_key": "k", "api_base": "https://api.example.com/v1"},
-            transport=transport,
+            transport=big_transport,
         )
     )
     assert res is None
@@ -144,8 +162,10 @@ def test_system_routes_rejects_nul_in_paths():
 def test_memory_routes_decide_hypothesis_returns_404_if_deleted_concurrently(monkeypatch):
     calls = {"n": 0}
 
-    async def fake_get(_hid):
+    async def fake_get(_hid, *, strict=False):
         calls["n"] += 1
+        if calls["n"] == 2:
+            assert strict is True
         return SimpleNamespace(id="h1") if calls["n"] == 1 else None
 
     async def fake_update(_hid, _status, notes=""):

@@ -23,6 +23,8 @@ os.makedirs(TEST_DATA_DIR, exist_ok=True)
 def _data_path(path: str, *, write: bool = False) -> str:
     """Resolve the real target before testing the data-directory boundary."""
     root = os.path.normcase(os.path.realpath(TEST_DATA_DIR))
+    if "\x00" in path:
+        raise HTTPException(status_code=400, detail="Invalid path")
     try:
         target = os.path.realpath(path)
     except (ValueError, OSError):
@@ -102,12 +104,6 @@ async def _copy_upload_cancellable(spool, filepath: str):
                 pass
             except OSError as error:
                 logger.warning("Could not remove cancelled CSV upload %s: %s", filepath, error)
-        raise
-    except BaseException:
-        try:
-            os.remove(filepath)
-        except FileNotFoundError:
-            pass
         raise
 
 

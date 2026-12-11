@@ -65,7 +65,7 @@ async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) 
             buf.extend(chunk)
             if len(buf) > _MAX_RESPONSE_BYTES:
                 raise ValueError('Model list response exceeded maximum allowed size')
-        return json.loads(bytes(buf).decode('utf-8', errors='replace'))
+        return json.loads(bytes(buf))
 
 
 async def _ask_provider(config: dict, transport=None) -> Optional[int]:
