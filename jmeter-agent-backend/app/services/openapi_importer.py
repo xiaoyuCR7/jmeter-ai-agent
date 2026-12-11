@@ -521,7 +521,7 @@ class OpenAPIImporter:
 
         if spec.get("swagger") == "2.0" and spec.get("host"):
             scheme = (spec.get("schemes") or [urlsplit(source_url).scheme or "https"])[0]
-            base_url = f"{scheme}://{spec['host']}{spec.get('basePath', '')}"
+            base_url = f"{scheme}://{spec['host']}{spec.get('basePath') or ''}"
 
         if source_url and not base_url:
             # Extract from source URL
@@ -529,7 +529,7 @@ class OpenAPIImporter:
             parsed_url = urlparse(source_url)
             base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
             if spec.get("swagger") == "2.0":
-                base_url += spec.get("basePath", "")
+                base_url += spec.get("basePath") or ""
 
         # Security schemes
         security_schemes = {}
@@ -589,16 +589,17 @@ class OpenAPIImporter:
                 if body_parameters:
                     media = (operation.get("consumes") or spec.get("consumes") or ["application/json"])[0]
                     request_body = {"content": {media: {"schema": body_parameters[0].get("schema", {})}}}
+                op_security = operation.get("security")
                 ep = ParsedEndpoint(
-                    name=operation.get("summary", f"{method.upper()} {path}"),
+                    name=operation.get("summary") or f"{method.upper()} {path}",
                     method=method.upper(),
                     path=path,
-                    description=operation.get("description", ""),
+                    description=operation.get("description") or "",
                     parameters=list(parameters.values()),
                     request_body=request_body,
-                    responses=operation.get("responses", {}),
-                    security=operation.get("security", spec.get("security", [])),
-                    tags=operation.get("tags", []),
+                    responses=operation.get("responses") or {},
+                    security=op_security if op_security is not None else (spec.get("security") or []),
+                    tags=operation.get("tags") or [],
                 )
                 endpoints.append(ep)
 
@@ -1202,11 +1203,14 @@ def _fields(schema, depth=0):
     for key in ('allOf', 'oneOf', 'anyOf'):
         if isinstance(schema.get(key), list) and schema[key]:
             merged = {}
-            for part in schema[key]:
+            first_shape = None
+            for idx, part in enumerate(schema[key]):
                 shape = _fields(part, depth)
+                if idx == 0:
+                    first_shape = shape
                 if isinstance(shape, dict):
                     merged.update(shape)
-            return merged or _fields(schema[key][0], depth)
+            return merged or first_shape
     if schema.get('type') == 'array' or 'items' in schema:
         return [_fields(schema.get('items'), depth + 1)] if depth < RESPONSE_DEPTH else ['...']
     if schema.get('type') == 'object' or 'properties' in schema:
