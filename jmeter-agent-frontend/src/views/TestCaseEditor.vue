@@ -450,11 +450,13 @@ const viewModeOptions = computed(() => [
 let disposed = false
 let planLoadSeq = 0
 let projectLoadSeq = 0
+let saveSeq = 0
 
 onUnmounted(() => {
   disposed = true
   planLoadSeq += 1
   projectLoadSeq += 1
+  saveSeq += 1
 })
 
 async function switchView(mode: string | number | boolean) {
@@ -505,6 +507,8 @@ async function loadPlan() {
   const targetPlanId = planId.value
   if (!targetPlanId) return
   const seq = ++planLoadSeq
+  saveSeq += 1
+  saving.value = false
   try {
     const res = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return
@@ -655,19 +659,29 @@ async function handleSend() {
 
 // === Save / Run ===
 async function handleSave() {
+  const targetPlanId = planId.value
+  const loadSeq = planLoadSeq
+  const currentSaveSeq = ++saveSeq
   saving.value = true
   try {
     const tree = buildTreeFromEndpoints()
-    await api.saveTestPlanTree(planId.value, { tree })
+    await api.saveTestPlanTree(targetPlanId, { tree })
+    if (disposed || loadSeq !== planLoadSeq || planId.value !== targetPlanId) {
+      return false
+    }
     // Refresh local state
     treeData.value = tree
     ElMessage.success(t('editor.message.saveSuccess'))
     return true
   } catch (e: any) {
-    ElMessage.error(t('editor.message.saveFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && loadSeq === planLoadSeq && planId.value === targetPlanId) {
+      ElMessage.error(t('editor.message.saveFailed', { msg: e.response?.data?.detail || e.message }))
+    }
     return false
   } finally {
-    saving.value = false
+    if (!disposed && currentSaveSeq === saveSeq) {
+      saving.value = false
+    }
   }
 }
 
