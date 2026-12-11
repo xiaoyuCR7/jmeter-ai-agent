@@ -102,21 +102,27 @@ async function load() {
 }
 
 async function toggle(row: any) {
+  const id = projectId.value
   busy.value = row.id
   try {
-    Object.assign(row, (await api.setLessonStatus(row.id, row.status === 'active' ? 'retired' : 'active')).data)
+    const res = await api.setLessonStatus(row.id, row.status === 'active' ? 'retired' : 'active')
+    if (disposed || id !== projectId.value) return
+    Object.assign(row, res.data)
   } catch (e: any) {
+    if (disposed || id !== projectId.value) return
     ElMessage.error(e.response?.data?.detail || L('操作失败', 'That did not work'))
   } finally {
-    busy.value = ''
+    if (!disposed && busy.value === row.id) busy.value = ''
   }
 }
 
 onMounted(async () => {
   try {
     const res = await api.getProjects()
+    if (disposed) return
     projects.value = res.data?.projects || res.data || []
   } catch {
+    if (disposed) return
     projects.value = []
   }
   projectId.value = projects.value[0]?.id || ''
