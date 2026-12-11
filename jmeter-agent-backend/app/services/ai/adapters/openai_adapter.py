@@ -113,7 +113,7 @@ class OpenAIAdapter(BaseAIAdapter):
             for tc in choice.message.tool_calls:
                 try:
                     args = json.loads(tc.function.arguments)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
                     args = None  # Invalid JSON must fail schema validation, never become valid defaults.
                 tool_calls.append(ToolCallRequest(
                     id=tc.id,

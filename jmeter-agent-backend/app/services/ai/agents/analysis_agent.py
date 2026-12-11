@@ -89,6 +89,7 @@ class AnalysisAgent(BaseAgent):
     def __init__(self, adapter: BaseAIAdapter, tools: Optional[ToolRegistry] = None):
         # Without explicit tools, run_analysis gives it read-only tools bound to the run it is asked about.
         super().__init__(name="AnalysisAgent", adapter=adapter, tools=tools, system_prompt=ANALYSIS_SYSTEM_PROMPT)
+        self._base_system_prompt = self.system_prompt
 
     # === Public analysis methods ===
 
@@ -143,7 +144,7 @@ class AnalysisAgent(BaseAgent):
         """Answer ``task``, one question about a reported run, in ``lang``; nothing is archived."""
         from app.core.lang_utils import language_instruction, normalize_lang
         self.lang = normalize_lang(lang) or 'zh-CN'
-        self.system_prompt += '\n\n' + language_instruction(self.lang)
+        self.system_prompt = self._base_system_prompt + '\n\n' + language_instruction(self.lang)
         started = time.monotonic()
         if not self.tools.list_tools():
             from app.services.storage import store
