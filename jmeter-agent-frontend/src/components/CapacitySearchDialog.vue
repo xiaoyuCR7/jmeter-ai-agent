@@ -73,7 +73,7 @@
     <div v-if="history.length > 1" class="history">
       <span class="muted">{{ L('之前的探索：', 'Earlier searches: ') }}</span>
       <el-button v-for="item in history" :key="item.id" text size="small" :type="item.id === current?.id ? 'primary' : ''"
-        @click="current = item">
+        @click="selectSearch(item)">
         {{ formatTime(item.created_at) }} · {{ item.capacity_threads ?? '—' }}
       </el-button>
     </div>
@@ -97,7 +97,7 @@ const current = ref<CapacitySearch | null>(null)
 const starting = ref(false)
 const cancelling = ref(false)
 const running = computed(() => current.value?.status === 'running')
-let timer: ReturnType<typeof setInterval> | null = null
+let timer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 let requestSeq = 0
 
@@ -134,33 +134,52 @@ async function load() {
   } catch {
     if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
     history.value = []
+    current.value = null
   }
   poll()
+}
+
+function selectSearch(item: CapacitySearch) {
+  requestSeq += 1
+  stopPolling()
+  current.value = item
+  if (item.status === 'running') {
+    poll()
+  }
 }
 
 function poll() {
   stopPolling()
   if (disposed || !props.modelValue || !running.value) return
   const seq = requestSeq
-  timer = setInterval(async () => {
-    const searchId = current.value?.id
-    if (disposed || !props.modelValue || seq !== requestSeq || !searchId) {
-      stopPolling()
-      return
-    }
-    try {
-      const { data } = await api.getCapacitySearch(searchId)
-      if (disposed || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
-      current.value = data
-      if (!running.value) stopPolling()
-    } catch {
-      if (!disposed && seq === requestSeq) stopPolling()
-    }
-  }, 5000)
+  const scheduleNext = () => {
+    timer = setTimeout(async () => {
+      const searchId = current.value?.id
+      if (disposed || !props.modelValue || seq !== requestSeq || !searchId) {
+        stopPolling()
+        return
+      }
+      try {
+        const { data } = await api.getCapacitySearch(searchId)
+        if (disposed || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
+        current.value = data
+        const idx = history.value.findIndex(item => item.id === data.id)
+        if (idx !== -1) history.value[idx] = data
+        if (running.value) {
+          scheduleNext()
+        } else {
+          stopPolling()
+        }
+      } catch {
+        if (!disposed && seq === requestSeq) stopPolling()
+      }
+    }, 5000)
+  }
+  scheduleNext()
 }
 
 function stopPolling() {
-  if (timer) clearInterval(timer)
+  if (timer) clearTimeout(timer)
   timer = null
 }
 

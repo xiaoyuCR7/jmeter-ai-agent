@@ -21,7 +21,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '@/api'
 import { useI18n } from '@/composables/useI18n'
@@ -35,20 +35,38 @@ const loadFailed = ref(false)
 const link = computed(() => `${location.origin}/#token=${token.value}`)
 const maskedLink = computed(() => `${location.origin}/#token=${'•'.repeat(12)}`)
 
+let disposed = false
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+onUnmounted(() => {
+  disposed = true
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+})
+
 onMounted(async () => {
   try {
-    token.value = (await api.instance.get('/session/token')).data.token
+    const fetched = (await api.instance.get('/session/token')).data.token
+    if (!disposed) token.value = fetched
   } catch {
-    loadFailed.value = true
+    if (!disposed) loadFailed.value = true
   }
 })
 
 async function copy() {
   try {
     await navigator.clipboard.writeText(link.value)
+    if (disposed) return
     copied.value = true
-    setTimeout(() => { copied.value = false }, 2000)
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      copied.value = false
+      copyTimer = null
+    }, 2000)
   } catch {
+    if (disposed) return
     visible.value = true  // The browser refused: show the link so it can be copied by hand.
     ElMessage.warning(t('accessLink.copyFailed'))
   }

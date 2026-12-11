@@ -167,7 +167,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
@@ -248,32 +248,44 @@ const metricTitle = (m: string) => ({
 } as Record<string, string>)[m] || m
 const promoting = ref(false)
 const rejudging = ref(false)
+let disposed = false
+onUnmounted(() => { disposed = true })
 
 // Evidence is recomputed on every request, so fetching it again applies requirement edits made since the page loaded.
 async function rejudge() {
-  if (!props.evidence) return
+  const executionId = props.evidence?.execution_id
+  if (!executionId) return
   rejudging.value = true
   try {
-    emit('updated', (await api.getExecutionEvidence(props.evidence.execution_id)).data)
+    const res = await api.getExecutionEvidence(executionId)
+    if (disposed || props.evidence?.execution_id !== executionId) return
+    emit('updated', res.data)
     ElMessage.success(L('已按当前需求重新判定', 'Re-checked against the current requirements'))
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('重新判定失败', 'Re-check failed'))
+    if (!disposed && props.evidence?.execution_id === executionId) {
+      ElMessage.error(e.response?.data?.detail || L('重新判定失败', 'Re-check failed'))
+    }
   } finally {
-    rejudging.value = false
+    if (!disposed) rejudging.value = false
   }
 }
 
 async function promote() {
-  if (!props.evidence) return
+  const executionId = props.evidence?.execution_id
+  if (!executionId) return
   promoting.value = true
   try {
-    await api.promoteBaseline(props.evidence.execution_id)
-    emit('updated', (await api.getExecutionEvidence(props.evidence.execution_id)).data)
+    await api.promoteBaseline(executionId)
+    const res = await api.getExecutionEvidence(executionId)
+    if (disposed || props.evidence?.execution_id !== executionId) return
+    emit('updated', res.data)
     ElMessage.success(L('已设为该测试计划的基线', 'Set as the baseline for this test plan'))
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('设置基线失败', 'Could not set baseline'))
+    if (!disposed && props.evidence?.execution_id === executionId) {
+      ElMessage.error(e.response?.data?.detail || L('设置基线失败', 'Could not set baseline'))
+    }
   } finally {
-    promoting.value = false
+    if (!disposed) promoting.value = false
   }
 }
 
@@ -283,14 +295,19 @@ watch(server, () => { chartIndex.value = 0 })
 const refreshing = ref(false)
 
 async function refresh() {
-  if (!props.evidence) return
+  const executionId = props.evidence?.execution_id
+  if (!executionId) return
   refreshing.value = true
   try {
-    emit('updated', (await api.refreshServerMetrics(props.evidence.execution_id)).data)
+    const res = await api.refreshServerMetrics(executionId)
+    if (disposed || props.evidence?.execution_id !== executionId) return
+    emit('updated', res.data)
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('重新采集失败', 'Re-collection failed'))
+    if (!disposed && props.evidence?.execution_id === executionId) {
+      ElMessage.error(e.response?.data?.detail || L('重新采集失败', 'Re-collection failed'))
+    }
   } finally {
-    refreshing.value = false
+    if (!disposed) refreshing.value = false
   }
 }
 

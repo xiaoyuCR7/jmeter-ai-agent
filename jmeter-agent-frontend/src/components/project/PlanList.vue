@@ -55,7 +55,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VideoPlay, MoreFilled } from '@element-plus/icons-vue'
@@ -83,16 +83,25 @@ function command(cmd: string, plan: any) {
   else remove(plan)
 }
 
+let loadSeq = 0
+let disposed = false
+onUnmounted(() => {
+  disposed = true
+  loadSeq += 1
+})
+
 async function load() {
   const id = props.projectId
+  const seq = ++loadSeq
   loading.value = true
   try {
     const res = await api.getProjectTestPlans(id)
-    if (id === props.projectId) plans.value = res.data || []
+    if (disposed || seq !== loadSeq || id !== props.projectId) return
+    plans.value = res.data || []
   } catch {
-    if (id === props.projectId) plans.value = []
+    if (!disposed && seq === loadSeq && id === props.projectId) plans.value = []
   } finally {
-    loading.value = false
+    if (!disposed && seq === loadSeq) loading.value = false
   }
 }
 watch(() => props.projectId, load, { immediate: true })

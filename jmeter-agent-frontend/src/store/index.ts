@@ -34,8 +34,22 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  const safeGetStorage = (key: string): string | null => {
+    try {
+      return localStorage.getItem(key)
+    } catch {
+      return null
+    }
+  }
+
+  const safeSetStorage = (key: string, value: string) => {
+    try {
+      localStorage.setItem(key, value)
+    } catch { /* ignore storage quota/privacy restrictions */ }
+  }
+
   const initTheme = () => {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY)
+    const saved = safeGetStorage(THEME_STORAGE_KEY)
     const theme = saved === 'dark' ? 'dark' : 'light'
     currentTheme.value = theme
     applyThemeClass(theme)
@@ -43,12 +57,12 @@ export const useAppStore = defineStore('app', () => {
 
   const setTheme = (theme: 'light' | 'dark') => {
     currentTheme.value = theme
-    localStorage.setItem(THEME_STORAGE_KEY, theme)
+    safeSetStorage(THEME_STORAGE_KEY, theme)
     applyThemeClass(theme)
   }
 
   const initLang = () => {
-    const saved = localStorage.getItem(LANG_STORAGE_KEY)
+    const saved = safeGetStorage(LANG_STORAGE_KEY)
     if (saved === 'en' || saved === 'zh-CN') {
       currentLang.value = saved
     }
@@ -57,7 +71,7 @@ export const useAppStore = defineStore('app', () => {
 
   const setLang = (lang: SupportedLang) => {
     currentLang.value = lang
-    localStorage.setItem(LANG_STORAGE_KEY, lang)
+    safeSetStorage(LANG_STORAGE_KEY, lang)
     elementLocale.value = langToElementLocale(lang)
   }
 
