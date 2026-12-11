@@ -419,7 +419,10 @@ async def _save_answer(execution_id: str, question: str, result, used: dict) -> 
         execution = current.model_copy(deep=True)
         execution.ai_analysis.follow_ups.append(answer)
         await persist_execution(execution)
-    save_analysis_markdown(execution.report_dir, execution_id, execution.ai_analysis)
+        try:
+            await asyncio.to_thread(save_analysis_markdown, execution.report_dir, execution_id, execution.ai_analysis)
+        except OSError as error:
+            logger.warning("Could not write analysis markdown for %s: %s", execution_id, error)
     return answer
 
 
@@ -464,13 +467,20 @@ async def ask_about_execution_stream(execution_id: str, request: RunQuestion, la
                                                              lang=lang)
                 return outcome['result']
 
-            async with aclosing(agent.stream(answer)) as stream:
-                async for event in stream:
-                    message = progress(event)
-                    if message:
-                        yield f"data: {json.dumps({'step': 'progress', 'message': message}, ensure_ascii=False)}\n\n"
+            stream_error = None
+            try:
+                async with aclosing(agent.stream(answer)) as stream:
+                    async for event in stream:
+                        message = progress(event)
+                        if message:
+                            yield f"data: {json.dumps({'step': 'progress', 'message': message}, ensure_ascii=False)}\n\n"
+            except Exception as error:
+                logger.exception("Follow-up question stream failed for execution %s", execution_id)
+                stream_error = str(error) or type(error).__name__
             result = outcome.get('result')
-            if result is None or not result.success:
+            if stream_error is not None:
+                payload = {'step': 'error', 'message': stream_error}
+            elif result is None or not result.success:
                 payload = {'step': 'error', 'message': (result.error if result else None) or 'The model did not answer'}
             else:
                 try:
