@@ -223,8 +223,8 @@ export function usePlanTree(state: PlanTreeState) {
   }
 
   function buildTreeFromEndpoints(): any {
+    if (!treeData.value) unsupportedEdit('未加载的测试计划')
     const root = JSON.parse(JSON.stringify(treeData.value))
-    if (!root) unsupportedEdit('未加载的测试计划')
     const originals = new Map<string, any>()
     const nodes = new Map<string, any>()
     const groups: any[] = []
