@@ -1,6 +1,7 @@
 """JMX XML 构建器：将 JSON 树结构构建为 .jmx 文件"""
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
+from xml.parsers.expat import ExpatError
 from typing import Any, Dict
 
 from app.services.jmeter.jmx_parser import HTTP_SAMPLER_CLASSES, ROOT_ATTRS_KEY, SOURCE_KEY, THREAD_GROUP_CLASSES
@@ -62,14 +63,20 @@ def build_jmx(tree: Dict[str, Any]) -> str:
     root.set("version", "1.2")
     root.set("properties", "5.0")
     root.set("jmeter", "5.6.3")
-    for key, value in (tree.get("properties", {}).get(ROOT_ATTRS_KEY) or {}).items():
-        root.set(key, value)
+    raw_attrs = (tree.get("properties") or {}).get(ROOT_ATTRS_KEY) or {}
+    if not isinstance(raw_attrs, dict):
+        raise ValueError("Invalid JMX tree")
+    for key, value in raw_attrs.items():
+        root.set(str(key), str(value))
 
     hash_tree = ET.SubElement(root, "hashTree")
     _build_node(hash_tree, tree)
 
-    rough_string = ET.tostring(root, encoding="unicode")
-    reparsed = minidom.parseString(rough_string)
+    try:
+        rough_string = ET.tostring(root, encoding="unicode")
+        reparsed = minidom.parseString(rough_string)
+    except (ExpatError, TypeError, ValueError) as exc:
+        raise ValueError("Invalid JMX tree") from exc
     pretty = reparsed.toprettyxml(indent="  ", encoding="UTF-8")
     lines = [line for line in pretty.decode("utf-8").split("\n") if line.strip()]
     return "\n".join(lines) + "\n"
@@ -144,15 +151,28 @@ def _build_from_source(elem: ET.Element, testclass: str, properties: Dict[str, A
             _build_http_sampler_properties(elem, dict(properties))
 
     written = set()
-    for name, xml in source["props"]:
+    raw_props = source.get("props")
+    if not isinstance(raw_props, list):
+        raise ValueError("Invalid JMX tree")
+    for entry in raw_props:
+        try:
+            name, xml = entry
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid JMX tree") from exc
         if name in DERIVED_PROPS:
             written.add(name)
             if all(unchanged(k) for k in DERIVED_PROPS[name]):
-                elem.append(ET.fromstring(xml))
+                try:
+                    elem.append(ET.fromstring(xml))
+                except (ET.ParseError, TypeError) as exc:
+                    raise ValueError("Invalid JMX tree") from exc
             else:
                 rebuild_derived(name)
         elif not name or (name in properties and unchanged(name)):
-            elem.append(ET.fromstring(xml))
+            try:
+                elem.append(ET.fromstring(xml))
+            except (ET.ParseError, TypeError) as exc:
+                raise ValueError("Invalid JMX tree") from exc
             written.add(name)
         elif name in properties:
             _build_property(elem, name, properties[name])

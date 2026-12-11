@@ -73,8 +73,10 @@ class JtlTail:
         text = self.rest + chunk
         lines = text.split('\n')
         self.rest = lines.pop()  # Unfinished, or '' after a complete line.
-        if self.header is None and lines:
-            self.header = next(csv.reader([lines.pop(0)]))
+        while self.header is None and lines:
+            first = lines.pop(0)
+            if first.strip():
+                self.header = next(csv.reader([first]), None)
         if not self.header or not lines:
             return []
         if 'timeStamp' not in self.header or 'success' not in self.header:

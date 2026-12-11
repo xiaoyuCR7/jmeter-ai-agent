@@ -1,7 +1,9 @@
 """Test plans: templates, generation, the tree editor, downloads and trial runs."""
+import logging
 import os
 import uuid
 import asyncio
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional
 
@@ -25,6 +27,7 @@ from app.services import trial_run
 from app.api.shared import DEFAULT_PROJECT_ID, _approval_needed, _delete_test_plan_from_db, _persist_test_plan, ensure_default_project
 from app.core.text import tr
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 # One save of a plan at a time: its file swap, the stored load, and a rollback stay in that order.
@@ -180,8 +183,11 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
         return info
     except (HTTPException, ServiceError):
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        logger.exception("Failed to generate test plan")
+        raise HTTPException(status_code=500, detail=f"Failed to generate test plan: {type(e).__name__}") from e
 
 
 @router.get("/test-plans", response_model=dict)
@@ -292,7 +298,10 @@ async def _update_jmx_tree_locked(plan, request):
             os.remove(temp_path)
         if isinstance(error, (ServiceError, HTTPException)):
             raise
-        raise HTTPException(status_code=500, detail=f"Failed to update JMX: {error}") from error
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        logger.exception("Failed to update JMX for plan %s", plan.id)
+        raise HTTPException(status_code=500, detail=f"Failed to update JMX: {type(error).__name__}") from error
 
 
 @router.get("/test-plans/{plan_id}/parse")
@@ -305,8 +314,11 @@ async def parse_test_plan(plan_id: str):
         raise HTTPException(status_code=404, detail="JMX file not found")
     try:
         return parse_jmx(plan.jmx_path)
+    except (ET.ParseError, ValueError) as e:
+        raise HTTPException(status_code=400, detail="Invalid JMX file") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse JMX: {str(e)}") from e
+        logger.exception("Failed to parse JMX for plan %s", plan_id)
+        raise HTTPException(status_code=500, detail=f"Failed to parse JMX: {type(e).__name__}") from e
 
 
 @router.get("/test-plans/{plan_id}/jmx/content")
@@ -374,7 +386,8 @@ async def diagnose_trial(plan_id: str, lang: str = 'zh-CN', ai_model: Optional[s
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
-        raise HTTPException(status_code=502, detail=tr(f"诊断失败：{error}", f"Diagnosis failed: {error}")) from error
+        logger.exception("Trial diagnosis failed for plan %s", plan_id)
+        raise HTTPException(status_code=502, detail=tr(f"诊断失败：{type(error).__name__}", f"Diagnosis failed: {type(error).__name__}")) from error
     return {**diagnosis, 'usage': used}
 
 

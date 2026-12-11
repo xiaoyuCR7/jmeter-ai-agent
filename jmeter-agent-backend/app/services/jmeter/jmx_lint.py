@@ -449,8 +449,8 @@ def describe(issues: list[dict]) -> str:
 
 def _without_threads(content: str) -> str:
     root = ET.fromstring(content)
-    for prop in root.iter('stringProp'):
-        if prop.get('name') == 'ThreadGroup.num_threads':
+    for prop in root.iter():
+        if prop.tag in ('stringProp', 'intProp', 'longProp') and prop.get('name') == 'ThreadGroup.num_threads':
             prop.text = '0'
     return ET.tostring(root, encoding='unicode')
 
@@ -466,10 +466,14 @@ def load_check(content: str) -> dict:
         command = get_executor().jmeter_path
     except (OSError, ValueError) as error:
         return {'checked': False, 'ok': None, 'error': str(error)[:200]}
+    try:
+        zeroed = _without_threads(content)
+    except ET.ParseError as error:
+        return {'checked': True, 'ok': False, 'error': str(error)[:300]}
     with tempfile.TemporaryDirectory(prefix='jmx-check-') as folder:
         plan, log = os.path.join(folder, 'plan.jmx'), os.path.join(folder, 'jmeter.log')
         with open(plan, 'w', encoding='utf-8') as stream:
-            stream.write(_without_threads(content))
+            stream.write(zeroed)
         try:
             done = subprocess.run([command, '-n', '-t', plan, '-l', os.path.join(folder, 'out.jtl'), '-j', log],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',

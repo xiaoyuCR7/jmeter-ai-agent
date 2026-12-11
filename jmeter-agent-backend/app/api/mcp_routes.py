@@ -85,8 +85,12 @@ async def mcp_status():
     }
 
 
-async def _client_left(request: Request):
-    while not await request.is_disconnected():
+async def _client_left(request: Request, stop: asyncio.Event | None = None):
+    while not (stop and stop.is_set()):
+        if await request.is_disconnected():
+            return
+        if stop and stop.is_set():
+            return
         await asyncio.sleep(0.25)
 
 
@@ -104,15 +108,18 @@ async def mcp_streamable_http(request: Request):
         body.extend(chunk)
         if len(body) > 1024 * 1024:
             raise HTTPException(413, "MCP message exceeds 1 MiB")
+    stop_left = asyncio.Event()
     work = asyncio.create_task(mcp_server.handle_request(bytes(body), request.headers.get("mcp-session-id", "")))
-    left = asyncio.create_task(_client_left(request))
+    left = asyncio.create_task(_client_left(request, stop_left))
     try:
         # Work nobody is waiting for must not continue, such as a confirmation left on the user's screen.
         await asyncio.wait({work, left}, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        stop_left.set()
         left.cancel()
         if not work.done():
             work.cancel()
+        await asyncio.gather(left, return_exceptions=True)
     if work.cancelled() or not work.done():
         await asyncio.gather(work, return_exceptions=True)
         return Response(status_code=204)
@@ -120,7 +127,8 @@ async def mcp_streamable_http(request: Request):
     if response is None:
         return Response(status_code=202)
     # Stateless apart from telling clients apart: the ID only scopes cancellation, so it is not checked.
-    initialized = "protocolVersion" in response.get("result", {})
+    result = response.get("result")
+    initialized = isinstance(result, dict) and "protocolVersion" in result
     headers = {"Mcp-Session-Id": secrets.token_urlsafe(16)} if initialized else None
     return JSONResponse(response, headers=headers)
 
