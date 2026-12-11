@@ -377,6 +377,8 @@ async def decide_hypothesis(
     if not ok:
         return {"error": f"Failed to update hypothesis status for {clean_id}"}
     updated = await hypothesis_ledger.get(clean_id)
+    if updated is None:
+        return {"error": f"Hypothesis not found after update: {clean_id}"}
     return {"hypothesis": _serialize_hypothesis(updated)}
 
 
