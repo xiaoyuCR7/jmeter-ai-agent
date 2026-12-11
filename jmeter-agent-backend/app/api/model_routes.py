@@ -109,9 +109,10 @@ async def update_model_config(model_id: str, model: AIModelConfig):
                 break
         else:
             raise HTTPException(status_code=404, detail="Model config not found")
-    await AIAdapterFactory.invalidate(model_id)
     if model.id != model_id:
-        await AIAdapterFactory.invalidate(model.id)
+        await AIAdapterFactory.invalidate(model_id, model.id)
+    else:
+        await AIAdapterFactory.invalidate(model_id)
     return {"success": True, "message": tr("模型配置已更新", "Model settings updated"), "config": sanitize_model_config(final_cfg)}
 
 
