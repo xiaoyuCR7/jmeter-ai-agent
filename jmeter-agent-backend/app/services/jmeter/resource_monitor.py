@@ -227,13 +227,13 @@ class ResourceMonitor:
     async def stop_monitoring(self):
         """Stop background monitoring."""
         self._monitoring = False
-        if self._monitor_task:
-            self._monitor_task.cancel()
+        task = self._monitor_task
+        if task:
+            task.cancel()
             try:
-                await self._monitor_task
-            except asyncio.CancelledError:
-                pass
-            self._monitor_task = None
+                await asyncio.gather(task, return_exceptions=True)
+            finally:
+                self._monitor_task = None
 
     async def _monitor_loop(self, interval: float):
         """Background loop that samples resources."""

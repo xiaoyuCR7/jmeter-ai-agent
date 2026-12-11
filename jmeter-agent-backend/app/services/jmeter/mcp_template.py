@@ -664,7 +664,7 @@ def generate_mcp_jmx(
         t_name = str(item["name"]).strip()
         t_args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
         raw_w = item.get("weight", 1)
-        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)) or int(raw_w) < 1:
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)) or not math.isfinite(raw_w) or int(raw_w) < 1:
             raise ValueError(f"Tool '{t_name}' weight must be an integer >= 1")
         normalized_calls.append((t_name, t_args, min(20, int(raw_w))))
     weight_gcd = math.gcd(*(w for _, _, w in normalized_calls))

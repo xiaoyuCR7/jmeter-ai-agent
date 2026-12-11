@@ -31,7 +31,7 @@ class ReportParser:
 
         Raises ValueError when replacement-decoded corrupt UTF-8 bytes appear in a numeric field.
         """
-        if val is None or val == "":
+        if val is None or val == "" or isinstance(val, bool):
             return default
         if isinstance(val, str) and "\ufffd" in val:
             raise ValueError(f"Corrupt numeric field in JTL: {val!r}")
