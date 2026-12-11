@@ -102,7 +102,7 @@ export const messages: Translations = {
   'env.selector.variables': { 'zh-CN': '个变量', en: ' variables' },
   'env.selector.noVariables': { 'zh-CN': '暂无环境变量', en: 'No environment variables' },
   'env.selector.copy': { 'zh-CN': '复制环境', en: 'Copy Environment' },
-  'env.selector.copySuccess': { 'zh-CN': '环境"{name}"已复制', en: 'Environment "{name}" copied' },
+  'env.selector.copySuccess': { 'zh-CN': '环境"{{ name }}"已复制', en: 'Environment "{{ name }}" copied' },
 
   'editor.assertionPatterns.title': { 'zh-CN': '要测试的模式', en: 'Patterns to Test' },
   'editor.assertionPatterns.add': { 'zh-CN': '添加模式', en: 'Add Pattern' },
