@@ -137,7 +137,14 @@ async def upload_csv(
     project_dir = _data_path(os.path.join(TEST_DATA_DIR, project_id), write=True)
 
     # Sanitize filename
-    safe_name = filename.replace("..", "").replace("/", "").replace("\\", "")
+    safe_name = filename.replace("..", "").replace("/", "").replace("\\", "").strip()
+    stem, ext = os.path.splitext(safe_name)
+    if (
+        ext != ".csv"
+        or not stem.strip(". ")
+        or any(ord(ch) < 32 for ch in safe_name)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid CSV filename")
     filepath = _data_path(os.path.join(project_dir, safe_name), write=True)
     if os.path.exists(filepath):
         base, ext = os.path.splitext(safe_name)
@@ -230,6 +237,8 @@ async def preview_csv(
     filepath = _data_path(filepath)
     if not os.path.isfile(filepath):
         raise HTTPException(status_code=404, detail="File not found")
+    if not filepath.endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Only CSV files can be previewed via this endpoint")
 
     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
         header = f.readline().strip()

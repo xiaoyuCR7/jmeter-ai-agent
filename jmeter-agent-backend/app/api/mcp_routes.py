@@ -109,7 +109,7 @@ async def mcp_streamable_http(request: Request):
         if len(body) > 1024 * 1024:
             raise HTTPException(413, "MCP message exceeds 1 MiB")
     stop_left = asyncio.Event()
-    work = asyncio.create_task(mcp_server.handle_request(bytes(body), request.headers.get("mcp-session-id", "")))
+    work = asyncio.create_task(mcp_server.handle_request(bytes(body), session_id))
     left = asyncio.create_task(_client_left(request, stop_left))
     try:
         # Work nobody is waiting for must not continue, such as a confirmation left on the user's screen.
