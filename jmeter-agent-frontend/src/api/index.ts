@@ -486,12 +486,13 @@ export const api = {
     instance.patch(`/hypotheses/${encodeURIComponent(id)}`, { status, note }),
   getMemoryOverview: (projectId: string) => instance.get('/memory/overview', { params: { project_id: projectId } }),
 
-  runAIWorkflowStream: (data: any) => {
+  runAIWorkflowStream: (data: any, signal?: AbortSignal) => {
     const lang = currentLang()
     return fetch(`${baseURL}/ai/workflow/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept-Language': lang },
-      body: JSON.stringify({ ...data, lang })
+      body: JSON.stringify({ ...data, lang }),
+      signal
     }).then((response) => {
       if (response.status === 401) requestAccess()
       return response

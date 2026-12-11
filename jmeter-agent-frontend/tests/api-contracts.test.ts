@@ -52,7 +52,7 @@ it('CSV preview maps the response columns and row arrays to table objects', asyn
     ElMessage: { error: vi.fn() }, t: (s: string) => s }
   await selected(source, ['previewCSV'], context).previewCSV()
   expect(context.csvPreviewColumns.value).toEqual(['name', 'age'])
-  expect(context.csvPreviewData.value).toEqual([{ name: 'Alice', age: '3' }])
+  expect(context.csvPreviewData.value).toEqual([{ col_0: 'Alice', col_1: '3' }])
 })
 
 it.each(['baseline', 'concurrency', 'stress', 'stability', 'custom', 'spike', 'ramp_up'])('ordinary %s defaults retain the RPS request', async kind => {

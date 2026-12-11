@@ -47,7 +47,7 @@
     </el-form>
     <div v-if="csvPreviewData.length > 0" class="csv-preview">
       <el-table :data="csvPreviewData" size="small" border style="width: 100%">
-        <el-table-column v-for="(col, idx) in csvPreviewColumns" :key="idx" :label="col" min-width="100" />
+        <el-table-column v-for="(col, idx) in csvPreviewColumns" :key="idx" :prop="`col_${idx}`" :label="col" min-width="100" />
       </el-table>
     </div>
   </div>
@@ -73,9 +73,11 @@ async function previewCSV() {
   try {
     const res = await api.previewCSV(csvDatasetConfig.filePath, 5)
     if (res.data) {
-      csvPreviewColumns.value = res.data.columns
-      csvPreviewData.value = res.data.rows.map((row: string[]) =>
-        Object.fromEntries(res.data.columns.map((column: string, index: number) => [column, row[index] ?? ''])))
+      const columns: string[] = Array.isArray(res.data.columns) ? res.data.columns : []
+      const rows: string[][] = Array.isArray(res.data.rows) ? res.data.rows : []
+      csvPreviewColumns.value = columns
+      csvPreviewData.value = rows.map((row: string[]) =>
+        Object.fromEntries(columns.map((_column: string, index: number) => [`col_${index}`, row[index] ?? ''])))
     }
   } catch (e: any) {
     ElMessage.error(e.response?.data?.detail || t('editor.csv.previewError'))

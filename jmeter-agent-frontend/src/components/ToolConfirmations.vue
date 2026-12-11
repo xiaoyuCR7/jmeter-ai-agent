@@ -10,7 +10,7 @@
                 title="这个计划会在本机以你的权限运行脚本或命令，或访问应用目录之外的文件 / This plan runs scripts or commands, or reaches files outside the app, with your privileges" />
       <p class="lead">只有确认计划来源可信时才允许；容器执行模式可以隔离这些操作。<br>
         Allow only if you trust where the plan came from; container mode isolates it.</p>
-      <p><span class="label">计划 / Plan</span><code :title="pending[0].arguments.jmx_path">{{ planName }}</code></p>
+      <p><span class="label">计划 / Plan</span><code :title="pending[0]?.arguments?.jmx_path">{{ planName }}</code></p>
       <p class="label">将运行 / Will run</p>
       <ul class="findings">
         <li v-for="(item, index) in scripts" :key="index">{{ findingLabel(item) }}</li>
@@ -69,10 +69,12 @@ const busy = ref(false)
 const error = ref('')
 let stopped = false
 let timer: ReturnType<typeof setTimeout> | undefined
+let epoch = 0
 async function poll() {
+  const pollEpoch = epoch
   try {
     const result = await api.pendingConfirmations()
-    if (!stopped) pending.value = result.data
+    if (!stopped && pollEpoch === epoch) pending.value = result.data
   } catch { /* Authentication errors are handled by the shared transport. */ }
   finally { if (!stopped) timer = setTimeout(poll, 5000) }
 }
@@ -81,8 +83,10 @@ async function decide(approved: boolean) {
   if (!item || busy.value) return
   busy.value = true
   error.value = ''
+  epoch++
   try {
     await api.decideConfirmation(item.id, approved)
+    epoch++
     pending.value = pending.value.filter(request => request.id !== item.id)
   } catch {
     error.value = '确认未生效，可能已过期。请查看任务状态。 / Decision failed or expired.'

@@ -260,12 +260,19 @@ async function save() {
 }
 
 async function remove() {
+  const id = props.projectId
   try {
     await ElMessageBox.confirm(L('清空后报告将改用默认阈值，确定吗？', 'Reports will fall back to default thresholds. Clear?'),
       L('清空性能需求', 'Clear requirements'), { type: 'warning' })
   } catch { return }
-  await api.deleteRequirements(props.projectId)
-  await load()
+  if (id !== props.projectId) return
+  try {
+    await api.deleteRequirements(id)
+    if (id !== props.projectId) return
+    await load()
+  } catch (e: any) {
+    ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('清空失败', 'Failed to clear requirements'))
+  }
 }
 </script>
 

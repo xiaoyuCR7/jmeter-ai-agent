@@ -186,14 +186,14 @@
               </el-button>
             </el-empty>
           </section>
-          <RunQuestions v-if="ai?.analysis_status === 'completed'" :execution-id="report.execution_id" :follow-ups="ai.follow_ups" />
+          <RunQuestions v-if="ai?.analysis_status === 'completed'" :key="report.execution_id" :execution-id="report.execution_id" :follow-ups="ai.follow_ups" />
         </el-tab-pane>
 
         <el-tab-pane :label="L('经验与假设', 'Lessons')" name="memory" lazy>
-          <RunMemory :execution-id="report.execution_id" :refresh-key="lessonsSaved" @save-lesson="openLesson()" />
+          <RunMemory :key="report.execution_id" :execution-id="report.execution_id" :refresh-key="lessonsSaved" @save-lesson="openLesson()" />
         </el-tab-pane>
       </el-tabs>
-      <SaveLessonDialog ref="lessonDialog" :execution-id="report.execution_id" :labels="transactions.map(row => row.label)"
+      <SaveLessonDialog ref="lessonDialog" :key="report.execution_id" :execution-id="report.execution_id" :labels="transactions.map(row => row.label)"
         @saved="lessonsSaved++" />
     </template>
 
@@ -202,7 +202,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { use } from 'echarts/core'
@@ -434,27 +434,37 @@ const aiLists = computed(() => {
   ].filter(block => block.items?.length)
 })
 
+let loadSeq = 0
+
 async function loadReport(quiet = false) {
   const id = route.params.id as string
+  const seq = ++loadSeq
   if (!quiet) loading.value = true
   try {
-    report.value = (await api.getReport(id)).data
+    const res = await api.getReport(id)
+    if (disposed || seq !== loadSeq) return
+    report.value = res.data
     liveRun.value = false
   } catch {
+    if (disposed || seq !== loadSeq) return
     if (!quiet) report.value = null
     // A run still going has no report yet: show what it is doing instead.
     try {
       const status = (await api.getExecution(id)).data?.status
+      if (disposed || seq !== loadSeq) return
       liveRun.value = status === 'running' || status === 'pending'
     } catch {
+      if (disposed || seq !== loadSeq) return
       liveRun.value = false
     }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
   // Keep checking while the analysis is written, so it appears without a manual refresh.
   clearTimeout(pollTimer)
-  if (!disposed && analysisRunning.value) pollTimer = setTimeout(() => loadReport(true), POLL_MS)
+  if (!disposed && seq === loadSeq && analysisRunning.value) {
+    pollTimer = setTimeout(() => loadReport(true), POLL_MS)
+  }
 }
 
 async function reanalyze() {
@@ -481,14 +491,19 @@ function openHtmlReport() {
 }
 
 async function downloadAnalysis() {
+  const executionId = report.value?.execution_id
+  if (!executionId) return
   try {
-    const res = await api.downloadAnalysisReport(report.value.execution_id)
+    const res = await api.downloadAnalysisReport(executionId)
     const url = URL.createObjectURL(new Blob([res.data], { type: 'text/markdown' }))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `ai_analysis_${report.value.execution_id}.md`
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `ai_analysis_${executionId}.md`
+      a.click()
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
   } catch {
     ElMessage.error(L('AI 分析的 Markdown 文件不存在', 'The AI analysis Markdown file is not available'))
   }
@@ -500,9 +515,18 @@ function liveEnded() {
   loadReport()
 }
 
+watch(() => route.params.id, (nextId, prevId) => {
+  if (!nextId || nextId === prevId) return
+  clearTimeout(pollTimer)
+  report.value = null
+  liveRun.value = false
+  loadReport()
+})
+
 onMounted(() => loadReport())
 onUnmounted(() => {
   disposed = true
+  loadSeq++
   clearTimeout(pollTimer)
 })
 </script>
