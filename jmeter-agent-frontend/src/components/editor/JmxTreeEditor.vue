@@ -442,17 +442,20 @@ function applyRawProperties() {
 
 async function handleSave() {
   const targetPlanId = props.planId
-  if (!treeData.value[0] || !targetPlanId || loadedPlanId.value !== targetPlanId) return false
+  if (saving.value || !treeData.value[0] || !targetPlanId || loadedPlanId.value !== targetPlanId) return false
+  const treeToSave = treeData.value[0]
+  const snapshotToSave = JSON.stringify(treeToSave)
   saving.value = true
   try {
-    await api.saveTestPlanTree(targetPlanId, { tree: treeData.value[0] })
-    if (!disposed && loadedPlanId.value === targetPlanId) {
-      savedSnapshot = JSON.stringify(treeData.value[0])
-    }
+    await api.saveTestPlanTree(targetPlanId, { tree: treeToSave })
+    if (disposed || props.planId !== targetPlanId || loadedPlanId.value !== targetPlanId) return false
+    savedSnapshot = snapshotToSave
     ElMessage.success(t('jmxEditor.saveSuccess'))
     return true
   } catch (e: any) {
-    ElMessage.error(t('jmxEditor.saveFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && props.planId === targetPlanId) {
+      ElMessage.error(t('jmxEditor.saveFailed', { msg: e.response?.data?.detail || e.message }))
+    }
     return false
   } finally {
     saving.value = false
@@ -461,17 +464,19 @@ async function handleSave() {
 
 async function handleRun() {
   const targetPlanId = props.planId
-  if (!targetPlanId || loadedPlanId.value !== targetPlanId) return
+  if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return
   running.value = true
   try {
     if (!await handleSave()) return
     if (disposed || props.planId !== targetPlanId) return
     await api.executeTest(targetPlanId)
-    if (disposed) return
+    if (disposed || props.planId !== targetPlanId) return
     ElMessage.success(t('jmxEditor.runStarted'))
     router.push('/executions')
   } catch (e: any) {
-    ElMessage.error(t('jmxEditor.runFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && props.planId === targetPlanId) {
+      ElMessage.error(t('jmxEditor.runFailed', { msg: e.response?.data?.detail || e.message }))
+    }
   } finally {
     running.value = false
   }

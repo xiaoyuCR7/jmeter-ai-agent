@@ -190,7 +190,7 @@ let importSeq = 0
 let disposed = false
 
 async function importOpenApi() {
-  if (!openApiUrl.value.trim()) return
+  if (importing.value || !openApiUrl.value.trim()) return
   const seq = ++importSeq
   importing.value = true
   try {
