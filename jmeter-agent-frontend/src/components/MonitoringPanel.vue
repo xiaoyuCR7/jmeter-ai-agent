@@ -59,7 +59,7 @@
       :type="!probe.reachable ? 'error' : probeIssues ? 'warning' : 'success'"
       :title="!probe.reachable ? L('连不上 Prometheus', 'Cannot reach Prometheus')
         : L(`已连接 Prometheus ${probe.version || ''}`, `Connected to Prometheus ${probe.version || ''}`)"
-      :description="!probe.reachable ? `${probe.error}。${L('检查地址和端口，并确认本机能访问 it。', 'Check the address and port, and that this machine can reach it.')}`
+      :description="!probe.reachable ? `${probe.error}。${L('检查地址和端口，并确认本机能访问它。', 'Check the address and port, and that this machine can reach it.')}`
         : probeIssues ? L(`${probeIssues} 个指标失败或最近 5 分钟没有数据：查询失败看 PromQL 语法；无数据一般是标签不对或没装对应的 exporter。`,
           `${probeIssues} metrics failed or had no data in the last 5 minutes. A failure means bad PromQL; no data usually means wrong labels or a missing exporter.`) : ''" />
 
