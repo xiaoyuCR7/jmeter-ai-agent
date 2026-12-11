@@ -478,12 +478,17 @@ async function handleRun() {
 }
 
 async function handleViewSource() {
+  const seq = loadSeq
+  const targetPlanId = props.planId
   try {
-    const res = await api.getJmxContent(props.planId)
+    const res = await api.getJmxContent(targetPlanId)
+    if (disposed || seq !== loadSeq || props.planId !== targetPlanId) return
     jmxSource.value = res.data?.content || ''
     sourceDialogVisible.value = true
   } catch (e: any) {
-    ElMessage.error(t('jmxEditor.loadFailed', { msg: e.response?.data?.detail || e.message }))
+    if (!disposed && seq === loadSeq && props.planId === targetPlanId) {
+      ElMessage.error(t('jmxEditor.loadFailed', { msg: e.response?.data?.detail || e.message }))
+    }
   }
 }
 

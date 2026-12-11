@@ -182,12 +182,12 @@
         <el-row :gutter="12">
           <el-col :span="8" :xs="24" :sm="12" :md="8">
             <el-form-item :label="t('createPlan.concurrency')">
-              <el-input-number v-model="form.test_config.concurrent_users" :min="1" :max="10000" style="width: 100%;" />
+              <el-input-number v-model="form.test_config.concurrent_users" :min="1" :max="20000" style="width: 100%;" />
             </el-form-item>
           </el-col>
           <el-col :span="8" :xs="24" :sm="12" :md="8">
             <el-form-item :label="t('createPlan.rampUp')">
-              <el-input-number v-model="form.test_config.ramp_up_seconds" :min="1" :max="3600" style="width: 100%;" />
+              <el-input-number v-model="form.test_config.ramp_up_seconds" :min="0" :max="3600" style="width: 100%;" />
             </el-form-item>
           </el-col>
           <el-col :span="8" :xs="24" :sm="24" :md="8">
@@ -263,7 +263,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Plus, Delete } from '@element-plus/icons-vue'
@@ -324,7 +324,8 @@ const loadModels = async () => {
 
 const selectTemplate = (template: any) => {
   selectedTemplate.value = template
-  form.value.test_config = { ...template.default_config, ...requirementProfileOverrides }
+  const scopedOverrides = requirementProfileProjectId === (projectId.value || '') ? requirementProfileOverrides : {}
+  form.value.test_config = { ...template.default_config, ...scopedOverrides }
 }
 
 const addEndpoint = () => {
@@ -488,10 +489,18 @@ onMounted(async () => {
 // The project's documented load model drives the plan, so tests measure what the requirements specify.
 const profileApplied = ref(false)
 let requirementProfileOverrides: Record<string, number> = {}
+let requirementProfileProjectId = ''
+let requirementProfileSeq = 0
 async function applyRequirementLoadProfile() {
-  if (!projectId.value) return
+  const targetProjectId = projectId.value || ''
+  const seq = ++requirementProfileSeq
+  requirementProfileOverrides = {}
+  requirementProfileProjectId = targetProjectId
+  profileApplied.value = false
+  if (!targetProjectId) return
   try {
-    const profile = (await api.getRequirements(projectId.value)).data?.load_profile
+    const profile = (await api.getRequirements(targetProjectId)).data?.load_profile
+    if (seq !== requirementProfileSeq || (projectId.value || '') !== targetProjectId) return
     if (!profile) return
     const config = form.value.test_config as any
     const overrides: Record<string, number> = {}
@@ -501,7 +510,7 @@ async function applyRequirementLoadProfile() {
     ]
     for (const [from, to] of mapping) {
       if (typeof profile[from] === 'number' && Number.isFinite(profile[from])) {
-        const val = to === 'target_rps' ? Math.max(1, Math.round(profile[from])) : profile[from]
+        const val = to === 'target_rps' ? Math.max(1, Math.ceil(profile[from])) : profile[from]
         config[to] = val
         overrides[to] = val
         profileApplied.value = true
@@ -510,6 +519,12 @@ async function applyRequirementLoadProfile() {
     requirementProfileOverrides = overrides
   } catch { /* requirements are optional */ }
 }
+
+watch(projectId, (nextProjectId, prevProjectId) => {
+  if (nextProjectId !== prevProjectId) {
+    applyRequirementLoadProfile()
+  }
+})
 </script>
 
 <style scoped lang="scss">
