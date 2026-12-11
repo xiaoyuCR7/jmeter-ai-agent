@@ -168,7 +168,7 @@ def _plan_issues(jmx_path: Optional[str]) -> list[dict]:
     return jmx_lint.lint(content)
 
 
-async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEvidence:
+async def build_evidence(execution, summary: DetailedTestSummary, *, force_refresh_server_metrics: bool = False) -> ExecutionEvidence:
     """``execution`` is a TestExecutionInfo or its dict form."""
     get = execution.get if isinstance(execution, dict) else lambda key, default=None: getattr(execution, key, default)
     project_id = get('project_id') or 'default'
@@ -178,7 +178,10 @@ async def build_evidence(execution, summary: DetailedTestSummary) -> ExecutionEv
         logger.warning('Requirements unavailable for %s: %s', project_id, error)
         stored = None
     try:
-        server = await server_metrics.evidence_for(execution, summary)
+        if force_refresh_server_metrics:
+            server = await server_metrics.evidence_for(execution, summary, force_refresh=True)
+        else:
+            server = await server_metrics.evidence_for(execution, summary)
     except Exception as error:
         logger.warning('Server metrics unavailable for %s: %s', get('id'), error)
         server = {'status': 'error', 'error': type(error).__name__}

@@ -97,17 +97,14 @@ async def test_monitoring(project_id: str, body: server_metrics.MonitoringConfig
 
 @router.post("/executions/{execution_id}/server-metrics/refresh")
 async def refresh_server_metrics(execution_id: str):
-    """Discard the cached snapshot and query Prometheus again for this run."""
-    import os
+    """Query Prometheus again for this run without deleting the cached snapshot unless collection succeeds."""
     execution = store.executions.get(execution_id)
     if execution is None:
         raise HTTPException(404, "Execution not found")
-    if execution.report_dir:
-        try:
-            os.remove(os.path.join(execution.report_dir, server_metrics.CACHE_FILE))
-        except FileNotFoundError:
-            pass
-    return await execution_evidence(execution_id)
+    if not execution.summary or not execution.summary.total_requests:
+        raise HTTPException(409, "Execution has no usable parsed report")
+    from app.services.evidence import build_evidence
+    return (await build_evidence(execution, execution.summary, force_refresh_server_metrics=True)).model_dump()
 
 
 @router.get("/executions/{execution_id}/evidence")

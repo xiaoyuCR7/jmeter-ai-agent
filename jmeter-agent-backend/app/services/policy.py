@@ -151,13 +151,22 @@ def _extract_hosts(arguments: dict[str, Any], details: dict[str, Any] | None) ->
     return list(dict.fromkeys(hosts)), unresolved
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Return True for non-bool ints (any magnitude) and finite floats without float-overflowing huge ints."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def _extract_int(arguments: dict[str, Any], keys: tuple[str, ...]) -> int | None:
     values: list[int] = []
     for key in keys:
         val = arguments.get(key)
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, (int, float)) and math.isfinite(val) and val >= 0:
+        if _is_finite_number(val) and val >= 0:
             values.append(int(val))
     return max(values) if values else None
 
@@ -604,22 +613,12 @@ def _inspect_plan_context(
                 else:
                     ctx.has_unresolved_host = True
                 raw_conc = spec.get("concurrency")
-                if (
-                    isinstance(raw_conc, bool)
-                    or not isinstance(raw_conc, (int, float))
-                    or not math.isfinite(raw_conc)
-                    or raw_conc <= 0
-                ):
+                if not _is_finite_number(raw_conc) or raw_conc <= 0:
                     ctx.has_unresolved_threads = True
                 else:
                     ctx.threads = max(ctx.threads or 0, int(raw_conc))
                 raw_dur = spec.get("duration_seconds")
-                if (
-                    isinstance(raw_dur, bool)
-                    or not isinstance(raw_dur, (int, float))
-                    or not math.isfinite(raw_dur)
-                    or raw_dur <= 0
-                ):
+                if not _is_finite_number(raw_dur) or raw_dur <= 0:
                     ctx.has_unbounded_duration = True
                 else:
                     ctx.duration_seconds = max(ctx.duration_seconds or 0, int(raw_dur))
@@ -698,7 +697,7 @@ def _inspect_plan_context(
 
             raw_cu = arguments.get("concurrent_users")
             if tool_name == "update_jmx" and not isinstance(raw_cu, bool) and isinstance(raw_cu, (int, float)):
-                if not math.isfinite(raw_cu):
+                if not _is_finite_number(raw_cu):
                     ctx.has_unresolved_threads = True
                 else:
                     req_users = int(raw_cu)
@@ -721,22 +720,12 @@ def _inspect_plan_context(
     # (fail-closed so huge iterations cannot bypass max_duration_seconds).
     if tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
         raw_dur = arguments.get("duration_seconds")
-        if (
-            isinstance(raw_dur, bool)
-            or not isinstance(raw_dur, (int, float))
-            or not math.isfinite(raw_dur)
-            or raw_dur <= 0
-        ):
+        if not _is_finite_number(raw_dur) or raw_dur <= 0:
             ctx.has_unbounded_duration = True
         else:
             ctx.duration_seconds = int(raw_dur)
         raw_conc = arguments.get("concurrency", 2)
-        if (
-            isinstance(raw_conc, bool)
-            or not isinstance(raw_conc, (int, float))
-            or not math.isfinite(raw_conc)
-            or raw_conc <= 0
-        ):
+        if not _is_finite_number(raw_conc) or raw_conc <= 0:
             ctx.has_unresolved_threads = True
         else:
             ctx.threads = int(raw_conc)
@@ -772,7 +761,10 @@ def _inspect_plan_context(
         raw_step_threads = arguments.get("step_threads")
         if raw_factor is not None or raw_step_threads is None:
             if isinstance(raw_factor, (int, float)) and not isinstance(raw_factor, bool):
-                factor_val = float(raw_factor)
+                try:
+                    factor_val = float(raw_factor)
+                except OverflowError:
+                    factor_val = math.inf
             else:
                 factor_val = 1.5
             if not math.isfinite(factor_val):
@@ -786,13 +778,7 @@ def _inspect_plan_context(
                     ctx.has_unbounded_duration = True
                     num_steps = 0
         else:
-            step_t = (
-                int(raw_step_threads)
-                if isinstance(raw_step_threads, (int, float))
-                and not isinstance(raw_step_threads, bool)
-                and math.isfinite(raw_step_threads)
-                else 0
-            )
+            step_t = int(raw_step_threads) if _is_finite_number(raw_step_threads) else 0
             if step_t <= 0:
                 ctx.has_unbounded_duration = True
                 num_steps = 0

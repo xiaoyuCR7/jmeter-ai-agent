@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import socket
 
 import httpx
@@ -347,7 +348,7 @@ async def test_evidence_for_validates_environment_url_and_mixed_tz(tmp_path, mon
             "project_id": "default",
             "report_dir": str(report_dir),
             "start_time": "2026-12-10T10:00:00+00:00",
-            "end_time": "2026-12-10T10:05:00",
+            "end_time": "2026-12-10T10:05:00+00:00",
         },
         _make_summary(),
     )
@@ -359,7 +360,7 @@ async def test_evidence_for_validates_environment_url_and_mixed_tz(tmp_path, mon
         json.dumps({"prometheus_url": "http://127.0.0.1:9090"}), encoding="utf-8"
     )
     start_dt = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
-    end_dt = datetime(2026, 12, 10, 10, 5, 0)  # naive
+    end_dt = (start_dt + timedelta(minutes=5)).astimezone().replace(tzinfo=None)  # naive local
 
     async def fake_collect(config, s, e, *, transport=None):
         return {
@@ -399,3 +400,106 @@ def test_store_cache_concurrent_writes_are_atomic(tmp_path):
     assert cached is not None
     assert cached["prometheus_url"] == "http://127.0.0.1:9090"
     assert len(cached["metrics"]) == 1
+
+
+def test_policy_handles_huge_integers_without_overflow():
+    cfg = PolicyConfig(
+        allowed_hosts=["api.example.com"],
+        max_threads=50,
+        max_duration_seconds=60,
+        auto_approve_tools=["run_llm_benchmark"],
+    )
+    decision = PolicyEvaluator(cfg).evaluate(
+        "run_llm_benchmark",
+        {
+            "base_url": "https://api.example.com/v1/chat/completions",
+            "concurrency": 10**400,
+            "duration_seconds": 10**400,
+        },
+    )
+    assert decision.action == "require_approval"
+
+
+def test_normalize_dt_preserves_instant_for_mixed_aware_and_naive():
+    aware_start = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
+    naive_local_end = (aware_start + timedelta(minutes=5)).astimezone().replace(tzinfo=None)
+    norm_start = server_metrics._normalize_dt(aware_start)
+    norm_end = server_metrics._normalize_dt(naive_local_end)
+    assert norm_start.tzinfo is not None and norm_end.tzinfo is not None
+    assert int(norm_end.timestamp() - norm_start.timestamp()) == 300
+
+
+def test_store_cache_retries_transient_permission_error(tmp_path, monkeypatch):
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(src_p, dst_p):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("simulated Windows sharing violation")
+        return real_replace(src_p, dst_p)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    monkeypatch.setattr(server_metrics.time, "sleep", lambda _s: None)
+    payload = {"prometheus_url": "http://127.0.0.1:9090", "metrics": [{"name": "cpu", "series": []}]}
+    server_metrics.store_cache(str(tmp_path), payload)
+    assert attempts["count"] == 3
+    assert server_metrics.load_cached(str(tmp_path)) == payload
+
+
+@pytest.mark.asyncio
+async def test_evidence_for_reads_cached_snapshot_offline_and_refresh_preserves_cache(tmp_path, monkeypatch):
+    report_dir = tmp_path / "hist_run"
+    report_dir.mkdir()
+    blocked_url = "http://169.254.169.254"
+    (report_dir / "environment.json").write_text(
+        json.dumps({"prometheus_url": blocked_url}), encoding="utf-8"
+    )
+    cached_payload = {
+        "collected_at": "2026-12-10T10:06:00",
+        "prometheus_url": blocked_url,
+        "test_start": 1700000000.0,
+        "test_end": 1700000300.0,
+        "step": 5,
+        "metrics": [
+            {
+                "name": "CPU",
+                "unit": "%",
+                "series": [{"labels": "instance=app", "points": [[1700000060.0, 42.0]]}],
+            }
+        ],
+    }
+    server_metrics.store_cache(str(report_dir), cached_payload)
+
+    cfg = server_metrics.MonitoringConfig(
+        prometheus_url="http://127.0.0.1:9090",
+        queries=[server_metrics.MetricQuery(name="CPU", promql="up")],
+    )
+
+    async def fake_get_config(_project_id):
+        return cfg
+
+    monkeypatch.setattr(server_metrics, "get_config", fake_get_config)
+    exec_obj = {
+        "project_id": "default",
+        "report_dir": str(report_dir),
+        "start_time": datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc),
+        "end_time": datetime(2026, 12, 10, 10, 5, 0, tzinfo=timezone.utc),
+    }
+
+    # Offline read succeeds from valid cached snapshot even though URL is now rejected for new requests.
+    res = await server_metrics.evidence_for(exec_obj, _make_summary())
+    assert res["status"] == "ok"
+    assert res["metrics"][0]["avg"] == 42.0
+
+    # Force refresh fails validation for blocked URL, but leaves the existing cached snapshot intact on disk.
+    refreshed = await server_metrics.evidence_for(exec_obj, _make_summary(), force_refresh=True)
+    assert refreshed["status"] == "error"
+    assert server_metrics.load_cached(str(report_dir)) == cached_payload
+
+
+def test_describe_adds_proxy_opt_in_hint_when_ambient_proxy_set(monkeypatch):
+    monkeypatch.delenv("BENCH_USE_ENV_PROXY", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.internal:8080")
+    msg = server_metrics._describe(ValueError("Prometheus host could not be resolved"))
+    assert "BENCH_USE_ENV_PROXY=1" in msg
