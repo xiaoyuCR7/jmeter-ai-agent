@@ -39,7 +39,8 @@ async def ai_workflow_stream(request: AIWorkflowRequest):
                     result = payload
                 else:
                     yield payload
-            if not result['success']:
+            if not isinstance(result, dict) or not result.get('success'):
+                result = result if isinstance(result, dict) else {}
                 message = result.get('error') or 'Unknown error'
                 if result.get('error_code') == 'document_too_large':
                     message = (f"The document is about {result['tokens']} tokens, more than this model can work with "
@@ -81,11 +82,19 @@ async def openapi_import(request: dict):
     endpoints_found is how many operations were in the spec. endpoints_built is how many were written.
     Nothing runs.
     """
-    url = request.get("url", "")
+    url = request.get("url")
     spec_dict = request.get("spec")
-    project_name = request.get("project_name", "")
+    project_name = request.get("project_name")
     if "execute" in request:
         raise HTTPException(status_code=422, detail="Import no longer runs tests; start a run from the plan")
+    if url is not None and not isinstance(url, str):
+        raise HTTPException(status_code=422, detail="'url' must be a string")
+    if spec_dict is not None and not isinstance(spec_dict, dict):
+        raise HTTPException(status_code=422, detail="'spec' must be a JSON object")
+    if project_name is not None and not isinstance(project_name, str):
+        raise HTTPException(status_code=422, detail="'project_name' must be a string")
+    url = url or ""
+    project_name = project_name or ""
 
     importer = OpenAPIImporter()
 

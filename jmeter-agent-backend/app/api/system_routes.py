@@ -148,7 +148,12 @@ async def update_paths_config(request: dict):
     test_plans_dir = request.get("test_plans_dir")
     reports_dir = request.get("reports_dir")
     
-    if not test_plans_dir or not reports_dir:
+    if (
+        not isinstance(test_plans_dir, str)
+        or not isinstance(reports_dir, str)
+        or not test_plans_dir.strip()
+        or not reports_dir.strip()
+    ):
         raise HTTPException(status_code=400, detail=tr("test_plans_dir 和 reports_dir 都是必填项", "Both test_plans_dir and reports_dir are required"))
     
     if not os.path.isabs(test_plans_dir):

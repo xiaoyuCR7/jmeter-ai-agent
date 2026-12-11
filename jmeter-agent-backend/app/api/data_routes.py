@@ -200,6 +200,8 @@ async def list_data_files(
                     if error.status_code not in (403, 404):
                         raise
                     continue
+                if not os.path.isfile(fpath):
+                    continue
                 files.append({
                     "filename": fname,
                     "filepath": fpath,
@@ -218,7 +220,7 @@ async def preview_csv(
 ):
     """Preview the first N rows of a CSV file."""
     filepath = _data_path(filepath)
-    if not os.path.exists(filepath):
+    if not os.path.isfile(filepath):
         raise HTTPException(status_code=404, detail="File not found")
 
     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
@@ -241,7 +243,7 @@ async def delete_data_file(
 ):
     """Delete an uploaded CSV file."""
     filepath = _data_path(filepath, write=True)
-    if not os.path.exists(filepath):
+    if not os.path.isfile(filepath):
         raise HTTPException(status_code=404, detail="File not found")
     if not filepath.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files can be deleted via this endpoint")

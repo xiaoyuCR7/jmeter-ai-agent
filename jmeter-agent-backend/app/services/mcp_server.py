@@ -450,7 +450,7 @@ class MCPServer:
         cursor = params.get("cursor")
         offset = 0
         if cursor is not None:
-            if not isinstance(cursor, str) or not cursor.isdigit():
+            if not isinstance(cursor, str) or not cursor.isascii() or not cursor.isdigit():
                 raise MCPError(-32602, "Invalid cursor")
             offset = int(cursor)
         page_size = max(1, int(self.PAGE_SIZE))
