@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import os
 import socket
 import ssl
@@ -60,6 +61,8 @@ def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, all
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         candidates.append(ip_obj.ipv4_mapped)
     for candidate in candidates:
+        if isinstance(candidate, ipaddress.IPv6Address) and candidate.scope_id:
+            candidate = ipaddress.IPv6Address(candidate.packed)
         if candidate in CLOUD_METADATA_IPS:
             return True
         if not allow_private and (
@@ -246,7 +249,11 @@ class _PinnedNetworkBackend:
         last_error: Exception | None = None
         total_ips = len(self._pinned_ips)
         start_mono = time.monotonic()
-        total_budget = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None
+        total_budget = (
+            float(timeout)
+            if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0
+            else None
+        )
 
         for idx, ip_str in enumerate(self._pinned_ips):
             attempt_timeout = timeout

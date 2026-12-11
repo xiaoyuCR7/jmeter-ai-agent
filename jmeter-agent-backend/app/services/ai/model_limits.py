@@ -4,15 +4,17 @@ Prefer what the provider reports for the exact model, then the documented size o
 well-known models, else None (callers fall back to the conservative global budget).
 Hard-coding one number per provider went stale quickly: names and sizes change often.
 """
+import asyncio
 import ipaddress
 import json
 import logging
+import socket
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
-from app.services.http_safety import _ip_is_blocked
+from app.services.http_safety import _build_pinned_transport, _ip_is_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -68,20 +70,43 @@ async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) 
         return json.loads(bytes(buf))
 
 
+async def _resolve_pinned_transport(base_url: str) -> httpx.AsyncHTTPTransport:
+    parts = urlsplit(base_url)
+    host = (parts.hostname or '').strip().lower().rstrip('.')
+    port = parts.port or (443 if parts.scheme.lower() == 'https' else 80)
+    addrinfos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    if not addrinfos:
+        raise ValueError(f'Model provider host {host!r} resolved to no addresses')
+    pinned_ips: list[str] = []
+    seen: set[str] = set()
+    for _fam, _st, _proto, _canon, sockaddr in addrinfos:
+        raw_ip = sockaddr[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if _ip_is_blocked(ip_obj, allow_private=True):
+            raise ValueError('Blocked model provider api_base IP')
+        if raw_ip not in seen:
+            seen.add(raw_ip)
+            pinned_ips.append(raw_ip)
+    return _build_pinned_transport(host, tuple(pinned_ips))
+
+
 async def _ask_provider(config: dict, transport=None) -> Optional[int]:
     model, key = config['model'], config.get('api_key') or ''
+    is_anthropic = config.get('adapter_type') == 'anthropic'
+    default_base = 'https://api.anthropic.com' if is_anthropic else 'https://api.openai.com/v1'
+    base = _validated_api_base(config.get('api_base') or default_base)
+    active_transport = transport if transport is not None else await _resolve_pinned_transport(base)
     async with httpx.AsyncClient(
-        timeout=_TIMEOUT, transport=transport, follow_redirects=False, trust_env=False
+        timeout=_TIMEOUT, transport=active_transport, follow_redirects=False, trust_env=False
     ) as client:
-        if config.get('adapter_type') == 'anthropic':
-            base = _validated_api_base(config.get('api_base') or 'https://api.anthropic.com')
+        if is_anthropic:
+            encoded_model = quote(str(model), safe='')
             payload = await _get_bounded_json(
                 client,
-                f'{base}/v1/models/{model}',
+                f'{base}/v1/models/{encoded_model}',
                 headers={'x-api-key': key, 'anthropic-version': '2023-06-01'},
             )
             return _reported_size(payload)
-        base = _validated_api_base(config.get('api_base') or 'https://api.openai.com/v1')
         payload = await _get_bounded_json(
             client,
             f'{base}/models',
