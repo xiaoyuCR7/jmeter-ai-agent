@@ -345,10 +345,12 @@ async def _iter_bounded_sse_lines(
     """Yield bounded SSE lines (LF, CR, CRLF) with bounded decompression to prevent memory bombs."""
     encoding = (resp.headers.get("content-encoding") or "").strip().lower()
     decomp = None
+    deflate_raw_fallback_pending = False
     if encoding in ("gzip", "x-gzip"):
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
     elif encoding == "deflate":
         decomp = zlib.decompressobj()
+        deflate_raw_fallback_pending = True
     elif encoding not in ("", "identity"):
         raise _UnsupportedContentEncoding(encoding)
 
@@ -426,8 +428,17 @@ async def _iter_bounded_sse_lines(
             while pending:
                 try:
                     decoded = decomp.decompress(pending, MAX_SSE_LINE_BYTES)
+                    deflate_raw_fallback_pending = False
                 except zlib.error as exc:
-                    raise httpx.DecodingError("Invalid compressed SSE stream") from exc
+                    if deflate_raw_fallback_pending:
+                        deflate_raw_fallback_pending = False
+                        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                        try:
+                            decoded = decomp.decompress(pending, MAX_SSE_LINE_BYTES)
+                        except zlib.error as raw_exc:
+                            raise httpx.DecodingError("Invalid compressed SSE stream") from raw_exc
+                    else:
+                        raise httpx.DecodingError("Invalid compressed SSE stream") from exc
                 if decoded:
                     buf.extend(decoded)
                     for ln in _extract_lines():

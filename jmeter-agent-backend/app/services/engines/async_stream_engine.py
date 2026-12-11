@@ -428,28 +428,52 @@ class AsyncStreamEngine:
             info.error_message = str(exc)
         finally:
             stop_event.set()
-            if progress_task is not None:
-                progress_task.cancel()
-                await asyncio.gather(progress_task, return_exceptions=True)
-            for task in entry["tasks"]:
-                if not task.done():
-                    task.cancel()
-            if entry["tasks"]:
-                await asyncio.gather(*entry["tasks"], return_exceptions=True)
-            await stream_writer.close()
-            if stream_writer.writer_errors and info.status == TestExecutionStatus.COMPLETED:
-                info.status = TestExecutionStatus.FAILED
-                info.error_message = f"Sample writer error: {stream_writer.writer_errors[0]}"
-            if not client.is_closed:
-                await client.aclose()
-            _append_log(
-                f"END execution_id={execution_id} status={info.status.value} "
-                f"samples={stream_writer.sample_count} error={info.error_message or 'none'}"
-            )
-            if log_file is not None:
-                log_file.close()
-            info.end_time = datetime.now()
-            self._running.pop(execution_id, None)
+            cleanup_cancel: Optional[asyncio.CancelledError] = None
+            try:
+                if progress_task is not None:
+                    progress_task.cancel()
+                    try:
+                        await asyncio.gather(progress_task, return_exceptions=True)
+                    except asyncio.CancelledError as exc:
+                        cleanup_cancel = cleanup_cancel or exc
+                for task in entry["tasks"]:
+                    if not task.done():
+                        task.cancel()
+                if entry["tasks"]:
+                    try:
+                        await asyncio.gather(*entry["tasks"], return_exceptions=True)
+                    except asyncio.CancelledError as exc:
+                        cleanup_cancel = cleanup_cancel or exc
+                try:
+                    await stream_writer.close()
+                except asyncio.CancelledError as exc:
+                    cleanup_cancel = cleanup_cancel or exc
+                except Exception:
+                    logger.warning("stream_writer.close failed for %s", execution_id, exc_info=True)
+                if stream_writer.writer_errors and info.status == TestExecutionStatus.COMPLETED:
+                    info.status = TestExecutionStatus.FAILED
+                    info.error_message = f"Sample writer error: {stream_writer.writer_errors[0]}"
+                if not client.is_closed:
+                    try:
+                        await client.aclose()
+                    except asyncio.CancelledError as exc:
+                        cleanup_cancel = cleanup_cancel or exc
+                    except Exception:
+                        logger.warning("client.aclose failed for %s", execution_id, exc_info=True)
+            finally:
+                _append_log(
+                    f"END execution_id={execution_id} status={info.status.value} "
+                    f"samples={stream_writer.sample_count} error={info.error_message or 'none'}"
+                )
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except Exception:
+                        pass
+                info.end_time = datetime.now()
+                self._running.pop(execution_id, None)
+            if cleanup_cancel is not None:
+                raise cleanup_cancel
 
         return info
 
