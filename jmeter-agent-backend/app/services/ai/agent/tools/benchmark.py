@@ -548,15 +548,30 @@ async def run_mcp_benchmark(
             from app.services.db_store import db_store
             from app.services.storage import store
 
-            store.delete_test_plan(plan_info["test_plan_id"])
-            try:
-                await db_store.delete_test_plan(plan_info["test_plan_id"])
-            except Exception:
-                pass
-            try:
-                Path(plan_info["jmx_path"]).unlink(missing_ok=True)
-            except OSError:
-                pass
+            plan_id = plan_info["test_plan_id"]
+            referenced = any(
+                getattr(exe, "test_plan_id", None) == plan_id
+                for exe in store.executions.values()
+            )
+            if not referenced:
+                try:
+                    existing = await db_store.list_executions(test_plan_id=plan_id, limit=1)
+                    referenced = bool(existing.get("executions"))
+                except Exception:
+                    referenced = True
+            if not referenced:
+                db_deleted = False
+                try:
+                    await db_store.delete_test_plan(plan_id)
+                    db_deleted = True
+                except Exception:
+                    pass
+                if db_deleted:
+                    store.delete_test_plan(plan_id)
+                    try:
+                        Path(plan_info["jmx_path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
             raise
         return {
             "execution_id": execution.id,

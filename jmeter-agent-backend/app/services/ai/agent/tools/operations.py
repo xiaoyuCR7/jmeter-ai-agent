@@ -67,9 +67,9 @@ def _parse_iso_utc(value) -> Optional[datetime]:
             return None
     else:
         return None
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 async def list_executions(

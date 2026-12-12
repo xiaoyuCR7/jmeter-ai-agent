@@ -185,6 +185,7 @@ async def test_run_mcp_benchmark_jmeter_cleans_up_plan_on_submit_error(monkeypat
     del_db = AsyncMock(return_value=True)
     monkeypatch.setattr(storage.store, "delete_test_plan", del_mem)
     monkeypatch.setattr(db_store.db_store, "delete_test_plan", del_db)
+    monkeypatch.setattr(db_store.db_store, "list_executions", AsyncMock(return_value={"executions": []}))
 
     with pytest.raises(RuntimeError, match="submit boom"):
         await benchmark_tools.run_mcp_benchmark(
@@ -196,3 +197,25 @@ async def test_run_mcp_benchmark_jmeter_cleans_up_plan_on_submit_error(monkeypat
     del_mem.assert_called_once_with("plan-orphan-1")
     del_db.assert_awaited_once_with("plan-orphan-1")
     assert not jmx_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_list_executions_leaves_duration_none_for_naive_timestamps(monkeypatch):
+    fake_raw = {
+        "executions": [
+            {
+                "id": "exec-naive",
+                "project_id": "proj-1",
+                "test_plan_id": "plan-1",
+                "status": "completed",
+                "start_time": "2026-01-01T00:00:00",
+                "end_time": "2026-01-01T00:01:30",
+                "report_status": "ready",
+                "summary_data": {},
+            }
+        ],
+        "total": 1,
+    }
+    monkeypatch.setattr(operations_tools.db_store, "list_executions", AsyncMock(return_value=fake_raw))
+    res = await operations_tools.list_executions()
+    assert res["executions"][0]["duration_seconds"] is None
