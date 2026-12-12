@@ -120,8 +120,6 @@ async def test_trial_run_rejects_env_removed_after_approval(tmp_path):
             await trial_run.run(plan, expected_env_fingerprint=approved_fp)
     finally:
         store.projects.pop(project_id, None)
-
-
 @pytest.mark.parametrize("tool_name", ["execute_test", "execute_distributed"])
 def test_execute_tools_use_default_project_fallback_for_unregistered_jmx(tool_name):
     from pathlib import Path
@@ -201,3 +199,51 @@ async def test_start_verification_allows_legacy_no_threads_with_none_env_sentine
         assert kwargs["expected_env_fingerprint"] == none_fp
     finally:
         store.test_plans.pop(plan.id, None)
+
+
+@pytest.mark.parametrize("tool_name", ["execute_test", "execute_distributed"])
+def test_execute_tools_surface_default_production_env_in_policy_and_ticket_project(tool_name):
+    from pathlib import Path
+    from app.core.config import settings
+    from app.services.confirmations import _project_of
+    from app.services.policy import PolicyConfig, PolicyEvaluator
+
+    plans_dir = Path(settings.TEST_PLANS_DIR)
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    loose = plans_dir / f"loose_{tool_name}_prod.jmx"
+    loose.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?><jmeterTestPlan version="1.2"><hashTree><TestPlan testname="T" enabled="true"/><hashTree><ThreadGroup testname="TG" enabled="true"><stringProp name="ThreadGroup.num_threads">1</stringProp><stringProp name="ThreadGroup.ramp_time">1</stringProp><elementProp name="ThreadGroup.main_controller" elementType="LoopController"><stringProp name="LoopController.loops">1</stringProp></elementProp></ThreadGroup><hashTree><HTTPSamplerProxy testname="S" enabled="true"><stringProp name="HTTPSampler.domain">staging.example.com</stringProp></HTTPSamplerProxy><hashTree/></hashTree></hashTree></hashTree></jmeterTestPlan>',
+        encoding="utf-8",
+    )
+
+    prod_env = EnvironmentConfig(
+        id="env_default_prod",
+        name="Default Prod",
+        kind="production",
+        base_url="https://api.example.com",
+    )
+    prev_default = store.projects.get("default")
+    store.projects["default"] = ProjectInfo(
+        id="default",
+        name="Default Workspace",
+        environments=ProjectEnvironments(active_id=prod_env.id, environments=[prod_env]),
+    )
+    try:
+        evaluator = PolicyEvaluator(
+            PolicyConfig(
+                allowed_hosts=["api.example.com", "staging.example.com"],
+                denied_hosts=[],
+                auto_approve_tools=[tool_name],
+            )
+        )
+        decision = evaluator.evaluate(tool_name, {"jmx_path": str(loose)})
+        assert decision.action == "require_approval"
+        assert decision.matched_rule == "production_environment"
+        assert "Default Prod" in decision.reason
+        assert _project_of({"jmx_path": str(loose)}, tool_name) == "Default Workspace"
+    finally:
+        loose.unlink(missing_ok=True)
+        if prev_default is not None:
+            store.projects["default"] = prev_default
+        else:
+            store.projects.pop("default", None)

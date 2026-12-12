@@ -587,7 +587,7 @@ def _inspect_plan_context(
         except ValueError:
             pass
 
-    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
+    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark", "execute_test", "execute_distributed"):
         project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     _, active_env = active_environment(project)
