@@ -25,7 +25,7 @@
         <span class="muted">· {{ result.duration_seconds }}s{{ result.environment ? ` · ${L('环境', 'environment')} ${result.environment}` : '' }}</span>
       </p>
 
-      <el-table v-if="result.samples.length" :data="result.samples" size="small" row-key="label" max-height="320">
+      <el-table v-if="result.samples?.length" :data="result.samples" size="small" max-height="320">
         <el-table-column type="expand">
           <template #default="{ row }">
             <div class="detail">
@@ -52,7 +52,7 @@
           <template #default="{ row }"><span class="num">{{ row.elapsed_ms }} ms</span></template>
         </el-table-column>
         <el-table-column :label="L('说明', 'Message')" min-width="160">
-          <template #default="{ row }">{{ row.failures[0] || row.message }}</template>
+          <template #default="{ row }">{{ row.failures?.[0] || row.message }}</template>
         </el-table-column>
       </el-table>
 
@@ -61,8 +61,8 @@
           {{ diagnosis ? L('重新诊断', 'Diagnose again') : L('让 AI 诊断失败原因', 'Ask AI why they failed') }}
         </el-button>
         <template v-if="diagnosis">
-          <div class="markdown" v-html="md.render(diagnosis.summary)"></div>
-          <ul v-if="diagnosis.advice.length" class="advice">
+          <div class="markdown" v-html="md.render(diagnosis.summary || '')"></div>
+          <ul v-if="diagnosis.advice?.length" class="advice">
             <li v-for="item in diagnosis.advice" :key="item">{{ item }}</li>
           </ul>
           <div v-for="fix in diagnosis.fixes" :key="fix.id" class="fix">
@@ -169,8 +169,8 @@ async function start() {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('试跑失败', 'The trial failed')))
   } finally {
-    trackPlanOp(id, -1)
-    if (sid === sessionId) running.value = false
+    if (!disposed) trackPlanOp(id, -1)
+    if (!disposed && sid === sessionId) running.value = false
   }
 }
 
@@ -178,6 +178,7 @@ async function diagnose() {
   const sid = sessionId
   const id = planId.value
   if (!id || busy.value) return
+  trackPlanOp(id, 1)
   diagnosing.value = true
   try {
     const res = await api.diagnoseTrial(id)
@@ -188,7 +189,8 @@ async function diagnose() {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('诊断失败', 'The diagnosis failed')))
   } finally {
-    if (sid === sessionId) diagnosing.value = false
+    if (!disposed) trackPlanOp(id, -1)
+    if (!disposed && sid === sessionId) diagnosing.value = false
   }
 }
 
@@ -207,8 +209,8 @@ async function apply(fix: TrialFix) {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('应用失败', 'Could not apply it')))
   } finally {
-    trackPlanOp(id, -1)
-    if (sid === sessionId) applying.value = null
+    if (!disposed) trackPlanOp(id, -1)
+    if (!disposed && sid === sessionId) applying.value = null
   }
 }
 </script>
