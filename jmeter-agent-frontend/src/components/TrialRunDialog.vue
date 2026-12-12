@@ -13,6 +13,8 @@
         {{ result ? L('再试跑一次', 'Run the trial again') : L('开始试跑', 'Start the trial') }}
       </el-button>
       <span v-if="running" class="muted">{{ L('压测机正在运行其它测试时会先排队', 'Waits in line while the load generator runs another test') }}</span>
+      <span v-else-if="isDiagnosingCurrent" class="muted">{{ L('AI 诊断正在进行中…', 'AI diagnosis is in progress…') }}</span>
+      <span v-else-if="isPlanOpPending" class="muted">{{ L('当前计划仍有操作进行中…', 'An operation is still running for this plan…') }}</span>
     </div>
 
     <template v-if="result">
@@ -57,7 +59,7 @@
       </el-table>
 
       <div v-if="result.failed" class="diagnosis">
-        <el-button :loading="diagnosing" :disabled="busy" @click="diagnose">
+        <el-button :loading="diagnosing || isDiagnosingCurrent" :disabled="busy" @click="diagnose">
           {{ diagnosis ? L('重新诊断', 'Diagnose again') : L('让 AI 诊断失败原因', 'Ask AI why they failed') }}
         </el-button>
         <template v-if="diagnosis">
@@ -111,9 +113,18 @@ const applied = ref<number[]>([])
 const running = ref(false)
 const diagnosing = ref(false)
 const applying = ref<number | null>(null)
+interface PlanSessionState {
+  result: TrialResult | null
+  diagnosis: TrialDiagnosis | null
+  applied: number[]
+}
+
 const pendingPlanOps = ref<Record<string, number>>({})
+const pendingDiagnosePlans = ref<Record<string, boolean>>({})
+const planStates = new Map<string, PlanSessionState>()
 const isPlanOpPending = computed(() => Boolean(planId.value && (pendingPlanOps.value[planId.value] || 0) > 0))
-const sessionBusy = computed(() => running.value || diagnosing.value || applying.value !== null)
+const isDiagnosingCurrent = computed(() => Boolean(planId.value && pendingDiagnosePlans.value[planId.value]))
+const sessionBusy = computed(() => running.value || diagnosing.value || isDiagnosingCurrent.value || applying.value !== null)
 const busy = computed(() => sessionBusy.value || isPlanOpPending.value)
 
 function trackPlanOp(id: string, delta: 1 | -1) {
@@ -125,15 +136,27 @@ function trackPlanOp(id: string, delta: 1 | -1) {
     pendingPlanOps.value = { ...pendingPlanOps.value, [id]: next }
   }
 }
+
+function setPlanDiagnosing(id: string, active: boolean) {
+  if (active) {
+    pendingDiagnosePlans.value = { ...pendingDiagnosePlans.value, [id]: true }
+  } else {
+    const { [id]: _removed, ...rest } = pendingDiagnosePlans.value
+    pendingDiagnosePlans.value = rest
+  }
+}
+
 let sessionId = 0
 let disposed = false
 
-function resetSession() {
+function resetSession(restorePlanId?: string) {
   sessionId++
-  result.value = diagnosis.value = null
-  applied.value = []
+  const cached = restorePlanId ? planStates.get(restorePlanId) : undefined
+  result.value = cached?.result ?? null
+  diagnosis.value = cached?.diagnosis ?? null
+  applied.value = cached ? [...cached.applied] : []
   running.value = false
-  diagnosing.value = false
+  diagnosing.value = Boolean(restorePlanId && pendingDiagnosePlans.value[restorePlanId])
   applying.value = null
 }
 
@@ -143,9 +166,11 @@ watch(() => [props.modelValue, props.initialPlanId], () => {
     return
   }
   planId.value = props.initialPlanId || props.plans[0]?.id || ''
-  resetSession()
+  resetSession(planId.value)
 }, { immediate: true })
-watch(planId, () => { resetSession() })
+watch(planId, (nextId) => {
+  if (props.modelValue) resetSession(nextId)
+})
 onUnmounted(() => { disposed = true; sessionId++ })
 
 const errorText = (e: any, fallback: string) => {
@@ -161,9 +186,11 @@ async function start() {
   running.value = true
   diagnosis.value = null
   applied.value = []
+  planStates.set(id, { result: result.value, diagnosis: null, applied: [] })
   try {
     const res = await api.trialRun(id)
-    if (disposed || sid !== sessionId) return
+    planStates.set(id, { result: res.data, diagnosis: null, applied: [] })
+    if (disposed || !props.modelValue || planId.value !== id) return
     result.value = res.data
   } catch (e: any) {
     if (disposed || sid !== sessionId) return
@@ -179,18 +206,26 @@ async function diagnose() {
   const id = planId.value
   if (!id || busy.value) return
   trackPlanOp(id, 1)
+  setPlanDiagnosing(id, true)
   diagnosing.value = true
   try {
     const res = await api.diagnoseTrial(id)
-    if (disposed || sid !== sessionId) return
+    const prev = planStates.get(id)
+    planStates.set(id, { result: prev?.result ?? result.value, diagnosis: res.data, applied: [] })
+    if (disposed || !props.modelValue || planId.value !== id) return
     diagnosis.value = res.data
     applied.value = []
   } catch (e: any) {
-    if (disposed || sid !== sessionId) return
+    if (disposed || (!props.modelValue && sid !== sessionId) || (props.modelValue && planId.value !== id)) return
     ElMessage.error(errorText(e, L('诊断失败', 'The diagnosis failed')))
   } finally {
-    if (!disposed) trackPlanOp(id, -1)
-    if (!disposed && sid === sessionId) diagnosing.value = false
+    if (!disposed) {
+      trackPlanOp(id, -1)
+      setPlanDiagnosing(id, false)
+    }
+    if (!disposed && (sid === sessionId || (props.modelValue && planId.value === id))) {
+      diagnosing.value = false
+    }
   }
 }
 
@@ -202,9 +237,13 @@ async function apply(fix: TrialFix) {
   applying.value = fix.id
   try {
     await api.applyTrialFix(id, fix.id)
-    if (disposed || sid !== sessionId) return
-    applied.value.push(fix.id)
-    emit('changed')
+    const prev = planStates.get(id)
+    if (prev && !prev.applied.includes(fix.id)) {
+      prev.applied = [...prev.applied, fix.id]
+    }
+    if (!disposed) emit('changed')
+    if (disposed || !props.modelValue || planId.value !== id) return
+    if (!applied.value.includes(fix.id)) applied.value.push(fix.id)
   } catch (e: any) {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('应用失败', 'Could not apply it')))

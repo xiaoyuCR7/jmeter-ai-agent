@@ -229,7 +229,7 @@
       
       <template #footer>
         <el-button @click="dialogVisible = false">{{ t('settings.cancel') }}</el-button>
-        <el-button type="primary" @click="handleSubmit" :loading="submitting">
+        <el-button type="primary" @click="handleSubmit" :loading="submitting || mutatingConfig" :disabled="mutatingConfig">
           {{ isEdit ? t('settings.save') : t('settings.add') }}
         </el-button>
       </template>
@@ -285,6 +285,7 @@ const customModelConfigs = computed(() => {
 const dialogVisible = ref(false)
 const isEdit = ref(false)
 const submitting = ref(false)
+const mutatingConfig = ref(false)
 const testing = ref(false)
 const formRef = ref<any>(null)
 let disposed = false
@@ -526,14 +527,17 @@ const openEditDialog = (row: any) => {
 }
 
 const handleSubmit = async () => {
-  if (submitting.value) return
+  if (submitting.value || mutatingConfig.value) return
   const seq = dialogSeq
   const editing = isEdit.value
   const targetId = form.value.id
   submitting.value = true
+  let startedMutation = false
   try {
     const valid = await formRef.value?.validate().catch(() => false)
     if (!valid || disposed || seq !== dialogSeq) return
+    mutatingConfig.value = true
+    startedMutation = true
 
     const provider = currentProvider.value
     const model = form.value.model.trim()
@@ -569,6 +573,7 @@ const handleSubmit = async () => {
     const msg = error.response?.data?.detail || (editing ? t('settings.message.updateFailed') : t('settings.message.addFailed'))
     ElMessage.error(msg)
   } finally {
+    if (startedMutation) mutatingConfig.value = false
     if (!disposed && seq === dialogSeq) submitting.value = false
   }
 }
