@@ -437,7 +437,9 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
     if existing:
         metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
         metadata.pop('retired_reason', None)
-        return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+        updated = lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+        if updated is not None:
+            return updated
     doc = Lesson(id=doc_id, doc_type=kind, module=project_id, title=title, content=content,
                  keywords=labels, source_execution_id=source_execution_id, source_plan_id=source_plan_id,
                  metadata={'status': 'active', 'cited_count': 0, 'created_by': 'user', 'reviewed_at': now})
@@ -449,8 +451,9 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
             raise
         metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
         metadata.pop('retired_reason', None)
-        return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
-    return lesson_store.get(doc_id)
+        updated = lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+        return updated if updated is not None else (lesson_store.get(doc_id) or doc)
+    return lesson_store.get(doc_id) or doc
 
 
 def project_ids() -> list[str]:

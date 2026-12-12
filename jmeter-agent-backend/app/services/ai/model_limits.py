@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from app.core.config import resolve_api_key
 from app.services.http_safety import _build_pinned_transport, _ip_is_blocked
 
 logger = logging.getLogger(__name__)
@@ -98,7 +99,7 @@ async def _resolve_pinned_transport(
 
 
 async def _ask_provider(config: dict, transport=None) -> Optional[int]:
-    model, key = config['model'], config.get('api_key') or ''
+    model, key = config['model'], resolve_api_key(config.get('api_key')) or ''
     is_anthropic = config.get('adapter_type') == 'anthropic'
     default_base = 'https://api.anthropic.com' if is_anthropic else 'https://api.openai.com/v1'
     base = _validated_api_base(config.get('api_base') or default_base)

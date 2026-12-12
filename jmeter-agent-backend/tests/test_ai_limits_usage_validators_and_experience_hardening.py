@@ -1,0 +1,145 @@
+"""Regression tests for model_limits, usage, watchdog_agent, validators, and experience hardening."""
+
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app.models.schemas import DetailedTestSummary, TestExecutionInfo, TestExecutionStatus
+from app.services.ai import model_limits, usage
+from app.services.ai.agents import watchdog_agent
+from app.services.ai.agents.watchdog_agent import WatchdogAgent
+from app.services.ai.memory import experience
+from app.services.ai.memory.validators import FactValidator
+
+
+@pytest.mark.asyncio
+async def test_model_limits_resolves_env_prefixed_api_key(monkeypatch):
+    monkeypatch.setenv('TEST_LIMITS_KEY', 'sk-resolved-secret')
+    captured_headers = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.update(dict(request.headers))
+        return httpx.Response(200, json={'data': [{'id': 'demo-model', 'context_window': 131072}]})
+
+    transport = httpx.MockTransport(handler)
+    size = await model_limits._ask_provider(
+        {
+            'model': 'demo-model',
+            'api_key': 'env:TEST_LIMITS_KEY',
+            'api_base': 'https://api.example.com/v1',
+            'adapter_type': 'openai',
+        },
+        transport=transport,
+    )
+    assert size == 131072
+    assert captured_headers.get('authorization') == 'Bearer sk-resolved-secret'
+
+
+def test_usage_record_handles_non_finite_bool_and_unparseable_values():
+    with usage.metered() as used:
+        usage.record(float('nan'), float('inf'))
+        usage.record(True, 'not-a-number')
+        usage.record('120', 45)
+    assert used == {'calls': 3, 'input_tokens': 120, 'output_tokens': 45}
+
+    resp = SimpleNamespace(
+        usage=SimpleNamespace(
+            input_tokens='100',
+            cache_creation_input_tokens=True,
+            cache_read_input_tokens=float('nan'),
+            output_tokens='50',
+        )
+    )
+    # Outside meter: should be a safe no-op even with weird values
+    usage.record_anthropic(resp)
+
+    with usage.metered() as used2:
+        usage.record_anthropic(resp)
+    assert used2 == {'calls': 1, 'input_tokens': 100, 'output_tokens': 50}
+
+
+@pytest.mark.asyncio
+async def test_watchdog_ignores_bool_and_non_finite_threads_and_targets(monkeypatch):
+    execution = TestExecutionInfo(
+        id='exec-wd-1',
+        project_id='proj-wd',
+        test_plan_id='plan-wd',
+        jmx_path='/tmp/wd.jmx',
+        status=TestExecutionStatus.COMPLETED,
+        summary=DetailedTestSummary(
+            total_requests=100,
+            failed_requests=0,
+            error_rate=0.0,
+            avg_response_time=120.0,
+            min_response_time=10.0,
+            max_response_time=500.0,
+            throughput=50.0,
+            received_bytes_per_sec=0.0,
+            sent_bytes_per_sec=0.0,
+            percentiles={'p95': 300.0},
+        ),
+        context_snapshot={'test_config': {'concurrent_users': float('inf')}},
+    )
+
+    monkeypatch.setattr(watchdog_agent.store, 'get_execution', lambda eid: execution if eid == 'exec-wd-1' else None)
+
+    async def fake_build_evidence(*_a, **_kw):
+        return SimpleNamespace(load_generator=None, requirements=None, throughput_cap=None, baseline=None, previous=None)
+
+    monkeypatch.setattr(watchdog_agent.evidence_service, 'build_evidence', fake_build_evidence)
+    monkeypatch.setattr(watchdog_agent, '_compute_gate', lambda _ev: ('FAIL', ['regression']))
+    monkeypatch.setattr(
+        watchdog_agent,
+        '_collect_regressions',
+        lambda _ev: [{'metric': 'p95_response_time', 'expected': True, 'operator': 'lte'}],
+    )
+    monkeypatch.setattr(watchdog_agent, '_build_git_correlation', lambda *_a, **_kw: ({}, []))
+
+    agent = WatchdogAgent()
+    report = await agent.investigate('exec-wd-1', deterministic_only=True, persist_hypotheses=False)
+    assert report.gate_status == 'FAIL'
+    assert report.root_cause_hypotheses
+    assert report.root_cause_hypotheses[0].get('prediction') is None
+
+
+def test_fact_validator_rejects_bool_and_non_finite_values():
+    assert FactValidator._finite_float(True) is None
+    assert FactValidator._finite_float(False) is None
+    assert FactValidator._finite_float(float('nan')) is None
+    assert FactValidator._finite_float(float('inf')) is None
+    assert FactValidator._finite_float(42) == 42.0
+
+    vals = FactValidator._values(
+        [{'avg_response_time': True}, {'avg_response_time': float('inf')}, {'avg_response_time': 125.5}],
+        'avg_response_time',
+    )
+    assert vals == [125.5]
+    assert FactValidator._matches(float('nan'), 100.0, 'avg_response_time', 10.0, 0.05) is False
+    assert FactValidator._matches(100.0, float('inf'), 'avg_response_time', 10.0, 0.05) is False
+
+
+def test_experience_save_recovers_when_concurrent_delete_returns_none_from_update(monkeypatch):
+    stored = {}
+
+    class FakeStore:
+        def __init__(self):
+            self.first_get = True
+
+        def get(self, doc_id):
+            if self.first_get:
+                self.first_get = False
+                return SimpleNamespace(id=doc_id, metadata={'status': 'active', 'retired_reason': 'old'})
+            return stored.get(doc_id)
+
+        def update(self, doc_id, **kwargs):
+            return None
+
+        def add(self, doc):
+            stored[doc.id] = doc
+
+    monkeypatch.setattr(experience, 'lesson_store', FakeStore())
+    saved = experience.save('proj-1', 'known_issue', 'Cache stampede', 'Use singleflight', ['cache'])
+    assert saved is not None
+    assert saved.title == 'Cache stampede'
+    assert saved.id in stored
