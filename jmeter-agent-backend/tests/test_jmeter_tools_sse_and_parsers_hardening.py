@@ -22,7 +22,7 @@ async def test_read_test_log_rejects_directory_and_invalid_lines(tmp_path, monke
     assert 'error' in dir_res and dir_res['log'] == ''
 
     log_file = tmp_path / 'test.log'
-    log_file.write_text('line1\nline2\n', encoding='utf-8')
+    log_file.write_text('line1\nline2\n', encoding='utf-8', newline='\n')
 
     # Invalid lines (bool or out of range) should return structured error instead of raising ValueError
     bool_res = await jmeter_tools.read_test_log(str(log_file), lines=True)
@@ -111,7 +111,7 @@ async def test_run_guard_handles_unicode_superscript_digit_elapsed(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_distributed_executor_caps_explicit_remote_engines(monkeypatch):
+async def test_distributed_executor_rejects_oversized_explicit_remote_engines(monkeypatch):
     monkeypatch.setattr(settings, 'JMETER_DISTRIBUTED_MAX_ENGINES', 2)
     captured = {}
 
@@ -121,5 +121,9 @@ async def test_distributed_executor_caps_explicit_remote_engines(monkeypatch):
             return {'ok': True}
 
     dist = DistributedExecutor(executor=FakeExecutor())
-    await dist.execute('/tmp/plan.jmx', 'exec-1', remote_engines=[' 10.0.0.1 ', '', '10.0.0.2', '10.0.0.3'])
+    with pytest.raises(ValueError, match='Too many remote engines'):
+        await dist.execute('/tmp/plan.jmx', 'exec-1', remote_engines=[' 10.0.0.1 ', '', '10.0.0.2', '10.0.0.3'])
+    assert 'remote_engines' not in captured
+
+    await dist.execute('/tmp/plan.jmx', 'exec-2', remote_engines=[' 10.0.0.1 ', '', '10.0.0.2'])
     assert captured['remote_engines'] == ['10.0.0.1', '10.0.0.2']
