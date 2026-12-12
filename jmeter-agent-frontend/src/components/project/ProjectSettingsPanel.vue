@@ -218,6 +218,7 @@
 
 <script lang="ts">
 const projectInfoSaves = new Map<string, Promise<void>>()
+const projectInfoSaveGen = new Map<string, number>()
 // Auto-saves and edit dialog updates send environment records, so serialize per project+env.
 const envSaves = new Map<string, Promise<void>>()
 </script>
@@ -394,17 +395,29 @@ async function waitPendingEnvSaves(id: string) {
   }
 }
 
+async function waitPendingProjectInfoSaves(id: string) {
+  while (true) {
+    const pendingSave = projectInfoSaves.get(id)
+    if (!pendingSave) return
+    await pendingSave
+  }
+}
+
 async function loadProject() {
   const id = projectId.value
   const seq = ++projectSeq
   try {
-    const pendingSave = projectInfoSaves.get(id)
-    if (pendingSave) {
-      await pendingSave
-      if (disposed || seq !== projectSeq || id !== projectId.value) return
-    }
-    const res = await api.getProject(id)
+    await waitPendingProjectInfoSaves(id)
     if (disposed || seq !== projectSeq || id !== projectId.value) return
+    const saveGen = projectInfoSaveGen.get(id) || 0
+    const res = await api.getProject(id)
+    if (
+      disposed ||
+      seq !== projectSeq ||
+      id !== projectId.value ||
+      projectInfoSaves.has(id) ||
+      (projectInfoSaveGen.get(id) || 0) !== saveGen
+    ) return
     projectForm.name = res.data.name || ''
     projectForm.description = res.data.description || ''
   } catch (e: any) {
@@ -453,6 +466,7 @@ async function saveProjectInfo() {
   const prev = projectInfoSaves.get(id) || Promise.resolve()
   const run = prev.then(() => api.updateProject(id, payload))
   const settled = run.then(() => {}, () => {})
+  projectInfoSaveGen.set(id, (projectInfoSaveGen.get(id) || 0) + 1)
   projectInfoSaves.set(id, settled)
   settled.finally(() => {
     if (projectInfoSaves.get(id) === settled) projectInfoSaves.delete(id)
