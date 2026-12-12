@@ -247,3 +247,23 @@ def test_execute_tools_surface_default_production_env_in_policy_and_ticket_proje
             store.projects["default"] = prev_default
         else:
             store.projects.pop("default", None)
+@pytest.mark.parametrize("tool_name", ["execute_test", "execute_distributed"])
+def test_project_of_prefers_test_plans_subdir_over_default_fallback(tool_name):
+    from pathlib import Path
+    from app.core.config import settings
+    from app.services.confirmations import _project_of
+
+    proj_dir = Path(settings.TEST_PLANS_DIR) / "proj_subdir_attr"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    sub_jmx = proj_dir / f"unreg_{tool_name}.jmx"
+    sub_jmx.write_text("<jmeterTestPlan/>", encoding="utf-8")
+    store.projects["proj_subdir_attr"] = ProjectInfo(id="proj_subdir_attr", name="Subdir Project")
+    try:
+        assert _project_of({"jmx_path": str(sub_jmx)}, tool_name) == "Subdir Project"
+    finally:
+        sub_jmx.unlink(missing_ok=True)
+        try:
+            proj_dir.rmdir()
+        except OSError:
+            pass
+        store.projects.pop("proj_subdir_attr", None)

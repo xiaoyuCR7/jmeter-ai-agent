@@ -158,9 +158,16 @@ def _project_of(arguments: dict, tool_name: str | None = None) -> str | None:
     """The project a call acts on, so the user can tell which one is being asked about."""
     from app.services.storage import store
     project_id = arguments.get('project_id')
-    _, plan = resolve_jmx_path(arguments)
+    resolved_path, plan = resolve_jmx_path(arguments)
     if (not isinstance(project_id, str) or not project_id.strip()) and plan is not None:
         project_id = plan.project_id
+    if (not isinstance(project_id, str) or not project_id.strip()) and resolved_path:
+        try:
+            rel = Path(resolved_path).resolve().relative_to(Path(settings.TEST_PLANS_DIR).resolve())
+            if len(rel.parts) >= 2 and rel.parts[0] in store.projects:
+                project_id = rel.parts[0]
+        except ValueError:
+            pass
     if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in (
         'run_llm_benchmark',
         'run_mcp_benchmark',
