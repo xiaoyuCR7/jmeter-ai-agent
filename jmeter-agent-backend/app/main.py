@@ -192,8 +192,9 @@ class UIAssets(StaticFiles):
             return Response(_RELOAD_ONCE, media_type='text/javascript', headers={'Cache-Control': 'no-store'})
 
 
-if os.path.exists(frontend_dist):
-    app.mount("/assets", UIAssets(directory=os.path.join(frontend_dist, "assets")), name="assets")
+assets_dir = os.path.join(frontend_dist, "assets")
+if os.path.isdir(assets_dir):
+    app.mount("/assets", UIAssets(directory=assets_dir), name="assets")
 
 
 def _app_page(index_path: str) -> FileResponse:

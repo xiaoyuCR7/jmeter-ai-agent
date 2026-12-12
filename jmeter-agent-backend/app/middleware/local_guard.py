@@ -116,8 +116,8 @@ class OriginGuardMiddleware:
             connection = HTTPConnection(scope)
             origin = connection.headers.get('origin')
             method = scope.get('method', 'GET')
-            same_origin = str(connection.base_url).rstrip('/').replace('ws://', 'http://').replace('wss://', 'https://')
-            allowed_same_origins = {same_origin}
+            base_scheme = {'ws': 'http', 'wss': 'https'}.get(connection.base_url.scheme, connection.base_url.scheme)
+            allowed_same_origins = {f"{base_scheme}://{connection.base_url.netloc}"} if connection.base_url.netloc else set()
             raw_xfp = (connection.headers.get('x-forwarded-proto') or '').split(',')[0].strip().lower()
             if raw_xfp in ('http', 'https') and connection.base_url.netloc:
                 allowed_same_origins.add(f"{raw_xfp}://{connection.base_url.netloc}")

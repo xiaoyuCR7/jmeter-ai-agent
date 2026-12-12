@@ -75,9 +75,10 @@ onUnmounted(() => {
 
 async function previewCSV() {
   const seq = ++previewSeq
+  const targetPath = props.config.filePath
   try {
-    const res = await api.previewCSV(props.config.filePath, 5)
-    if (disposed || seq !== previewSeq) return
+    const res = await api.previewCSV(targetPath, 5)
+    if (disposed || seq !== previewSeq || props.config.filePath !== targetPath) return
     if (res.data) {
       const columns: string[] = Array.isArray(res.data.columns) ? res.data.columns : []
       const rows: string[][] = Array.isArray(res.data.rows) ? res.data.rows : []

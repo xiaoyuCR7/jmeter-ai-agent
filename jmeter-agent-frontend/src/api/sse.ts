@@ -4,6 +4,7 @@ export async function readEvents(response: Response, onEvent: (data: any) => voi
   if (!reader) throw new Error('No response body')
   const decoder = new TextDecoder()
   let buffer = ''
+  let completed = false
   try {
     while (true) {
       const { done, value } = await reader.read()
@@ -21,9 +22,21 @@ export async function readEvents(response: Response, onEvent: (data: any) => voi
         }
         onEvent(parsed)
       }
-      if (done) return
+      if (done) {
+        completed = true
+        return
+      }
     }
   } finally {
-    reader.releaseLock()
+    if (!completed && typeof reader.cancel === 'function') {
+      try {
+        await reader.cancel()
+      } catch {
+        // Ignore cancellation errors during stream cleanup
+      }
+    }
+    if (typeof reader.releaseLock === 'function') {
+      reader.releaseLock()
+    }
   }
 }
