@@ -155,15 +155,32 @@ async def delete_project(project_id: str):
     store.projects.pop(project_id, None)
     plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
     for plan in plans:
-        if plan.jmx_path and os.path.isfile(plan.jmx_path):
-            real_jmx = os.path.realpath(plan.jmx_path)
-            try:
-                inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
-            except ValueError:
-                inside = False
-            if inside:
-                os.remove(real_jmx)
-    if os.path.exists(project_dir):
+        if plan.jmx_path and (os.path.islink(plan.jmx_path) or os.path.isfile(plan.jmx_path)):
+            if os.path.islink(plan.jmx_path):
+                link_parent = os.path.realpath(os.path.dirname(os.path.abspath(plan.jmx_path)))
+                try:
+                    parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
+                except ValueError:
+                    parent_inside = False
+                if parent_inside:
+                    os.unlink(plan.jmx_path)
+            else:
+                real_jmx = os.path.realpath(plan.jmx_path)
+                try:
+                    inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
+                except ValueError:
+                    inside = False
+                if inside:
+                    os.remove(real_jmx)
+    if os.path.islink(project_dir):
+        link_parent = os.path.realpath(os.path.dirname(os.path.abspath(project_dir)))
+        try:
+            parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
+        except ValueError:
+            parent_inside = False
+        if parent_inside:
+            os.unlink(project_dir)
+    elif os.path.exists(project_dir):
         real_proj = os.path.realpath(project_dir)
         try:
             inside_proj = real_proj != plans_root and os.path.commonpath([real_proj, plans_root]) == plans_root

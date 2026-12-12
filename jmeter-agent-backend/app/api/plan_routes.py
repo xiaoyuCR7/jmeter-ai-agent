@@ -242,15 +242,24 @@ async def delete_test_plan(plan_id: str):
         if plan is None:
             raise HTTPException(status_code=404, detail="Test plan not found")
         await _delete_test_plan_from_db(plan_id)
-        if plan.jmx_path and os.path.isfile(plan.jmx_path):
+        if plan.jmx_path and (os.path.islink(plan.jmx_path) or os.path.isfile(plan.jmx_path)):
             plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
-            real_jmx = os.path.realpath(plan.jmx_path)
-            try:
-                inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
-            except ValueError:
-                inside = False
-            if inside:
-                os.remove(real_jmx)
+            if os.path.islink(plan.jmx_path):
+                link_parent = os.path.realpath(os.path.dirname(os.path.abspath(plan.jmx_path)))
+                try:
+                    parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
+                except ValueError:
+                    parent_inside = False
+                if parent_inside:
+                    os.unlink(plan.jmx_path)
+            else:
+                real_jmx = os.path.realpath(plan.jmx_path)
+                try:
+                    inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
+                except ValueError:
+                    inside = False
+                if inside:
+                    os.remove(real_jmx)
     return {"success": True}
 
 
