@@ -439,18 +439,23 @@ const prevStep = () => {
 let generateSeq = 0
 let projectBaseUrlSeq = 0
 
-async function loadProjectBaseUrl() {
+async function loadProjectBaseUrl(): Promise<boolean> {
   const targetProjectId = projectId.value || ''
   const seq = ++projectBaseUrlSeq
-  if (!targetProjectId) return
+  if (!targetProjectId) return true
+  const initialBaseUrl = form.value.base_url
   try {
     const projectRes = await api.getProject(targetProjectId)
-    if (disposed || seq !== projectBaseUrlSeq || (projectId.value || '') !== targetProjectId) return
+    if (disposed || seq !== projectBaseUrlSeq || (projectId.value || '') !== targetProjectId) return false
     const project = projectRes.data
-    if (project?.environment?.base_url) {
+    if (project?.environment?.base_url && form.value.base_url === initialBaseUrl) {
       form.value.base_url = project.environment.base_url
     }
-  } catch { /* project may not exist yet */ }
+    return true
+  } catch {
+    /* project may not exist yet */
+    return !disposed && seq === projectBaseUrlSeq && (projectId.value || '') === targetProjectId
+  }
 }
 
 const generatePlan = async () => {
@@ -507,7 +512,7 @@ onMounted(async () => {
   loadModels()
 
   // Load project data if projectId is in route params
-  await loadProjectBaseUrl()
+  if (!await loadProjectBaseUrl()) return
 
   const templateId = route.query.template as string
   if (templateId) {
