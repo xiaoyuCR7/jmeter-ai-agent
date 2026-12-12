@@ -169,7 +169,7 @@ async function save() {
   const token = ++saveToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
   const payload: MonitoringConfig = {
-    prometheus_url: draft.value.prometheus_url,
+    ...draft.value,
     queries: draft.value.queries.map(q => ({ ...q })),
   }
   saving.value = true
@@ -213,14 +213,26 @@ async function remove() {
         L('停用监控', 'Disable monitoring'), { type: 'warning' })
     } catch { return }
     if (!isCurrent()) return
-    try {
-      await api.deleteMonitoring(id)
-      if (!isCurrent()) return
-      await load()
-    } catch (e: any) {
-      if (!isCurrent()) return
-      ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
-    }
+    const prev = saveChains.get(id) || Promise.resolve()
+    const run = prev.then(async () => {
+      try {
+        await api.deleteMonitoring(id)
+        if (isCurrent()) {
+          await load()
+        } else if (!disposed && id === props.projectId && !dirty.value) {
+          load()
+        }
+      } catch (e: any) {
+        if (!isCurrent()) return
+        ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
+      }
+    })
+    const settled = run.catch(() => {})
+    saveChains.set(id, settled)
+    settled.finally(() => {
+      if (saveChains.get(id) === settled) saveChains.delete(id)
+    })
+    await run
   } finally {
     if (isCurrent()) removing = false
   }
