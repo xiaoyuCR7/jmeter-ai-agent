@@ -82,6 +82,10 @@ const startWorkflow = async () => {
     return
   }
 
+  importSeq++
+  importing.value = false
+  importResult.value = null
+
   workflowAbort?.abort()
   const controller = new AbortController()
   workflowAbort = controller
@@ -196,6 +200,14 @@ let disposed = false
 
 async function importOpenApi() {
   if (importing.value || !openApiUrl.value.trim()) return
+  workflowRunId++
+  workflowAbort?.abort()
+  workflowAbort = null
+  workflowRunning.value = false
+  workflowLoading.value = false
+  workflowSteps.value = []
+  workflowResult.value = null
+  importResult.value = null
   const seq = ++importSeq
   importing.value = true
   try {
@@ -243,7 +255,7 @@ function reviewRequirements() {
   const state: HistoryState = {}
   if (doc) state.requirementsDoc = doc
   if (draft?.items?.length) state.requirementsDraft = JSON.parse(JSON.stringify(draft))
-  router.push({ path: `/projects/${result.value!.projectId}/requirements`, state })
+  router.push({ path: `/projects/${encodeURIComponent(result.value!.projectId)}/requirements`, state })
 }
 </script>
 

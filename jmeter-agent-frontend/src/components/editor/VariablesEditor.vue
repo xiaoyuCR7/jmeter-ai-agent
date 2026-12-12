@@ -71,8 +71,13 @@ const emit = defineEmits<{
 
 const fileInput = ref<HTMLInputElement | null>(null)
 let disposed = false
+let importSeq = 0
+let activeReader: FileReader | null = null
 onUnmounted(() => {
   disposed = true
+  importSeq += 1
+  activeReader?.abort()
+  activeReader = null
 })
 
 const variables = computed({
@@ -120,17 +125,20 @@ function exportCSV() {
     v['Argument.value'] || '',
     v['Argument.desc'] || '',
   ])
-  const csv = [header.join(','), ...rows.map(r => r.map(c => `"${c.replace(/"/g, '""')}"`).join(','))].join('\n')
-  
+  const csv = [header.join(','), ...rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(','))].join('\n')
+
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = 'variables.csv'
   document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
   ElMessage.success(t('editor.variables.exportSuccess'))
 }
 
@@ -144,14 +152,19 @@ function handleImport(event: Event) {
   if (!file) return
 
   const targetModel = props.modelValue
+  const seq = ++importSeq
+  activeReader?.abort()
   const reader = new FileReader()
+  activeReader = reader
   reader.onerror = () => {
-    if (!disposed) {
+    if (activeReader === reader) activeReader = null
+    if (!disposed && seq === importSeq && props.modelValue === targetModel) {
       ElMessage.error(t('editor.variables.importError'))
     }
   }
   reader.onload = (e) => {
-    if (disposed || props.modelValue !== targetModel) return
+    if (activeReader === reader) activeReader = null
+    if (disposed || seq !== importSeq || props.modelValue !== targetModel) return
     const content = typeof e.target?.result === 'string' ? e.target.result : ''
     try {
       const rows = content.split(/\r?\n/).filter(r => r.trim())
