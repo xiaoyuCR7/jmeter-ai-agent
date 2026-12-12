@@ -188,6 +188,7 @@ async function copy(key: string, text: string) {
 
 async function testConnection() {
   if (testing.value) return
+  statusSeq++
   testing.value = true
   try {
     const init = await api.instance.post('/mcp', {

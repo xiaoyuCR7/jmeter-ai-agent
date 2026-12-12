@@ -360,12 +360,12 @@ instance.interceptors.response.use(
 
     const signal = config.signal as AbortSignal | undefined
     if (signal?.aborted) {
-      return Promise.reject(error)
+      return Promise.reject(new axios.CanceledError('canceled', undefined, config))
     }
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => {
         clearTimeout(timer)
-        reject(error)
+        reject(new axios.CanceledError('canceled', undefined, config))
       }
       const timer = setTimeout(() => {
         signal?.removeEventListener('abort', onAbort)

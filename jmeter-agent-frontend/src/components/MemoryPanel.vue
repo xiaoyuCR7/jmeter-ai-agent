@@ -27,7 +27,7 @@
         :title="L('这个项目还没有经验', 'This project has no lessons yet')"
         :description="L('在报告的 AI 分析里把确认过的结论“存为经验”，之后的报告就会引用它。', 'Use “Save as lesson” on a conclusion in a report and later reports will cite it.')" />
 
-      <div v-if="overview.recently_refuted.length" class="block">
+      <div v-if="overview.recently_refuted?.length" class="block">
         <h4>{{ L('最近不成立的预测', 'Predictions that recently did not hold') }}</h4>
         <p v-for="hyp in overview.recently_refuted" :key="hyp.id" class="line">{{ hyp.statement }}<span class="muted"> — {{ hyp.notes }}</span></p>
       </div>
@@ -41,7 +41,7 @@
           <template #default="{ row }">
             <span :class="{ retired: row.status === 'retired' }">{{ row.title }}</span>
             <el-tag v-if="row.needs_review && row.status === 'active'" size="small" type="warning" class="tag">{{ L('需复核', 'Review') }}</el-tag>
-            <div class="labels">{{ row.labels.length ? row.labels.join('、') : L('整个项目', 'Whole project') }}</div>
+            <div class="labels">{{ row.labels?.length ? row.labels.join('、') : L('整个项目', 'Whole project') }}</div>
           </template>
         </el-table-column>
         <el-table-column :label="L('被引用', 'Used')" width="72" align="right"><template #default="{ row }"><span class="num">{{ row.cited_count }}</span></template></el-table-column>
@@ -87,6 +87,7 @@ async function load() {
   const id = projectId.value
   if (!id) return
   const seq = ++loadSeq
+  busy.value = ''
   loading.value = true
   try {
     const [summary, list] = await Promise.all([api.getMemoryOverview(id), api.getProjectLessons(id)])
@@ -104,16 +105,17 @@ async function load() {
 async function toggle(row: any) {
   if (busy.value) return
   const id = projectId.value
+  const seq = loadSeq
   busy.value = row.id
   try {
     const res = await api.setLessonStatus(row.id, row.status === 'active' ? 'retired' : 'active')
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== loadSeq || id !== projectId.value) return
     Object.assign(row, res.data)
   } catch (e: any) {
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== loadSeq || id !== projectId.value) return
     ElMessage.error(e.response?.data?.detail || L('操作失败', 'That did not work'))
   } finally {
-    if (!disposed && busy.value === row.id) busy.value = ''
+    if (!disposed && seq === loadSeq && busy.value === row.id) busy.value = ''
   }
 }
 
