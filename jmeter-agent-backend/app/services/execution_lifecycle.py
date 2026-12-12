@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import uuid
@@ -35,6 +36,20 @@ from app.services.jmeter.test_scheduler import get_scheduler
 
 logger = logging.getLogger(__name__)
 ENVIRONMENT_FILE = 'environment.json'
+
+
+def _parse_finite_int(raw, field_name: str, *, default: int = 0) -> int:
+    if raw is None or raw == '':
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f'{field_name} must be a finite number')
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{field_name} must be a finite number') from exc
+    if not math.isfinite(value):
+        raise ValueError(f'{field_name} must be a finite number')
+    return int(value)
 RUN_PROVENANCE_FILE = '.jmeter_agent_run'  # Which environment a run used, next to its results.
 
 
@@ -344,7 +359,9 @@ class ExecutionLifecycle:
             fingerprint = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
             run_content, applied = content, None
         # Never reuse an existing output directory, even when it has no DB row.
+        from app.services import notifications
         run_dir.mkdir(exist_ok=False)
+        callback_registered = False
         try:
             (run_dir / RUN_PROVENANCE_FILE).write_text(
                 json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
@@ -356,81 +373,76 @@ class ExecutionLifecycle:
                 (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
                     'id': active.id, 'name': active.name, 'kind': active.kind,
                     'prometheus_url': active.prometheus_url, **applied}, ensure_ascii=False), encoding='utf-8')
-        except BaseException:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            raise
-        source_path = str(path)
-        # Re-running a known snapshot preserves the original resource directory.
-        # Only a file inside the reports folder can be a snapshot; the comparison touches no disk, so
-        # thousands of earlier runs cost nothing here.
-        prior_policy_hosts: list[str] | None = None
-        prior_hosts_unparsed = False
-        if path.is_relative_to(root):
-            wanted = os.path.normcase(str(path))
-            for existing in store.executions.values():
-                if (existing.source_jmx_path and existing.jmx_path
-                        and os.path.normcase(os.path.abspath(existing.jmx_path)) == wanted):
-                    source_path = existing.source_jmx_path
-                    prior = existing.context_snapshot or {}
-                    if 'policy_source_hosts' in prior:
-                        prior_policy_hosts = list(prior.get('policy_source_hosts') or [])
-                        prior_hosts_unparsed = bool(prior.get('policy_source_hosts_unparsed'))
-                    break
-        context_snapshot = {
-            'project_id': plan.project_id, 'test_plan_id': plan.id, 'environment_id': environment_id,
-            'environment_fingerprint': fingerprint,
-            'test_config': plan.test_config.model_dump(mode='json'),
-        }
-        # Hosts from the bytes prepared for this run, not from the plan file as it may look later.
-        # A rerun of a snapshot keeps the hosts recorded for that earlier prepare.
-        if prior_policy_hosts is not None:
-            context_snapshot['policy_source_hosts'] = prior_policy_hosts
-            if prior_hosts_unparsed:
-                context_snapshot['policy_source_hosts_unparsed'] = True
-        else:
-            source_hosts, hosts_unparsed = _policy_source_hosts(content)
-            context_snapshot['policy_source_hosts'] = source_hosts
-            if hosts_unparsed:
-                context_snapshot['policy_source_hosts_unparsed'] = True
-        if threads is not None:
-            context_snapshot['test_config']['concurrent_users'] = threads
-        # The bytes about to run win over the plan record. A tree edit does not rewrite test_config,
-        # and analysis must not treat that stale record as the load that failed to arrive.
-        from app.services.evidence import resolve_run_load
-        try:
-            resolved, _load_note = resolve_run_load(run_content, context_snapshot['test_config'])
-        except (ValueError, OverflowError, TypeError):
-            resolved = context_snapshot['test_config']
-        context_snapshot['test_config'] = resolved
-        if purpose:
-            context_snapshot['purpose'] = purpose
-        if validated_callback_url:
-            from app.services import notifications
-            cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
-            if callback_tag:
-                cb_entry['tag'] = str(callback_tag)
-            context_snapshot['callback'] = cb_entry
-        if sanitized_git:
-            context_snapshot['git'] = sanitized_git
-        execution = TestExecutionInfo(
-            id=execution_id, project_id=plan.project_id, test_plan_id=plan.id,
-            status=TestExecutionStatus.PENDING, jmx_path=str(snapshot),
-            source_jmx_path=source_path, source_sha256=hashlib.sha256(run_content).hexdigest(),
-            context_snapshot=context_snapshot,
-            report_dir=str(run_dir), log_path=str(run_dir / 'jmeter.log'),
-        )
-        from app.services import notifications
-        try:
+            source_path = str(path)
+            # Re-running a known snapshot preserves the original resource directory.
+            # Only a file inside the reports folder can be a snapshot; the comparison touches no disk, so
+            # thousands of earlier runs cost nothing here.
+            prior_policy_hosts: list[str] | None = None
+            prior_hosts_unparsed = False
+            if path.is_relative_to(root):
+                wanted = os.path.normcase(str(path))
+                for existing in store.executions.values():
+                    if (existing.source_jmx_path and existing.jmx_path
+                            and os.path.normcase(os.path.abspath(existing.jmx_path)) == wanted):
+                        source_path = existing.source_jmx_path
+                        prior = existing.context_snapshot or {}
+                        if 'policy_source_hosts' in prior:
+                            prior_policy_hosts = list(prior.get('policy_source_hosts') or [])
+                            prior_hosts_unparsed = bool(prior.get('policy_source_hosts_unparsed'))
+                        break
+            context_snapshot = {
+                'project_id': plan.project_id, 'test_plan_id': plan.id, 'environment_id': environment_id,
+                'environment_fingerprint': fingerprint,
+                'test_config': plan.test_config.model_dump(mode='json'),
+            }
+            # Hosts from the bytes prepared for this run, not from the plan file as it may look later.
+            # A rerun of a snapshot keeps the hosts recorded for that earlier prepare.
+            if prior_policy_hosts is not None:
+                context_snapshot['policy_source_hosts'] = prior_policy_hosts
+                if prior_hosts_unparsed:
+                    context_snapshot['policy_source_hosts_unparsed'] = True
+            else:
+                source_hosts, hosts_unparsed = _policy_source_hosts(content)
+                context_snapshot['policy_source_hosts'] = source_hosts
+                if hosts_unparsed:
+                    context_snapshot['policy_source_hosts_unparsed'] = True
+            if threads is not None:
+                context_snapshot['test_config']['concurrent_users'] = threads
+            # The bytes about to run win over the plan record. A tree edit does not rewrite test_config,
+            # and analysis must not treat that stale record as the load that failed to arrive.
+            from app.services.evidence import resolve_run_load
+            try:
+                resolved, _load_note = resolve_run_load(run_content, context_snapshot['test_config'])
+            except (ValueError, OverflowError, TypeError):
+                resolved = context_snapshot['test_config']
+            context_snapshot['test_config'] = resolved
+            if purpose:
+                context_snapshot['purpose'] = purpose
+            if validated_callback_url:
+                cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
+                if callback_tag:
+                    cb_entry['tag'] = str(callback_tag)
+                context_snapshot['callback'] = cb_entry
+            if sanitized_git:
+                context_snapshot['git'] = sanitized_git
+            execution = TestExecutionInfo(
+                id=execution_id, project_id=plan.project_id, test_plan_id=plan.id,
+                status=TestExecutionStatus.PENDING, jmx_path=str(snapshot),
+                source_jmx_path=source_path, source_sha256=hashlib.sha256(run_content).hexdigest(),
+                context_snapshot=context_snapshot,
+                report_dir=str(run_dir), log_path=str(run_dir / 'jmeter.log'),
+            )
             if validated_callback_url:
                 notifications.register_execution_callback(
                     execution.id, validated_callback_url, project_id=plan.project_id
                 )
+                callback_registered = True
             else:
                 notifications.unregister_execution_callback(execution.id)
             await persist_execution(execution, create=True)
         except BaseException:
-            if validated_callback_url:
-                notifications.unregister_execution_callback(execution.id)
+            if callback_registered:
+                notifications.unregister_execution_callback(execution_id)
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
         if self._closed:
@@ -534,6 +546,8 @@ class ExecutionLifecycle:
 
         full_runtime_url = str(runtime_target_url or workload_spec.get('target_url') or '').strip()
         safe_spec = self._strip_sensitive_workload_keys(dict(workload_spec))
+        parsed_duration_seconds = _parse_finite_int(safe_spec.get('duration_seconds'), 'duration_seconds', default=0)
+        parsed_ramp_up_seconds = _parse_finite_int(safe_spec.get('ramp_up_seconds'), 'ramp_up_seconds', default=0)
         normalized_bytes = json.dumps(safe_spec, sort_keys=True, ensure_ascii=False, indent=2).encode('utf-8')
 
         root = Path(settings.REPORTS_DIR).resolve()
@@ -552,54 +566,54 @@ class ExecutionLifecycle:
                     'id': active.id, 'name': active.name, 'kind': active.kind,
                     'prometheus_url': active.prometheus_url,
                 }, ensure_ascii=False), encoding='utf-8')
+
+            kind_slug = str(safe_spec.get('workload_kind') or 'stream')
+            workload_identity = json.dumps(
+                {
+                    'kind': kind_slug,
+                    'protocol': str(safe_spec.get('protocol') or ''),
+                    'target_url': str(safe_spec.get('target_url') or ''),
+                    'model': str(safe_spec.get('model') or ''),
+                    'api_key_env': str(safe_spec.get('api_key_env') or ''),
+                    'prompt': safe_spec.get('prompt'),
+                    'prompts': safe_spec.get('prompts'),
+                    'system_prompt': safe_spec.get('system_prompt'),
+                    'messages': safe_spec.get('messages'),
+                    'max_tokens': safe_spec.get('max_tokens'),
+                    'temperature': safe_spec.get('temperature'),
+                    'include_usage': safe_spec.get('include_usage'),
+                    'extra_body': safe_spec.get('extra_body'),
+                    'tool_calls': safe_spec.get('tool_calls'),
+                    'session_mode': safe_spec.get('session_mode'),
+                    'mcp_session_mode': safe_spec.get('mcp_session_mode'),
+                },
+                sort_keys=True,
+                separators=(',', ':'),
+                ensure_ascii=False,
+            )
+            workload_sig = hashlib.sha256(workload_identity.encode('utf-8')).hexdigest()[:12]
+            plan_id = test_plan_id or (
+                f"native-{kind_slug}-{workload_sig}"
+                if project_id == 'default'
+                else f"native-{kind_slug}-{project_id}-{workload_sig}"
+            )
+            context_snapshot: dict = {
+                'project_id': project_id,
+                'test_plan_id': plan_id,
+                'environment_id': environment_id,
+                'environment_fingerprint': fingerprint,
+                'engine': engine,
+                'workload_kind': str(safe_spec.get('workload_kind') or 'llm_sse'),
+                'test_config': {
+                    'test_type': 'custom',
+                    'concurrent_users': req_concurrency,
+                    'duration_seconds': parsed_duration_seconds,
+                    'ramp_up_seconds': parsed_ramp_up_seconds,
+                },
+            }
         except BaseException:
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
-
-        kind_slug = str(safe_spec.get('workload_kind') or 'stream')
-        workload_identity = json.dumps(
-            {
-                'kind': kind_slug,
-                'protocol': str(safe_spec.get('protocol') or ''),
-                'target_url': str(safe_spec.get('target_url') or ''),
-                'model': str(safe_spec.get('model') or ''),
-                'api_key_env': str(safe_spec.get('api_key_env') or ''),
-                'prompt': safe_spec.get('prompt'),
-                'prompts': safe_spec.get('prompts'),
-                'system_prompt': safe_spec.get('system_prompt'),
-                'messages': safe_spec.get('messages'),
-                'max_tokens': safe_spec.get('max_tokens'),
-                'temperature': safe_spec.get('temperature'),
-                'include_usage': safe_spec.get('include_usage'),
-                'extra_body': safe_spec.get('extra_body'),
-                'tool_calls': safe_spec.get('tool_calls'),
-                'session_mode': safe_spec.get('session_mode'),
-                'mcp_session_mode': safe_spec.get('mcp_session_mode'),
-            },
-            sort_keys=True,
-            separators=(',', ':'),
-            ensure_ascii=False,
-        )
-        workload_sig = hashlib.sha256(workload_identity.encode('utf-8')).hexdigest()[:12]
-        plan_id = test_plan_id or (
-            f"native-{kind_slug}-{workload_sig}"
-            if project_id == 'default'
-            else f"native-{kind_slug}-{project_id}-{workload_sig}"
-        )
-        context_snapshot: dict = {
-            'project_id': project_id,
-            'test_plan_id': plan_id,
-            'environment_id': environment_id,
-            'environment_fingerprint': fingerprint,
-            'engine': engine,
-            'workload_kind': str(safe_spec.get('workload_kind') or 'llm_sse'),
-            'test_config': {
-                'test_type': 'custom',
-                'concurrent_users': int(safe_spec.get('concurrency') or 1),
-                'duration_seconds': int(float(safe_spec.get('duration_seconds') or 0)),
-                'ramp_up_seconds': int(float(safe_spec.get('ramp_up_seconds') or 0)),
-            },
-        }
         if validated_callback_url:
             from app.services import notifications
             cb_entry: dict[str, str] = {'host': notifications._host(validated_callback_url)}
@@ -639,8 +653,8 @@ class ExecutionLifecycle:
                     test_config=TestConfig(
                         test_type='custom',
                         concurrent_users=req_concurrency,
-                        duration_seconds=max(1, int(float(safe_spec.get('duration_seconds') or 1))),
-                        ramp_up_seconds=max(0, int(float(safe_spec.get('ramp_up_seconds') or 0))),
+                        duration_seconds=max(1, parsed_duration_seconds or 1),
+                        ramp_up_seconds=max(0, parsed_ramp_up_seconds),
                     ),
                     endpoints_count=1,
                 )
@@ -1020,19 +1034,24 @@ class ExecutionLifecycle:
             await self.emit('finished', execution)
             raise
         finally:
-            await slot.aclose()
-            # Also when the run failed before or while JMeter ran.
+            # Always clear in-memory runtime credentials synchronously first.
             self._runtime_headers.pop(execution_id, None)
             self._runtime_target_urls.pop(execution_id, None)
             self._ticket_approved_executions.discard(execution_id)
-            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
-                await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
-            self._prepared.discard(execution_id)
-            if self._tasks.get(execution_id) is current:
-                self._tasks.pop(execution_id, None)
-            executor = self._executors.get(execution_id)
-            if executor and not _owns(executor, execution_id):
-                self._executors.pop(execution_id, None)
+            try:
+                await slot.aclose()
+            finally:
+                try:
+                    # Also when the run failed before or while JMeter ran.
+                    if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                        await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+                finally:
+                    self._prepared.discard(execution_id)
+                    if self._tasks.get(execution_id) is current:
+                        self._tasks.pop(execution_id, None)
+                    executor = self._executors.get(execution_id)
+                    if executor and not _owns(executor, execution_id):
+                        self._executors.pop(execution_id, None)
 
     async def _guard_stop(self, execution_id, reason):
         """The run guard's stop: a cancel that remembers why, so the run says it."""
