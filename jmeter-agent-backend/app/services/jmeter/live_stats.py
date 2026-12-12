@@ -24,13 +24,35 @@ def _p95(times: list) -> float:
     return float(ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]) if ordered else 0.0
 
 
+def _hist_bin(elapsed: int) -> int:
+    """Quantize elapsed ms into a bounded ~2-significant-digit bin for settled buckets."""
+    value = max(0, int(elapsed))
+    if value < 100:
+        return value
+    step = 10 ** (len(str(value)) - 2)
+    return ((value + step - 1) // step) * step
+
+
+def _hist_p95(hist: dict[int, int]) -> float:
+    total = sum(hist.values())
+    if total <= 0:
+        return 0.0
+    target = max(1, math.ceil(0.95 * total))
+    seen = 0
+    for bin_val, freq in sorted(hist.items()):
+        seen += freq
+        if seen >= target:
+            return float(bin_val)
+    return 0.0
+
+
 class _Bucket:
-    __slots__ = ('count', 'errors', 'total_ms', 'threads', 'times', 'p95')
+    __slots__ = ('count', 'errors', 'total_ms', 'threads', 'times', 'hist')
 
     def __init__(self):
         self.count = self.errors = self.total_ms = self.threads = 0
         self.times: Optional[list] = []
-        self.p95 = 0.0
+        self.hist: Optional[dict[int, int]] = None
 
     def add(self, elapsed: int, success: bool, threads: int) -> None:
         self.count += 1
@@ -39,13 +61,24 @@ class _Bucket:
         self.threads = max(self.threads, threads)
         if self.times is not None:
             self.times.append(elapsed)
+        else:
+            if self.hist is None:
+                self.hist = {}
+            bucket_val = _hist_bin(elapsed)
+            self.hist[bucket_val] = self.hist.get(bucket_val, 0) + 1
 
     def settle(self) -> None:
         if self.times is not None:
-            self.p95, self.times = _p95(self.times), None
+            hist: dict[int, int] = {}
+            for elapsed in self.times:
+                bucket_val = _hist_bin(elapsed)
+                hist[bucket_val] = hist.get(bucket_val, 0) + 1
+            self.hist, self.times = hist, None
 
     def percentile(self) -> float:
-        return _p95(self.times) if self.times is not None else self.p95
+        if self.times is not None:
+            return _p95(self.times)
+        return _hist_p95(self.hist) if self.hist else 0.0
 
 
 class LiveStats:

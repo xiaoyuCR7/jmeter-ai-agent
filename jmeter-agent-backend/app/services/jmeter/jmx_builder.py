@@ -152,7 +152,7 @@ def _build_from_source(elem: ET.Element, testclass: str, properties: Dict[str, A
 
     allowed_prop_tags = frozenset({
         "stringProp", "boolProp", "intProp", "longProp",
-        "floatProp", "doubleProp", "elementProp", "collectionProp", "objProp", "mapProp",
+        "floatProp", "FloatProperty", "doubleProp", "elementProp", "collectionProp", "objProp", "mapProp",
     })
 
     def parse_source_prop(raw_xml: Any) -> ET.Element:

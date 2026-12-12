@@ -145,3 +145,39 @@ def test_jmx_builder_allows_map_prop_tag():
     }
     xml = build_jmx(tree)
     assert '<mapProp name="custom.map"' in xml
+
+
+def test_jmx_builder_preserves_float_property_on_weighted_plan_round_trip():
+    from app.models.schemas import APIEndpoint, TestConfig
+    from app.services.jmeter.jmx_generator import JMXGenerator
+    from app.services.jmeter.jmx_parser import parse_jmx
+
+    endpoints = [
+        APIEndpoint(name="Light", method="GET", path="/light", weight=30),
+        APIEndpoint(name="Heavy", method="GET", path="/heavy", weight=70),
+    ]
+    raw_jmx = JMXGenerator().generate_basic_jmx(
+        endpoints,
+        TestConfig(test_type="baseline", concurrent_users=2, duration_seconds=10),
+        "https://example.com",
+    )
+    assert "<FloatProperty>" in raw_jmx
+    tree = parse_jmx(raw_jmx)
+    rebuilt = build_jmx(tree)
+    assert "<FloatProperty>" in rebuilt
+
+
+def test_live_stats_late_duration_updates_settled_bucket_p95():
+    stats = LiveStats()
+    for _ in range(5):
+        stats.add(stamp=0, elapsed=100, success=True, label="GET /slow")
+    # Advance > SETTLE_MS so bucket 0 is settled.
+    stats.add(stamp=40_000, elapsed=50, success=True, label="GET /slow")
+    assert stats.buckets[0].times is None
+    # Late completion belonging to bucket 0 must still contribute to its p95.
+    stats.add(stamp=2_000, elapsed=60_000, success=True, label="GET /slow")
+    snap = stats.snapshot()
+    bucket0 = snap["series"][0]
+    assert bucket0["requests"] == 6
+    assert bucket0["p95"] == 60_000.0
+    assert stats.buckets[0].times is None
