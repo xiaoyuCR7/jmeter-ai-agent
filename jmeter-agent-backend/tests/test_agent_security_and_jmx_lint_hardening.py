@@ -200,23 +200,84 @@ def test_environment_apply_treats_whitespace_urls_as_unset_and_qualifies_dns_url
     assert captured["raw_url"] == "new.example.com/api"
 
 
-def test_jmx_lint_marks_non_ascii_ramp_and_duration_unresolved():
-    jmx = (
+def test_jmx_lint_handles_unicode_decimal_and_marks_non_decimal_unresolved():
+    jmx_decimal = (
         "<jmeterTestPlan><hashTree>"
         '<ThreadGroup testname="TG" enabled="true">'
         '<stringProp name="ThreadGroup.num_threads">10</stringProp>'
         '<stringProp name="ThreadGroup.ramp_time">\u0666\u0660</stringProp>'
         '<boolProp name="ThreadGroup.scheduler">true</boolProp>'
         '<stringProp name="ThreadGroup.duration">\u0663\u0660</stringProp>'
+        '<elementProp name="ThreadGroup.main_controller">'
+        '<stringProp name="LoopController.loops">\u0663</stringProp>'
+        "</elementProp>"
         "</ThreadGroup><hashTree/>"
         "</hashTree></jmeterTestPlan>"
     ).encode("utf-8")
-    profile = jmx_lint.executed_load(jmx)
-    assert profile["concurrent_users"] == 10
-    assert "ramp_up_seconds" not in profile
-    assert "duration_seconds" not in profile
-    assert "ramp_up_seconds" in profile.get("_unresolved", [])
-    assert "duration_seconds" in profile.get("_unresolved", [])
+    profile_dec = jmx_lint.executed_load(jmx_decimal)
+    assert profile_dec["concurrent_users"] == 10
+    assert profile_dec["ramp_up_seconds"] == 60
+    assert profile_dec["duration_seconds"] == 30
+    assert profile_dec["iterations"] == 3
+
+    jmx_sup = (
+        "<jmeterTestPlan><hashTree>"
+        '<ThreadGroup testname="TG" enabled="true">'
+        '<stringProp name="ThreadGroup.num_threads">10</stringProp>'
+        '<stringProp name="ThreadGroup.ramp_time">\u00b2</stringProp>'
+        '<boolProp name="ThreadGroup.scheduler">true</boolProp>'
+        '<stringProp name="ThreadGroup.duration">\u00b2</stringProp>'
+        '<elementProp name="ThreadGroup.main_controller">'
+        '<stringProp name="LoopController.loops">\u00b2</stringProp>'
+        "</elementProp>"
+        "</ThreadGroup><hashTree/>"
+        "</hashTree></jmeterTestPlan>"
+    ).encode("utf-8")
+    profile_sup = jmx_lint.executed_load(jmx_sup)
+    assert profile_sup["concurrent_users"] == 10
+    assert "ramp_up_seconds" not in profile_sup
+    assert "duration_seconds" not in profile_sup
+    assert "iterations" not in profile_sup
+    assert "ramp_up_seconds" in profile_sup.get("_unresolved", [])
+    assert "duration_seconds" in profile_sup.get("_unresolved", [])
+    assert "iterations" in profile_sup.get("_unresolved", [])
+
+
+def test_jmx_lint_check_flags_risk_skipped_load_check():
+    clean_jmx = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<jmeterTestPlan><hashTree>"
+        '<TestPlan testname="P"/>'
+        "<hashTree>"
+        '<ThreadGroup testname="TG" enabled="true">'
+        '<stringProp name="ThreadGroup.num_threads">1</stringProp>'
+        '<stringProp name="ThreadGroup.ramp_time">1</stringProp>'
+        '<elementProp name="ThreadGroup.main_controller">'
+        '<stringProp name="LoopController.loops">1</stringProp>'
+        "</elementProp>"
+        "</ThreadGroup><hashTree>"
+        '<HTTPSamplerProxy testname="req" enabled="true">'
+        '<stringProp name="HTTPSampler.domain">example.com</stringProp>'
+        '<stringProp name="HTTPSampler.path">/ok</stringProp>'
+        '<stringProp name="HTTPSampler.connect_timeout">5000</stringProp>'
+        '<stringProp name="HTTPSampler.response_timeout">10000</stringProp>'
+        "</HTTPSamplerProxy><hashTree/>"
+        "</hashTree></hashTree></hashTree></jmeterTestPlan>"
+    )
+    risk_res = {
+        "checked": False,
+        "ok": None,
+        "risk_skipped": True,
+        "error": "Skipped local JMeter load check: plan contains risky scripts, functions, or file references",
+    }
+    with patch.object(jmx_lint, "load_check", return_value=risk_res):
+        failures, issues = jmx_lint.check(clean_jmx)
+        assert any(i["code"] == "jmeter_load_risk_skipped" and i["severity"] == "error" for i in failures)
+        assert any(i["code"] == "jmeter_load_risk_skipped" for i in issues)
+
+        failures_exp, issues_exp = jmx_lint.check(clean_jmx, expected=("jmeter_load_risk_skipped",))
+        assert failures_exp == []
+        assert any(i["code"] == "jmeter_load_risk_skipped" and i["severity"] == "warning" for i in issues_exp)
 
 def test_load_variants_and_run_scope_reject_unicode_digits(tmp_path):
     jmx_unicode = (

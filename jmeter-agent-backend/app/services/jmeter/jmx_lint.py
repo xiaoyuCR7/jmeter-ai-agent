@@ -216,7 +216,7 @@ def _number(element, name: str) -> int:
 def _literal_int(element, name: str) -> Optional[int]:
     """A plain integer property, or ``None`` when it is missing or not a literal (``${users}``)."""
     text = _prop(element, name)
-    return int(text) if text.isascii() and text.isdigit() else None
+    return int(text) if text.isdecimal() else None
 
 
 def _loop_count(group) -> Optional[int]:
@@ -238,7 +238,7 @@ def _loop_state(group) -> tuple[str, Optional[int]]:
     loops = _prop(controller, 'LoopController.loops')
     if _prop(controller, 'LoopController.continue_forever').lower() == 'true' or loops == '-1':
         return 'infinite', None
-    if loops.isascii() and loops.isdigit() and int(loops) > 0:
+    if loops.isdecimal() and int(loops) > 0:
         return 'count', int(loops)
     if loops:
         return 'unknown', None
@@ -481,6 +481,7 @@ def load_check(content: str, *, allow_risky: bool = False) -> dict:
             return {
                 'checked': False,
                 'ok': None,
+                'risk_skipped': True,
                 'error': 'Skipped local JMeter load check: plan contains risky scripts, functions, or file references',
             }
     with tempfile.TemporaryDirectory(prefix='jmx-check-') as folder:
@@ -526,4 +527,16 @@ def check(content: str, expected: tuple[str, ...] = ()) -> tuple[list[dict], lis
         if loaded['checked'] and not loaded['ok']:
             failures = [_issue('error', 'jmeter_load', tr(f"JMeter 无法加载：{loaded['error']}",
                                                                f"JMeter cannot load the plan: {loaded['error']}"))]
+        elif loaded.get('risk_skipped'):
+            issue = _issue(
+                'warning' if 'jmeter_load_risk_skipped' in expected else 'error',
+                'jmeter_load_risk_skipped',
+                tr(
+                    f"已跳过本地 JMeter 加载校验（计划包含高风险脚本、函数或文件引用，未验证可加载性）：{loaded['error']}",
+                    f"Skipped local JMeter load check (plan contains risky scripts, functions, or file references; loadability unverified): {loaded['error']}",
+                ),
+            )
+            issues.append(issue)
+            if issue['severity'] == 'error':
+                failures = [issue]
     return failures, issues
