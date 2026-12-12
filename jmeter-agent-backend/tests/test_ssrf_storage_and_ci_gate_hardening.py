@@ -158,8 +158,6 @@ async def test_model_limits_dns_resolution_respects_connect_timeout(monkeypatch)
     monkeypatch.setattr(model_limits, "_TIMEOUT", model_limits.httpx.Timeout(1.0, connect=0.05))
     with pytest.raises(asyncio.TimeoutError):
         await model_limits._resolve_pinned_transport("https://api.example.com/v1", trust_env=False)
-
-
 def test_each_scope_marks_missing_when_any_candidate_has_invalid_or_bool_reading():
     from app.models.schemas import DetailedTestSummary
     from app.services.requirements import RequirementItem, PerformanceRequirements, evaluate
@@ -223,3 +221,43 @@ def test_throughput_cap_accepts_unicode_decimal_digits_and_rejects_superscript()
         b'</hashTree></jmeterTestPlan>'
     )
     assert _throughput_cap_cached(jmx_super) == pytest.approx(1.0)
+
+
+def test_each_scope_preserves_fail_when_another_endpoint_is_unmeasured():
+    """A definitive threshold violation must yield fail even if another matched endpoint lacks a reading."""
+    from app.models.schemas import DetailedTestSummary
+    from app.services.requirements import PerformanceRequirements, RequirementItem, evaluate
+
+    summary = DetailedTestSummary(
+        total_requests=20,
+        successful_requests=10,
+        failed_requests=10,
+        error_rate=50.0,
+        avg_response_time=250.0,
+        min_response_time=10.0,
+        max_response_time=800.0,
+        throughput=10.0,
+        received_bytes_per_sec=100.0,
+        sent_bytes_per_sec=50.0,
+        percentiles={"p95": 500.0},
+        per_label={
+            "GET /slow": {"count": 10, "p95_response_time": 500.0, "error_rate": 0.0},
+            "GET /unmeasured": {"count": 10, "error_rate": 100.0},
+        },
+    )
+    reqs = PerformanceRequirements(
+        items=[
+            RequirementItem(
+                id="r-each-fail-wins",
+                scope="each",
+                metric="p95",
+                operator="lte",
+                value=200.0,
+            )
+        ]
+    )
+    ev = evaluate(reqs, summary)
+    assert ev.verdict == "fail"
+    assert ev.items[0].status == "fail"
+    assert ev.items[0].actual == 500.0
+    assert ev.items[0].matched_labels == ["GET /slow"]

@@ -588,7 +588,13 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
                     values = {label: v for label in candidates
                               if (v := _label_value(per_label[label], item.metric)) is not None}
                     has_unmeasured_candidate = bool(candidates) and len(values) < len(candidates)
-                actual = None if has_unmeasured_candidate or not values else _worst(list(values.values()), item.operator)
+                worst = _worst(list(values.values()), item.operator) if values else None
+                if worst is not None and not _passes(worst, item.operator, item.value):
+                    actual = worst
+                elif has_unmeasured_candidate or worst is None:
+                    actual = None
+                else:
+                    actual = worst
                 labels = list(values) if item.scope == 'transaction' else \
                     [label for label, v in values.items() if not _passes(v, item.operator, item.value)]
             elif item.metric == 'throughput':
