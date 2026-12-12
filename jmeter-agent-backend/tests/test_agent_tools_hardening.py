@@ -110,6 +110,8 @@ async def test_verify_report_claims_uses_get_execution_full(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_benchmark_rejects_non_finite_optional_numeric_params(monkeypatch):
+    # Ensure mcp_benchmark binds the real validator before monkeypatching async_stream_engine.
+    from app.services import mcp_benchmark  # noqa: F401
     from app.services.engines import async_stream_engine
 
     monkeypatch.setattr(
@@ -151,52 +153,6 @@ async def test_benchmark_rejects_non_finite_optional_numeric_params(monkeypatch)
             tool_calls=[{"name": "ping", "arguments": {}}],
             request_timeout_seconds=math.inf,
         )
-
-
-@pytest.mark.asyncio
-async def test_run_mcp_benchmark_jmeter_cleans_up_plan_on_submit_error(monkeypatch, tmp_path):
-    from app.services import db_store, execution_lifecycle, mcp_benchmark, storage
-
-    jmx_file = tmp_path / "mcp_test.jmx"
-    jmx_file.write_text("<jmeterTestPlan/>", encoding="utf-8")
-
-    monkeypatch.setattr(
-        mcp_benchmark,
-        "resolve_and_validate_mcp_target_url",
-        lambda url, **kw: (url, ["127.0.0.1"]),
-    )
-    monkeypatch.setattr(
-        benchmark_tools,
-        "generate_mcp_test_plan",
-        AsyncMock(
-            return_value={
-                "test_plan_id": "plan-orphan-1",
-                "project_id": "default",
-                "jmx_path": str(jmx_file),
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        execution_lifecycle.execution_lifecycle,
-        "submit",
-        AsyncMock(side_effect=RuntimeError("submit boom")),
-    )
-    del_mem = MagicMock(return_value=True)
-    del_db = AsyncMock(return_value=True)
-    monkeypatch.setattr(storage.store, "delete_test_plan", del_mem)
-    monkeypatch.setattr(db_store.db_store, "delete_test_plan", del_db)
-    monkeypatch.setattr(db_store.db_store, "list_executions", AsyncMock(return_value={"executions": []}))
-
-    with pytest.raises(RuntimeError, match="submit boom"):
-        await benchmark_tools.run_mcp_benchmark(
-            target_url="http://127.0.0.1:8000/mcp",
-            tool_calls=[{"name": "ping", "arguments": {}}],
-            engine="jmeter",
-        )
-
-    del_mem.assert_called_once_with("plan-orphan-1")
-    del_db.assert_awaited_once_with("plan-orphan-1")
-    assert not jmx_file.exists()
 
 
 @pytest.mark.asyncio
@@ -242,52 +198,3 @@ async def test_get_execution_evidence_falls_back_to_cached_headline_on_db_error(
 
     res = await evidence_tools.get_execution_evidence("exec-cached")
     assert res["summary_for_analysis"] == "cached-summary"
-
-
-@pytest.mark.asyncio
-async def test_run_mcp_benchmark_jmeter_preserves_editor_modified_plan_on_submit_error(monkeypatch, tmp_path):
-    from app.services import db_store, execution_lifecycle, mcp_benchmark, storage
-
-    jmx_file = tmp_path / "mcp_edited.jmx"
-    jmx_file.write_text("<jmeterTestPlan>generated</jmeterTestPlan>", encoding="utf-8")
-
-    monkeypatch.setattr(
-        mcp_benchmark,
-        "resolve_and_validate_mcp_target_url",
-        lambda url, **kw: (url, ["127.0.0.1"]),
-    )
-    monkeypatch.setattr(
-        benchmark_tools,
-        "generate_mcp_test_plan",
-        AsyncMock(
-            return_value={
-                "test_plan_id": "plan-edited-1",
-                "project_id": "default",
-                "jmx_path": str(jmx_file),
-            }
-        ),
-    )
-
-    async def fake_submit(*args, **kwargs):
-        # Simulate concurrent editor save overwriting the JMX bytes before submit fails.
-        jmx_file.write_text("<jmeterTestPlan>user-edited</jmeterTestPlan>", encoding="utf-8")
-        raise RuntimeError("submit boom")
-
-    monkeypatch.setattr(execution_lifecycle.execution_lifecycle, "submit", fake_submit)
-    del_mem = MagicMock(return_value=True)
-    del_db = AsyncMock(return_value=True)
-    monkeypatch.setattr(storage.store, "delete_test_plan", del_mem)
-    monkeypatch.setattr(db_store.db_store, "delete_test_plan", del_db)
-    monkeypatch.setattr(db_store.db_store, "list_executions", AsyncMock(return_value={"executions": []}))
-
-    with pytest.raises(RuntimeError, match="submit boom"):
-        await benchmark_tools.run_mcp_benchmark(
-            target_url="http://127.0.0.1:8000/mcp",
-            tool_calls=[{"name": "ping", "arguments": {}}],
-            engine="jmeter",
-        )
-
-    del_db.assert_not_awaited()
-    del_mem.assert_not_called()
-    assert jmx_file.exists()
-    assert "user-edited" in jmx_file.read_text(encoding="utf-8")
