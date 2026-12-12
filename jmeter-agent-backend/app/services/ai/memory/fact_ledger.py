@@ -532,7 +532,7 @@ class FactLedger(MemoryDatabase):
                 return False
             try:
                 data = json.loads(row[0])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 return False
             if not isinstance(data, dict):
                 return False

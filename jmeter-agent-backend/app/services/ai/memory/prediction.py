@@ -95,9 +95,10 @@ def normalize(raw, labels) -> Optional[dict]:
         if labels and label not in labels:
             return None  # A request this run does not have can never be compared.
         prediction['label'] = label
-    threads = _number(raw.get('threads'))
-    if threads is not None:
-        if threads < 1 or threads != int(threads):
+    raw_threads = raw.get('threads')
+    if raw_threads is not None and raw_threads != '':
+        threads = _number(raw_threads)
+        if threads is None or threads < 1 or threads != int(threads):
             return None
         prediction['threads'] = int(threads)
     after = str(raw.get('after') or '').strip()

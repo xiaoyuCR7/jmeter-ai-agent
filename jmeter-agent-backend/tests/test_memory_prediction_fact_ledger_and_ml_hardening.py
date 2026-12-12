@@ -93,3 +93,12 @@ def test_ml_analysis_guards_booleans_overflow_and_short_ranges():
         {'avg_response_time': 10.0, 'error_rate': 0.0, 'throughput': 100.0},
     ])
     assert tl_report.health_score == 100.0
+
+
+def test_prediction_normalize_rejects_boolean_and_overflow_threads():
+    from app.services.ai.memory import prediction
+
+    assert prediction.normalize({"metric": "p95", "change": "decrease", "value": 10, "threads": True}, []) is None
+    assert prediction.normalize({"metric": "p95", "change": "decrease", "value": 10, "threads": 10**400}, []) is None
+    ok = prediction.normalize({"metric": "p95", "change": "decrease", "value": 10}, [])
+    assert ok is not None and "threads" not in ok
