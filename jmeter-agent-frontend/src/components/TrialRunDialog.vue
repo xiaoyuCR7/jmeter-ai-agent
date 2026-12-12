@@ -113,15 +113,8 @@ const applied = ref<number[]>([])
 const running = ref(false)
 const diagnosing = ref(false)
 const applying = ref<number | null>(null)
-interface PlanSessionState {
-  result: TrialResult | null
-  diagnosis: TrialDiagnosis | null
-  applied: number[]
-}
-
 const pendingPlanOps = ref<Record<string, number>>({})
 const pendingDiagnosePlans = ref<Record<string, boolean>>({})
-const planStates = new Map<string, PlanSessionState>()
 const isPlanOpPending = computed(() => Boolean(planId.value && (pendingPlanOps.value[planId.value] || 0) > 0))
 const isDiagnosingCurrent = computed(() => Boolean(planId.value && pendingDiagnosePlans.value[planId.value]))
 const sessionBusy = computed(() => running.value || diagnosing.value || isDiagnosingCurrent.value || applying.value !== null)
@@ -151,10 +144,9 @@ let disposed = false
 
 function resetSession(restorePlanId?: string) {
   sessionId++
-  const cached = restorePlanId ? planStates.get(restorePlanId) : undefined
-  result.value = cached?.result ?? null
-  diagnosis.value = cached?.diagnosis ?? null
-  applied.value = cached ? [...cached.applied] : []
+  result.value = null
+  diagnosis.value = null
+  applied.value = []
   running.value = false
   diagnosing.value = Boolean(restorePlanId && pendingDiagnosePlans.value[restorePlanId])
   applying.value = null
@@ -186,10 +178,8 @@ async function start() {
   running.value = true
   diagnosis.value = null
   applied.value = []
-  planStates.set(id, { result: result.value, diagnosis: null, applied: [] })
   try {
     const res = await api.trialRun(id)
-    planStates.set(id, { result: res.data, diagnosis: null, applied: [] })
     if (disposed || !props.modelValue || planId.value !== id) return
     result.value = res.data
   } catch (e: any) {
@@ -210,8 +200,6 @@ async function diagnose() {
   diagnosing.value = true
   try {
     const res = await api.diagnoseTrial(id)
-    const prev = planStates.get(id)
-    planStates.set(id, { result: prev?.result ?? result.value, diagnosis: res.data, applied: [] })
     if (disposed || !props.modelValue || planId.value !== id) return
     diagnosis.value = res.data
     applied.value = []
@@ -237,10 +225,6 @@ async function apply(fix: TrialFix) {
   applying.value = fix.id
   try {
     await api.applyTrialFix(id, fix.id)
-    const prev = planStates.get(id)
-    if (prev && !prev.applied.includes(fix.id)) {
-      prev.applied = [...prev.applied, fix.id]
-    }
     if (!disposed) emit('changed')
     if (disposed || !props.modelValue || planId.value !== id) return
     if (!applied.value.includes(fix.id)) applied.value.push(fix.id)
