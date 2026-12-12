@@ -54,6 +54,7 @@ class ExecutionCache(MutableMapping):
         self._light: Dict[str, Any] = {}
         self._hot: 'OrderedDict[str, Any]' = OrderedDict()
         self._pinned: set = set()
+        self._deletion_gen: int = 0
         self._cache_lock = threading.RLock()
 
     def peek_hot(self, execution_id: str):
@@ -64,12 +65,20 @@ class ExecutionCache(MutableMapping):
                 return self._hot[execution_id]
             return None
 
-    def put_if_absent(self, execution_id: str, execution, persisted: bool = False):
+    @property
+    def deletion_generation(self) -> int:
+        with self._cache_lock:
+            return self._deletion_gen
+
+    def put_if_absent(self, execution_id: str, execution, persisted: bool = False,
+                      expected_deletion_gen: Optional[int] = None):
         """Atomically return an existing hot entry or insert ``execution`` under the cache lock."""
         with self._cache_lock:
             if execution_id in self._hot:
                 self._hot.move_to_end(execution_id)
                 return self._hot[execution_id]
+            if expected_deletion_gen is not None and self._deletion_gen != expected_deletion_gen:
+                return execution
             self.put(execution_id, execution, persisted=persisted)
             return execution
 
@@ -135,6 +144,7 @@ class ExecutionCache(MutableMapping):
             del self._light[execution_id]
             self._hot.pop(execution_id, None)
             self._pinned.discard(execution_id)
+            self._deletion_gen += 1
 
     def __contains__(self, execution_id):
         with self._cache_lock:
@@ -246,10 +256,12 @@ class SharedStore:
     async def get_execution_full(self, execution_id: str):
         """Async full-execution lookup: avoids blocking event loop on cache miss and works on non-SQLite."""
         cache = self.executions
+        deletion_gen = None
         if isinstance(cache, ExecutionCache):
             hot = cache.peek_hot(execution_id)
             if hot is not None:
                 return hot
+            deletion_gen = cache.deletion_generation
         else:
             cached = cache.get(execution_id)
             if cached is not None and getattr(cached, 'detail_loaded', True):
@@ -260,7 +272,7 @@ class SharedStore:
             return None
         whole = self._execution_value(row)
         if isinstance(cache, ExecutionCache):
-            return cache.put_if_absent(execution_id, whole, persisted=True)
+            return cache.put_if_absent(execution_id, whole, persisted=True, expected_deletion_gen=deletion_gen)
         self.set_execution(execution_id, whole, persisted=True)
         return whole
 
