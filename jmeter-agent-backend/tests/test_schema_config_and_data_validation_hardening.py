@@ -76,17 +76,22 @@ async def test_data_routes_handle_concurrent_deletion_toctou(monkeypatch, tmp_pa
     csv_file = proj_dir / "users.csv"
     csv_file.write_text("id,name\n1,alice\n", encoding="utf-8")
 
-    # 1. list_data_files skips a file vanished between listdir and stat
+    # 1. list_data_files skips a file vanished between isfile and metadata stat
     real_stat = os.stat
+    csv_stat_calls = 0
 
     def vanishing_stat(path, *args, **kwargs):
+        nonlocal csv_stat_calls
         if str(path).endswith("users.csv"):
-            raise FileNotFoundError("vanished")
+            csv_stat_calls += 1
+            if csv_stat_calls >= 2:
+                raise FileNotFoundError("vanished")
         return real_stat(path, *args, **kwargs)
 
     with patch.object(os, "stat", side_effect=vanishing_stat):
         res = await data_routes.list_data_files(project_id="proj_a")
         assert res["files"] == []
+        assert csv_stat_calls >= 2
 
     # 2. preview_csv returns 404 when open hits FileNotFoundError
     with patch("builtins.open", side_effect=FileNotFoundError("vanished")):
@@ -99,3 +104,73 @@ async def test_data_routes_handle_concurrent_deletion_toctou(monkeypatch, tmp_pa
         with pytest.raises(HTTPException) as exc:
             await data_routes.delete_data_file(filepath=str(csv_file))
         assert exc.value.status_code == 404
+
+
+def test_invalid_only_models_file_does_not_enable_env_preset(monkeypatch, tmp_path):
+    cfg = tmp_path / "models.json"
+    monkeypatch.setattr(config_mod.settings, "AI_MODELS_CONFIG_FILE", str(cfg))
+    monkeypatch.setattr(
+        config_mod,
+        "environment_model_preset",
+        lambda: {"id": "env-preset", "model": "gpt-4o", "enabled": True},
+    )
+
+    # Non-empty list with only non-dict items must NOT fall back to env preset
+    cfg.write_text(json.dumps([None]), encoding="utf-8")
+    assert config_mod.get_all_model_configs() == []
+
+    # Empty list and missing file still fall back to env preset
+    cfg.write_text("[]", encoding="utf-8")
+    assert config_mod.get_all_model_configs() == [{"id": "env-preset", "model": "gpt-4o", "enabled": True}]
+
+    cfg.unlink()
+    assert config_mod.get_all_model_configs() == [{"id": "env-preset", "model": "gpt-4o", "enabled": True}]
+
+
+@pytest.mark.asyncio
+async def test_model_routes_refuse_to_overwrite_malformed_models_file(monkeypatch, tmp_path):
+    from app.api import model_routes
+    from app.models.schemas import AIModelConfig
+
+    cfg = tmp_path / "models.json"
+    raw = json.dumps({"corrupted": True})
+    cfg.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(config_mod.settings, "AI_MODELS_CONFIG_FILE", str(cfg))
+
+    model = AIModelConfig(
+        id="m1",
+        name="M1",
+        model="gpt-4o",
+        api_key="sk-test",
+        adapter_type="openai_compatible",
+    )
+    with pytest.raises(HTTPException) as add_exc:
+        await model_routes.add_model_config(model)
+    assert add_exc.value.status_code == 500
+    assert cfg.read_text(encoding="utf-8") == raw
+
+    with pytest.raises(HTTPException) as del_exc:
+        await model_routes.delete_model_config("m1")
+    assert del_exc.value.status_code == 500
+    assert cfg.read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.asyncio
+async def test_request_validation_handler_returns_422_for_nonfinite_float():
+    from fastapi.exceptions import RequestValidationError
+    from app.main import request_validation_error
+
+    err = RequestValidationError(
+        [
+            {
+                "type": "finite_number",
+                "loc": ("body", "max_ttft_p95_ms"),
+                "msg": "Input should be a finite number",
+                "input": float("inf"),
+            }
+        ]
+    )
+    resp = await request_validation_error(None, err)
+    assert resp.status_code == 422
+    parsed = json.loads(resp.body.decode("utf-8"))
+    assert parsed["detail"][0]["input"] == "inf"

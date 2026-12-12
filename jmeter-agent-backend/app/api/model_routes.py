@@ -5,7 +5,11 @@ from app.core.errors import ServiceError
 from fastapi import APIRouter, HTTPException
 from app.models.schemas import AIChatMessage, AIModelConfig
 from app.core.config import (
-    get_all_model_configs, load_user_model_configs, save_user_model_configs, sanitize_model_config,
+    _read_user_model_configs_file,
+    get_all_model_configs,
+    load_user_model_configs,
+    save_user_model_configs,
+    sanitize_model_config,
 )
 from app.services.ai.adapters.factory import AIAdapterFactory, HEALTH_CHECK_TIMEOUT_SECONDS
 from app.core.text import tr
@@ -22,6 +26,19 @@ async def _fill_context_window(config: dict) -> dict:
         from app.services.ai.model_limits import detect_context_window
         config = {**config, "context_window": await detect_context_window(config)}
     return config
+
+
+def _load_writable_model_configs() -> list[dict]:
+    configs, readable = _read_user_model_configs_file()
+    if not readable:
+        raise HTTPException(
+            status_code=500,
+            detail=tr(
+                "模型配置文件格式损坏，无法写入，请先手动修复",
+                "Model configuration file is malformed and cannot be modified; repair it before saving",
+            ),
+        )
+    return configs
 
 
 def _load_and_merge_model_config(model_id: str, payload: dict) -> dict:
@@ -62,7 +79,7 @@ async def add_model_config(model: AIModelConfig):
     merged = _load_and_merge_model_config(model.id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
-        configs = load_user_model_configs()
+        configs = _load_writable_model_configs()
         for i, config in enumerate(configs):
             if config.get("id") == model.id:
                 final_cfg = {**prepared}
@@ -96,7 +113,7 @@ async def update_model_config(model_id: str, model: AIModelConfig):
     merged = _load_and_merge_model_config(model_id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
-        configs = load_user_model_configs()
+        configs = _load_writable_model_configs()
         if model.id != model_id and any(c.get("id") == model.id for c in configs):
             raise HTTPException(status_code=409, detail="Model config ID already exists")
         for i, config in enumerate(configs):
@@ -120,7 +137,7 @@ async def update_model_config(model_id: str, model: AIModelConfig):
 async def delete_model_config(model_id: str):
     """删除 AI 模型配置"""
     async with _model_config_lock:
-        configs = load_user_model_configs()
+        configs = _load_writable_model_configs()
         configs = [c for c in configs if c.get("id") != model_id]
         save_user_model_configs(configs)
     await AIAdapterFactory.invalidate(model_id)

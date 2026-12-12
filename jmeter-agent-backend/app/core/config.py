@@ -474,7 +474,11 @@ def _read_user_model_configs_file() -> tuple[List[Dict[str, Any]], bool]:
         if not isinstance(data, list):
             logger.warning("Ignoring non-list %s", settings.AI_MODELS_CONFIG_FILE)
             return [], False
-        return [item for item in data if isinstance(item, dict)], True
+        valid = [item for item in data if isinstance(item, dict)]
+        if data and not valid:
+            logger.warning("Ignoring non-object-only list in %s", settings.AI_MODELS_CONFIG_FILE)
+            return [], False
+        return valid, True
     except Exception as error:
         logger.warning("Ignoring unreadable %s: %s", settings.AI_MODELS_CONFIG_FILE, error)
         return [], False

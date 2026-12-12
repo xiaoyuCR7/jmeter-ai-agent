@@ -8,10 +8,13 @@ warnings.filterwarnings(
 
 import asyncio
 import logging
+import math
 import os
 from contextlib import asynccontextmanager, AsyncExitStack
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -132,6 +135,22 @@ app = FastAPI(
 @app.exception_handler(ServiceError)
 async def service_error(_request: Request, error: ServiceError):
     return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+
+
+def _sanitize_nonfinite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_nonfinite(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(_request: Request, error: RequestValidationError):
+    safe_errors = _sanitize_nonfinite(error.errors())
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(safe_errors)})
 
 
 # Local single-user tool: no accounts. The access token proves a caller is the user; Origin
