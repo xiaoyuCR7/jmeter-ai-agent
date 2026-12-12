@@ -153,8 +153,10 @@ def _resolve_repo_root(repo_root: Optional[str] = None) -> Path:
         raise ValueError('GIT_REPO_ROOT is not configured for local git inspection')
     try:
         resolved = Path(configured).expanduser().resolve(strict=True)
-    except OSError as exc:
+    except FileNotFoundError as exc:
         raise ValueError(f'Git repository root not found: {configured}') from exc
+    except OSError as exc:
+        raise ValueError(f'Failed to resolve Git repository root {configured}: {exc}') from exc
     if not resolved.is_dir():
         raise ValueError(f'Git repository root is not a directory: {resolved}')
     return resolved

@@ -132,3 +132,15 @@ def test_git_context_resolve_repo_root_missing_path_raises_value_error(tmp_path)
     missing = tmp_path / "does-not-exist"
     with pytest.raises(ValueError, match="Git repository root not found"):
         git_context._resolve_repo_root(str(missing))
+
+
+def test_git_context_resolve_repo_root_permission_error_preserves_reason(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    def _deny(self, strict=False):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr(Path, "resolve", _deny)
+    with pytest.raises(ValueError, match="Permission denied") as exc_info:
+        git_context._resolve_repo_root(str(tmp_path))
+    assert "not found" not in str(exc_info.value)
