@@ -99,9 +99,12 @@ const probeIssues = computed(() => testResults.value.filter(r => r.error || !r.s
 
 let disposed = false
 let loadSeq = 0
+let projectGen = 0
 let testSeq = 0
+let saveToken = 0
+let removeToken = 0
 let removing = false
-onUnmounted(() => { disposed = true; loadSeq++; testSeq++ })
+onUnmounted(() => { disposed = true; loadSeq++; projectGen++; testSeq++; saveToken++; removeToken++ })
 
 async function load() {
   const id = props.projectId
@@ -119,7 +122,16 @@ async function load() {
   }
 }
 
-watch(() => props.projectId, load, { immediate: true })
+watch(() => props.projectId, () => {
+  projectGen++
+  testSeq++
+  saveToken++
+  removeToken++
+  testing.value = false
+  saving.value = false
+  removing = false
+  load()
+}, { immediate: true })
 api.getMonitoringPresets().then(res => { if (!disposed) presets.value = res.data }).catch(() => {})
 
 function addPreset(key: string) {
@@ -149,42 +161,48 @@ async function test() {
 async function save() {
   if (saving.value) return
   const id = props.projectId
+  const gen = projectGen
+  const token = ++saveToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
   saving.value = true
   try {
     const res = await api.saveMonitoring(id, draft.value)
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     draft.value = { ...empty(), ...res.data }
     savedJson.value = JSON.stringify(draft.value)
     hasSaved.value = true
     ElMessage.success(L('已保存，之后的报告会附带服务端指标', 'Saved. Reports will now include server metrics.'))
   } catch (e: any) {
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
   } finally {
-    saving.value = false
+    if (isCurrent()) saving.value = false
   }
 }
 
 async function remove() {
   if (removing) return
   const id = props.projectId
+  const gen = projectGen
+  const token = ++removeToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === removeToken
   removing = true
   try {
     try {
       await ElMessageBox.confirm(L('停用后报告将不再采集服务端指标，确定吗？', 'Reports will stop collecting server metrics. Continue?'),
         L('停用监控', 'Disable monitoring'), { type: 'warning' })
     } catch { return }
-    if (disposed || id !== props.projectId) return
+    if (!isCurrent()) return
     try {
       await api.deleteMonitoring(id)
-      if (disposed || id !== props.projectId) return
+      if (!isCurrent()) return
       await load()
     } catch (e: any) {
-      if (disposed || id !== props.projectId) return
+      if (!isCurrent()) return
       ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
     }
   } finally {
-    removing = false
+    if (isCurrent()) removing = false
   }
 }
 </script>
