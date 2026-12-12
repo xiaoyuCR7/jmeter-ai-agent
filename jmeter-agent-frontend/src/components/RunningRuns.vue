@@ -15,7 +15,7 @@
             <span><b>{{ live[run.id]!.window!.throughput }}</b>/s</span>
             <span>P95 <b>{{ live[run.id]!.window!.p95 }}</b> ms</span>
             <span :class="{ bad: live[run.id]!.window!.error_rate > 1 }">{{ L('错误', 'Errors') }} <b>{{ live[run.id]!.window!.error_rate }}</b>%</span>
-            <span>{{ L('线程', 'Threads') }} <b>{{ live[run.id]!.totals!.threads }}</b></span>
+            <span>{{ L('线程', 'Threads') }} <b>{{ live[run.id]?.totals?.threads ?? '—' }}</b></span>
           </div>
         </template>
         <div v-else class="figures muted">
