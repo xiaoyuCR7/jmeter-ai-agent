@@ -108,3 +108,40 @@ async def test_async_stream_engine_rejects_non_finite_first_token_timeout_and_bo
     )
     with pytest.raises(ValueError, match="max_connections"):
         await engine.execute(str(plan2), execution_id="exec-mc-bool")
+
+
+def test_live_stats_scrolled_off_late_row_still_updates_totals():
+    from app.services.jmeter.live_stats import BUCKET_MS, KEEP_BUCKETS, LiveStats
+
+    stats = LiveStats()
+    base = 1_000_000
+    for i in range(KEEP_BUCKETS + 5):
+        stats.add(base + i * BUCKET_MS, 10, True, label="ok")
+    before_requests = stats.requests
+    before_errors = stats.errors
+    before_buckets = len(stats.buckets)
+    # Row older than oldest retained bucket must still update totals/labels without re-inserting bucket.
+    stats.add(base - BUCKET_MS * 10, 250, False, label="late")
+    assert stats.requests == before_requests + 1
+    assert stats.errors == before_errors + 1
+    assert stats.labels["late"] == [1, 1, 250]
+    assert len(stats.buckets) == before_buckets
+
+
+def test_jmx_builder_allows_map_prop_tag():
+    tree = {
+        "type": "TestPlan",
+        "name": "Plan",
+        "enabled": True,
+        "properties": {
+            "__source": {
+                "snapshot": {},
+                "props": [
+                    ("", '<mapProp name="custom.map"/>'),
+                ],
+            }
+        },
+        "children": [],
+    }
+    xml = build_jmx(tree)
+    assert '<mapProp name="custom.map"' in xml

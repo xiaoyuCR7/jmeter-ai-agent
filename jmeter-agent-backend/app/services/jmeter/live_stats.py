@@ -62,17 +62,17 @@ class LiveStats:
         key = stamp // BUCKET_MS
         bucket = self.buckets.get(key)
         created = bucket is None
-        if created:
-            if len(self.buckets) >= KEEP_BUCKETS and key < next(iter(self.buckets)):
-                return  # Older than everything kept: it has scrolled off.
-            out_of_order = bool(self.buckets) and key < next(reversed(self.buckets))
-            bucket = self.buckets[key] = _Bucket()
-            if out_of_order:  # A long request that started earlier was written later.
-                self.buckets = OrderedDict(sorted(self.buckets.items()))
-        bucket.add(elapsed, success, threads)
+        scrolled_off = created and len(self.buckets) >= KEEP_BUCKETS and key < next(iter(self.buckets))
+        if not scrolled_off:
+            if created:
+                out_of_order = bool(self.buckets) and key < next(reversed(self.buckets))
+                bucket = self.buckets[key] = _Bucket()
+                if out_of_order:  # A long request that started earlier was written later.
+                    self.buckets = OrderedDict(sorted(self.buckets.items()))
+            bucket.add(elapsed, success, threads)
         self.first_ms = stamp if self.first_ms is None else min(self.first_ms, stamp)
         self.latest_ms = stamp if self.latest_ms is None else max(self.latest_ms, stamp)
-        if created:
+        if created and not scrolled_off:
             self.tidy()
         self.requests += 1
         self.errors += 0 if success else 1
