@@ -478,8 +478,8 @@ async function switchView(mode: string | number | boolean) {
       const tree = treeEditorRef.value
       if (tree && tree.isDirty() && !await tree.handleSave()) return
       if (disposed || planId.value !== targetPlanId) return
-      await loadPlan()
-      if (!disposed && planId.value === targetPlanId) viewMode.value = 'form'
+      const loaded = await loadPlan()
+      if (loaded && !disposed && planId.value === targetPlanId) viewMode.value = 'form'
     }
   } catch (e: any) {
     if (!disposed && planId.value === targetPlanId) {
@@ -516,11 +516,11 @@ watch([selectedEndpointId, endpoints], ([newId]) => {
 })
 
 // === Data Loading ===
-async function loadPlan() {
+async function loadPlan(): Promise<boolean> {
   const targetPlanId = planId.value
   if (!targetPlanId) {
     loadedPlanId.value = null
-    return
+    return false
   }
   const seq = ++planLoadSeq
   loadedPlanId.value = null
@@ -528,16 +528,18 @@ async function loadPlan() {
   saving.value = false
   try {
     const res = await api.parseTestPlan(targetPlanId)
-    if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return
+    if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return false
     treeData.value = res.data
     loadedPlanId.value = targetPlanId
     if (res.data) {
       planName.value = res.data.testname || t('editor.defaultPlanName')
       parseTreeToEndpoints(res.data)
     }
+    return true
   } catch (e: any) {
-    if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return
+    if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return false
     ElMessage.error(t('editor.message.loadPlanFailed', { msg: e.response?.data?.detail || e.message }))
+    return false
   }
 }
 

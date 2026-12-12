@@ -4,13 +4,13 @@
     <template v-else-if="report">
       <header class="report-head">
         <div class="title-block">
-          <router-link :to="`/executions?projectId=${report.project_id}`" class="back">← {{ L('执行记录', 'Runs') }}</router-link>
+          <router-link :to="report.project_id ? { path: '/executions', query: { projectId: report.project_id } } : '/executions'" class="back">← {{ L('执行记录', 'Runs') }}</router-link>
           <h2>{{ report.test_plan_name }}</h2>
           <div class="meta num">
             <span>{{ formatTime(report.start_time) }}</span>
             <span>{{ L('时长', 'Duration') }} {{ formatDuration(report.start_time, report.end_time) }}</span>
             <span>ID {{ report.execution_id }}</span>
-            <router-link :to="`/projects/${report.project_id}`">{{ L('所属项目', 'Project') }}</router-link>
+            <router-link v-if="report.project_id" :to="`/projects/${encodeURIComponent(report.project_id)}`">{{ L('所属项目', 'Project') }}</router-link>
           </div>
           <p v-if="report.environment" class="run-env">
             <el-tag size="small" :type="report.environment.kind === 'production' ? 'danger' : 'info'">
@@ -485,14 +485,18 @@ async function reanalyze() {
 }
 
 function downloadJTL() {
+  const id = report.value?.execution_id
+  if (!id) return
   const a = document.createElement('a')
-  a.href = `/reports/${report.value.execution_id}/result.jtl`
-  a.download = `result_${report.value.execution_id}.jtl`
+  a.href = `/reports/${encodeURIComponent(id)}/result.jtl`
+  a.download = `result_${id}.jtl`
   a.click()
 }
 
 function openHtmlReport() {
-  window.open(`/reports/${report.value.execution_id}/html/index.html`, '_blank', 'noopener')
+  const id = report.value?.execution_id
+  if (!id) return
+  window.open(`/reports/${encodeURIComponent(id)}/html/index.html`, '_blank', 'noopener,noreferrer')
 }
 
 async function downloadAnalysis() {
