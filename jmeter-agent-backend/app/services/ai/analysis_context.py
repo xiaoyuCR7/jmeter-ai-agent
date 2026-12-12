@@ -6,6 +6,7 @@ hypotheses, and lessons people confirmed. None of it may block a report.
 """
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -52,6 +53,17 @@ def run_context(execution) -> dict:
     }
 
 
+def _finite_floats(values) -> list[float]:
+    result: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        num = float(value)
+        if math.isfinite(num):
+            result.append(num)
+    return result
+
+
 def _streaming_values(fact: FactSheet) -> list[float]:
     sm = getattr(fact, 'streaming_metrics', None)
     if sm is None:
@@ -64,7 +76,7 @@ def _streaming_values(fact: FactSheet) -> list[float]:
         sm.tokens_per_sec,
         sm.stream_interruption_rate,
     ]
-    return [float(v) for v in raw if isinstance(v, (int, float))]
+    return _finite_floats(raw)
 
 
 def _streaming_suffix(fact: FactSheet) -> str:
@@ -98,7 +110,7 @@ def _totals(fact: FactSheet) -> list[float]:
 
 def fact_values(facts: list[FactSheet]) -> list[float]:
     values = [value for fact in facts[:MAX_RECENT_RUNS] for value in _totals(fact)]
-    return [float(value) for value in values if isinstance(value, (int, float))]
+    return _finite_floats(values)
 
 
 async def recent_facts(module: str, version: Optional[str], scope, execution_id: str, **read_options) -> list[FactSheet]:
@@ -135,7 +147,7 @@ def previous_requests(fact: FactSheet, labels: set[str]) -> tuple[str, list[floa
     if not lines:
         return '', []
     return (f'## 上一次同样配置的运行 [{fact.execution_id[:8]}] 各接口\n' + '\n'.join(lines),
-            [float(value) for value in numbers if isinstance(value, (int, float))])
+            _finite_floats(numbers))
 
 
 def _load_text(load: dict) -> str:
@@ -175,7 +187,7 @@ def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) ->
     if not lines:
         return '', []
     return ('## 同一项目其它计划里的相同接口（环境或负载可能不同，只作参照）\n' + '\n'.join(lines),
-            [float(value) for value in numbers if isinstance(value, (int, float))])
+            _finite_floats(numbers))
 
 
 def relevant_hypotheses(hypotheses: list, plan_id: str, labels: set[str], execution_id: str = '') -> list:
@@ -250,7 +262,7 @@ async def _recall(execution, *, query: str = '') -> Recall:
                          if fact.module != plan_id]
         names = {fact.module: getattr(store.get_test_plan(fact.module), 'name', fact.module) for fact in project_facts}
         text, request_numbers = same_requests(project_facts, labels, names)
-        counts['other_plans'] = len(request_numbers) // 4
+        counts['other_plans'] = max(len(text.splitlines()) - 1, 0) if text else 0
         parts.append(text)
         numbers += request_numbers
     except Exception as error:

@@ -118,9 +118,13 @@ def checkable(prediction: Optional[dict]) -> bool:
 
 def signature(prediction: Optional[dict]) -> Optional[tuple]:
     """What two predictions must share to be the same claim, whatever numbers they state."""
-    if not prediction:
+    if not isinstance(prediction, dict):
         return None
-    return (prediction['metric'], prediction.get('label'), prediction['change'], prediction.get('threads'),
+    metric = prediction.get('metric')
+    change = prediction.get('change')
+    if not metric or not change:
+        return None
+    return (metric, prediction.get('label'), change, prediction.get('threads'),
             bool(prediction.get('after')))
 
 
@@ -132,12 +136,18 @@ def from_text(text: Optional[str]) -> Optional[dict]:
         r'(?:\s*(?:by\s*)?(?:>=|>|至少|超过)?\s*(\d+(?:\.\d+)?)%)?', text)
     if directional:
         metric, direction, value = directional.groups()
+        parsed = float(value or 0)
+        if not math.isfinite(parsed):
+            return None
         return {'metric': 'p99' if metric == 'p99' else 'throughput',
                 'change': 'decrease' if direction in ('decrease', '下降', '降低') else 'increase',
-                'value': float(value or 0)}
+                'value': parsed}
     bound = re.fullmatch(r'(?:error_rate|错误率)\s*(?:should\s*)?(?:drop\s*)?(?:below|低于)\s*(\d+(?:\.\d+)?)%', text)
     if bound:
-        return {'metric': 'error_rate', 'change': 'below', 'value': float(bound.group(1))}
+        parsed = float(bound.group(1))
+        if not math.isfinite(parsed):
+            return None
+        return {'metric': 'error_rate', 'change': 'below', 'value': parsed}
     return None
 
 
@@ -162,8 +172,10 @@ def describe(prediction: Optional[dict]) -> str:
 
 
 def _value(fact, prediction) -> Optional[float]:
+    if not isinstance(prediction, dict):
+        return None
     label = prediction.get('label')
-    metric = prediction['metric']
+    metric = prediction.get('metric')
     if metric not in _TOTALS:
         return None
     if label:
@@ -233,8 +245,10 @@ def check_values(prediction: dict, source, run) -> Optional[tuple[bool, str]]:
     value = _number(prediction.get('value'))
     if change not in CHANGES or value is None or value < 0 or (change in ('decrease', 'increase') and value > 1000):
         return None
+    metric = prediction.get('metric')
+    if not metric:
+        return None
     new = _value(run, prediction)
-    metric = prediction['metric']
     if new is None or new < 0 or (metric in ('error_rate', 'stream_interruption_rate') and new > 100):
         return None
     if change in ('below', 'above'):

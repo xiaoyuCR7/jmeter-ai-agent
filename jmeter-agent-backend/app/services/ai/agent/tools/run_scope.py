@@ -105,6 +105,8 @@ def run_tools(execution) -> list[Tool]:
 
     async def describe_plan() -> dict:
         from app.services.ai.agent.tools.jmx import parse_jmx_tree
+        if not execution.jmx_path:
+            return {'error': 'This run has no JMX file'}
         return await parse_jmx_tree(execution.jmx_path)
 
     async def detect_anomalies() -> dict:
