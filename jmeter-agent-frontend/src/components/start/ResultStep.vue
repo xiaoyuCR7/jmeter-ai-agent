@@ -8,7 +8,7 @@
       <template #extra>
         <el-button type="primary" @click="emit('review')">{{ L('核对性能需求', 'Review requirements') }}</el-button>
         <el-button v-if="planIds?.length" @click="openTrial">{{ L('试跑计划', 'Trial-run a plan') }}</el-button>
-        <el-button @click="router.push(`/projects/${projectId}/plans`)">{{ L('查看测试计划', 'View test plans') }}</el-button>
+        <el-button @click="router.push(`/projects/${encodeURIComponent(projectId)}/plans`)">{{ L('查看测试计划', 'View test plans') }}</el-button>
       </template>
     </el-result>
     <div v-if="diagnostic" class="diagnostic">
@@ -28,7 +28,7 @@
 </template>
 
 <script setup lang="ts">
-import { onUnmounted, ref } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '@/api'
@@ -49,26 +49,36 @@ const plans = ref<{ id: string; name: string }[]>([])
 const trialOpen = ref(false)
 const loadingTrial = ref(false)
 let disposed = false
+let openSeq = 0
+
+watch(() => props.projectId, () => {
+  openSeq++
+  loadingTrial.value = false
+  trialOpen.value = false
+  plans.value = []
+})
 
 onUnmounted(() => {
   disposed = true
+  openSeq++
 })
 
 async function openTrial() {
   const targetProjectId = props.projectId
   if (loadingTrial.value || !targetProjectId) return
+  const seq = ++openSeq
   loadingTrial.value = true
   try {
     const all = (await api.getProjectTestPlans(targetProjectId)).data || []
-    if (disposed || props.projectId !== targetProjectId) return
+    if (disposed || seq !== openSeq || props.projectId !== targetProjectId) return
     plans.value = all.filter((plan: any) => props.planIds?.includes(plan.id))
     trialOpen.value = plans.value.length > 0
   } catch {
-    if (!disposed && props.projectId === targetProjectId) {
+    if (!disposed && seq === openSeq && props.projectId === targetProjectId) {
       ElMessage.error(L('读取测试计划失败', 'Could not load the test plans'))
     }
   } finally {
-    loadingTrial.value = false
+    if (!disposed && seq === openSeq) loadingTrial.value = false
   }
 }
 </script>
