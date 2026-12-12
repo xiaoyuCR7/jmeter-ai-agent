@@ -188,7 +188,7 @@ def test_environment_apply_treats_whitespace_urls_as_unset_and_qualifies_dns_url
     assert out == plan
     assert applied["hosts_replaced"] == []
 
-    # Scheme-less base_url passes scheme-qualified URL to DNS sync.
+    # Scheme-less base_url is passed verbatim without inferring a scheme for pinned-DNS sync.
     captured = {}
 
     def fake_sync(root, tree, target, raw_url, replaced):
@@ -197,8 +197,26 @@ def test_environment_apply_treats_whitespace_urls_as_unset_and_qualifies_dns_url
     with patch.object(environment, "_sync_pinned_dns_for_retargeted_plan", side_effect=fake_sync):
         _out2, applied2 = environment.apply(plan, {"base_url": "new.example.com/api"}, ["   "])
     assert applied2["hosts_replaced"] == ["old.example.com"]
-    assert captured["raw_url"] == "https://new.example.com/api"
+    assert captured["raw_url"] == "new.example.com/api"
 
+
+def test_jmx_lint_marks_non_ascii_ramp_and_duration_unresolved():
+    jmx = (
+        "<jmeterTestPlan><hashTree>"
+        '<ThreadGroup testname="TG" enabled="true">'
+        '<stringProp name="ThreadGroup.num_threads">10</stringProp>'
+        '<stringProp name="ThreadGroup.ramp_time">\u0666\u0660</stringProp>'
+        '<boolProp name="ThreadGroup.scheduler">true</boolProp>'
+        '<stringProp name="ThreadGroup.duration">\u0663\u0660</stringProp>'
+        "</ThreadGroup><hashTree/>"
+        "</hashTree></jmeterTestPlan>"
+    ).encode("utf-8")
+    profile = jmx_lint.executed_load(jmx)
+    assert profile["concurrent_users"] == 10
+    assert "ramp_up_seconds" not in profile
+    assert "duration_seconds" not in profile
+    assert "ramp_up_seconds" in profile.get("_unresolved", [])
+    assert "duration_seconds" in profile.get("_unresolved", [])
 
 def test_load_variants_and_run_scope_reject_unicode_digits(tmp_path):
     jmx_unicode = (

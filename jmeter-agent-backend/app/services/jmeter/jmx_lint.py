@@ -402,6 +402,8 @@ def executed_load(content) -> dict:
     ramp = _literal_int(group, 'ThreadGroup.ramp_time')
     if ramp is not None:
         result['ramp_up_seconds'] = ramp
+    elif _prop(group, 'ThreadGroup.ramp_time'):
+        unresolved.append('ramp_up_seconds')
     scheduled = _prop(group, 'ThreadGroup.scheduler').lower() == 'true'
     if not scheduled:
         result['duration_seconds'] = 0
@@ -409,6 +411,8 @@ def executed_load(content) -> dict:
         duration = _literal_int(group, 'ThreadGroup.duration')
         if duration is not None:
             result['duration_seconds'] = duration
+        elif _prop(group, 'ThreadGroup.duration'):
+            unresolved.append('duration_seconds')
     state, count = _loop_state(group)
     if state == 'count':
         result['iterations'] = count

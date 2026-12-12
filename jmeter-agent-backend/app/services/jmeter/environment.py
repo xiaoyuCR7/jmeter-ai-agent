@@ -264,13 +264,8 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
             known.append(other_origin)
         applied['hosts_replaced'], applied['note'] = _retarget_hosts(root, target, known)
         if applied['hosts_replaced']:
-            dns_target_url = (
-                stripped_base_url
-                if '://' in stripped_base_url
-                else f"{target['protocol']}://{stripped_base_url}"
-            )
             _sync_pinned_dns_for_retargeted_plan(
-                root, tree, target, dns_target_url, applied['hosts_replaced']
+                root, tree, target, stripped_base_url, applied['hosts_replaced']
             )
     if headers:
         applied['plan_headers_overridden'] = _override_plan_headers(root, {name.lower() for name in headers})
