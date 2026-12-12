@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 CACHE_FILE = 'server_metrics.json'
 MAX_SERIES_PER_QUERY = 8
 MAX_POINTS = 240
+MAX_QUERY_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_PROBE_RESPONSE_BYTES = 256 * 1024
+MAX_CACHE_LOCKS = 256
 # Below 8 points even r = 0.7 can easily come from chance (p > 0.05).
 MIN_CORRELATION_POINTS = 8
 STRONG_CORRELATION = 0.7
@@ -45,7 +48,14 @@ class MetricQuery(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     promql: str = Field(..., min_length=1, max_length=2000)
     unit: str = Field('', max_length=20)
-    saturation: Optional[float] = Field(None, description='Values at or above this count as saturated')
+    saturation: Optional[float] = Field(None, allow_inf_nan=False, description='Values at or above this count as saturated')
+
+    @field_validator('saturation', mode='before')
+    @classmethod
+    def _reject_bool_saturation(cls, value):
+        if isinstance(value, bool):
+            raise ValueError('saturation must be a finite number')
+        return value
 
 
 class MonitoringConfig(BaseModel):
@@ -246,11 +256,42 @@ def _series_label(labels: dict) -> str:
     return ','.join(f'{k}={v}' for k, v in sorted(shown.items())) or 'all'
 
 
+async def _get_bounded_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_bytes: int,
+    params: Optional[dict] = None,
+) -> dict:
+    headers = {'Accept-Encoding': 'identity'}
+    async with client.stream('GET', url, params=params, headers=headers) as response:
+        response.raise_for_status()
+        content_length = response.headers.get('content-length')
+        if content_length:
+            try:
+                if int(content_length) > max_bytes:
+                    raise ValueError(f'Prometheus response exceeds {max_bytes} bytes limit')
+            except ValueError as exc:
+                if 'exceeds' in str(exc):
+                    raise
+        content_encoding = (response.headers.get('content-encoding') or '').strip().lower()
+        if content_encoding and content_encoding != 'identity':
+            raise ValueError(f'Unsupported Prometheus Content-Encoding: {content_encoding}')
+        chunks = bytearray()
+        async for chunk in response.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > max_bytes:
+                raise ValueError(f'Prometheus response exceeds {max_bytes} bytes limit')
+    return json.loads(chunks.decode('utf-8'))
+
+
 async def _query_range(client: httpx.AsyncClient, base: str, promql: str, start: float, end: float, step: int):
-    response = await client.get(f'{base}/api/v1/query_range',
-                                params={'query': promql, 'start': start, 'end': end, 'step': step})
-    response.raise_for_status()
-    body = response.json()
+    body = await _get_bounded_json(
+        client,
+        f'{base}/api/v1/query_range',
+        max_bytes=MAX_QUERY_RESPONSE_BYTES,
+        params={'query': promql, 'start': start, 'end': end, 'step': step},
+    )
     if body.get('status') != 'success':
         raise ValueError(body.get('error') or 'Prometheus query failed')
     series = []
@@ -310,9 +351,11 @@ async def probe(prometheus_url: str, *, transport=None) -> dict:
         effective_transport = transport if transport is not None else await _build_prometheus_transport(cleaned_url)
         async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=effective_transport,
                                      follow_redirects=False, trust_env=False) as client:
-            response = await client.get(f'{cleaned_url}/api/v1/status/buildinfo')
-            response.raise_for_status()
-            body = response.json()
+            body = await _get_bounded_json(
+                client,
+                f'{cleaned_url}/api/v1/status/buildinfo',
+                max_bytes=MAX_PROBE_RESPONSE_BYTES,
+            )
         if body.get('status') != 'success':
             raise ValueError('response is not from the Prometheus HTTP API')
         return {'reachable': True, 'version': body.get('data', {}).get('version'), 'error': None}
@@ -349,9 +392,14 @@ def _cache_lock_for(path: str) -> threading.Lock:
     key = os.path.realpath(path)
     with _CACHE_LOCKS_GUARD:
         lock = _CACHE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _CACHE_LOCKS[key] = lock
+        if lock is not None:
+            return lock
+        if len(_CACHE_LOCKS) >= MAX_CACHE_LOCKS:
+            evictable = [k for k, existing in _CACHE_LOCKS.items() if not existing.locked()]
+            for k in evictable[: max(1, len(_CACHE_LOCKS) - MAX_CACHE_LOCKS + 1)]:
+                _CACHE_LOCKS.pop(k, None)
+        lock = threading.Lock()
+        _CACHE_LOCKS[key] = lock
         return lock
 
 
@@ -452,9 +500,12 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
                 'saturation': metric.get('saturation'), 'above_saturation_pct': None, 'corr_response_time': None,
                 'corr_points': 0, 'corr_strong': False,
             }
-            if metric.get('saturation') is not None:
+            sat = metric.get('saturation')
+            if isinstance(sat, (int, float)) and not isinstance(sat, bool) and math.isfinite(sat):
                 row['above_saturation_pct'] = round(
-                    sum(v >= metric['saturation'] for v in values) / len(values) * 100, 1)
+                    sum(v >= sat for v in values) / len(values) * 100, 1)
+            else:
+                row['saturation'] = None
             # Average the metric inside each JMeter segment, then correlate.
             per_bucket = {}
             for t, v in inside:

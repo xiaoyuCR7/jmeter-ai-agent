@@ -44,14 +44,22 @@ def compare_transactions(baseline: DetailedTestSummary, target: DetailedTestSumm
             continue
         for key, title in TRANSACTION_METRICS:
             old, new = base_labels[label].get(key), target_labels[label].get(key)
-            if not isinstance(old, (int, float)) or not isinstance(new, (int, float)):
+            if (
+                isinstance(old, bool) or isinstance(new, bool)
+                or not isinstance(old, (int, float)) or not isinstance(new, (int, float))
+                or (isinstance(old, float) and not math.isfinite(old))
+                or (isinstance(new, float) and not math.isfinite(new))
+            ):
                 continue
-            if key == 'error_rate':
-                regression = new - old >= ERROR_RATE_POINTS
-                delta_pct = None if old == 0 else round((new - old) / old * 100, 1)
-            else:
-                delta_pct = None if old == 0 else round((new - old) / old * 100, 1)
-                regression = delta_pct is not None and delta_pct > threshold_pct
+            try:
+                if key == 'error_rate':
+                    regression = new - old >= ERROR_RATE_POINTS
+                    delta_pct = None if old == 0 else round((new - old) / old * 100, 1)
+                else:
+                    delta_pct = None if old == 0 else round((new - old) / old * 100, 1)
+                    regression = delta_pct is not None and delta_pct > threshold_pct
+            except OverflowError:
+                continue
             if regression or (delta_pct is not None and abs(delta_pct) > threshold_pct):
                 rows.append({'label': label, 'metric': key, 'metric_title': title, 'baseline': old, 'target': new,
                              'delta_pct': delta_pct, 'is_regression': regression})

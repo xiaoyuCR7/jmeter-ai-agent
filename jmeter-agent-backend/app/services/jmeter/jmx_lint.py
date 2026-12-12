@@ -22,7 +22,7 @@ _PLACEHOLDER = re.compile(r'(?<!\$)\{[^{}/]+\}')
 _SCRIPTED = ('JSR223', 'BeanShell', 'BSF')
 _LOGIN = re.compile(r'login|signin|sign-in|token|auth', re.IGNORECASE)
 _DEFINING_PROPS = {'JSONPostProcessor': 'JSONPostProcessor.referenceNames', 'RegexExtractor': 'RegexExtractor.refname',
-                   'BoundaryExtractor': 'BoundaryExtractor.refname', 'XPath2Extractor': 'XPath2Extractor.refname',
+                   'BoundaryExtractor': 'BoundaryExtractor.refname', 'XPath2Extractor': ('XPathExtractor2.refname', 'XPath2Extractor.refname'),
                    'XPathExtractor': 'XPathExtractor.refname', 'CSVDataSet': 'variableNames',
                    'RandomVariableConfig': 'variableName', 'CounterConfig': 'CounterConfig.name'}
 
@@ -49,7 +49,14 @@ def _names_in(element) -> set[str]:
     """Variable names an element defines."""
     tag = element.tag
     if tag in _DEFINING_PROPS:
-        return {name.strip() for name in re.split(r'[,;]', _prop(element, _DEFINING_PROPS[tag])) if name.strip()}
+        props = _DEFINING_PROPS[tag]
+        prop_names = props if isinstance(props, tuple) else (props,)
+        return {
+            name.strip()
+            for prop_name in prop_names
+            for name in re.split(r'[,;]', _prop(element, prop_name))
+            if name.strip()
+        }
     if tag == 'Arguments' or element.get('testclass') == 'Arguments':
         return {item.get('name') for item in element.iter('elementProp') if item.get('name')}
     if tag == 'TestPlan':
