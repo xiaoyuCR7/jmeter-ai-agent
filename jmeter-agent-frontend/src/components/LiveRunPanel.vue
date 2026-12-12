@@ -2,7 +2,7 @@
   <div class="live-run">
     <header class="live-head">
       <div class="title-block">
-        <router-link :to="live?.project_id ? `/executions?projectId=${live.project_id}` : '/executions'" class="back">← {{ L('执行记录', 'Runs') }}</router-link>
+        <router-link :to="live?.project_id ? { path: '/executions', query: { projectId: live.project_id } } : '/executions'" class="back">← {{ L('执行记录', 'Runs') }}</router-link>
         <h2>
           {{ live?.plan_name || executionId }}
           <el-tag size="small" :type="live?.status === 'running' ? 'warning' : 'info'" effect="dark" class="state">
@@ -60,7 +60,7 @@
         </el-table>
       </section>
 
-      <p v-if="live.guard.enabled" class="hint guard">
+      <p v-if="live.guard?.enabled" class="hint guard">
         {{ L(`运行守护已开启：最近一段时间的请求错误率连续两次达到 ${live.guard.error_rate}% 时，会自动停止这次运行。`,
              `The run guard is on: the run stops by itself when recent requests fail at ${live.guard.error_rate}% or more twice in a row.`) }}
       </p>
@@ -96,6 +96,7 @@ let ended = false
 let polling = false  // Only when the stream is unavailable or was cut off.
 let stream: AbortController | undefined
 let confirmingStop = false
+let stopSeq = 0
 
 // The newest bucket is still filling; drawing it would show a false drop at the end of every line.
 const points = computed(() => (live.value?.series || []).filter(point => !point.partial))
@@ -109,7 +110,7 @@ const purposeText = computed(() => {
 })
 
 function clock(seconds?: number | null) {
-  if (seconds == null) return '—'
+  if (seconds == null || !Number.isFinite(seconds)) return '—'
   const s = Math.max(0, Math.round(seconds))
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60
   return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`
@@ -118,8 +119,8 @@ function clock(seconds?: number | null) {
 const kpis = computed(() => {
   const w = live.value?.window, total = live.value?.totals
   if (!w || !total) return []
-  const guard = live.value!.guard.error_rate
-  const errorTone = w.error_rate >= guard / 2 ? 'bad' : w.error_rate > 1 ? 'warn' : ''
+  const guard = live.value?.guard?.error_rate
+  const errorTone = (guard != null && w.error_rate >= guard / 2) ? 'bad' : w.error_rate > 1 ? 'warn' : ''
   const planned = live.value!.planned_threads
   return [
     { label: L('当前吞吐量', 'Throughput now'), value: `${w.throughput}/s`, sub: L(`全程平均 ${total.throughput}/s`, `${total.throughput}/s overall`), tone: '' },
@@ -221,6 +222,7 @@ async function watchRun() {
 async function stop() {
   if (stopping.value || confirmingStop || !stoppable.value) return
   const targetId = props.executionId
+  const seq = ++stopSeq
   confirmingStop = true
   try {
     await ElMessageBox.confirm(L('停止后 JMeter 会结束这次运行，已有的结果会保留并生成报告。', 'JMeter will end this run; the results so far are kept and reported.'),
@@ -230,22 +232,32 @@ async function stop() {
   } finally {
     confirmingStop = false
   }
-  if (disposed || props.executionId !== targetId) return
+  if (disposed || seq !== stopSeq || props.executionId !== targetId) return
   stopping.value = true
   try {
     const { data } = await api.cancelExecution(targetId)
-    if (disposed || props.executionId !== targetId) return
+    if (disposed || seq !== stopSeq || props.executionId !== targetId) return
     if (!data.success) ElMessage.warning(data.message || L('运行已经结束', 'The run already ended'))
     await poll()
   } catch (error: any) {
-    if (!disposed && props.executionId === targetId) ElMessage.error(error?.response?.data?.detail || L('停止失败', 'Could not stop the run'))
+    if (!disposed && seq === stopSeq && props.executionId === targetId) ElMessage.error(error?.response?.data?.detail || L('停止失败', 'Could not stop the run'))
   } finally {
-    if (!disposed) stopping.value = false
+    if (!disposed && seq === stopSeq) stopping.value = false
   }
 }
 
-watch(() => props.executionId, () => { live.value = null; watchRun() }, { immediate: true })
-onUnmounted(() => { disposed = true; clearTimeout(timer); stream?.abort() })
+watch(() => props.executionId, () => {
+  stopSeq += 1
+  stopping.value = false
+  live.value = null
+  watchRun()
+}, { immediate: true })
+onUnmounted(() => {
+  disposed = true
+  stopSeq += 1
+  clearTimeout(timer)
+  stream?.abort()
+})
 </script>
 
 <style scoped lang="scss">

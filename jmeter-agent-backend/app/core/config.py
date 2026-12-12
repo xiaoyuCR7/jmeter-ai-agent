@@ -345,13 +345,8 @@ def safe_path(user_path: str, allowed_dirs: list[str] = None) -> str:
 
 def load_user_model_configs() -> List[Dict[str, Any]]:
     """从 JSON 文件加载用户自定义模型配置"""
-    if os.path.exists(settings.AI_MODELS_CONFIG_FILE):
-        try:
-            with open(settings.AI_MODELS_CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as error:
-            logger.warning("Ignoring unreadable %s: %s", settings.AI_MODELS_CONFIG_FILE, error)
-    return []
+    stored, _ = _read_user_model_configs_file()
+    return stored
 
 
 def save_user_model_configs(configs: List[Dict[str, Any]]):
@@ -469,7 +464,7 @@ def environment_model_preset() -> Optional[Dict[str, Any]]:
     }
 
 
-def _read_user_model_configs_file() -> tuple[List[Dict[str, Any]], bool]:
+def _read_user_model_configs_file(*, strict: bool = False) -> tuple[List[Dict[str, Any]], bool]:
     """Return (configs, readable). Distinguishes an empty/missing file from an unreadable/malformed one."""
     if not os.path.exists(settings.AI_MODELS_CONFIG_FILE):
         return [], True
@@ -479,7 +474,11 @@ def _read_user_model_configs_file() -> tuple[List[Dict[str, Any]], bool]:
         if not isinstance(data, list):
             logger.warning("Ignoring non-list %s", settings.AI_MODELS_CONFIG_FILE)
             return [], False
-        return data, True
+        valid = [item for item in data if isinstance(item, dict)]
+        if len(valid) != len(data):
+            logger.warning("Rejecting mixed/non-object entries in %s", settings.AI_MODELS_CONFIG_FILE)
+            return [], False
+        return valid, True
     except Exception as error:
         logger.warning("Ignoring unreadable %s: %s", settings.AI_MODELS_CONFIG_FILE, error)
         return [], False

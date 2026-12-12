@@ -626,7 +626,7 @@ def generate_mcp_jmx(
 
     domain = parts.hostname
     port = str(parts.port) if parts.port is not None else ""
-    path = parts.path or "/"
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     mode = (session_mode or "reuse_session").strip().lower()
     if mode not in ("reuse_session", "new_session_per_request"):
         raise ValueError("session_mode must be 'reuse_session' or 'new_session_per_request'")

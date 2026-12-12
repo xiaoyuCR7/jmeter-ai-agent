@@ -130,7 +130,7 @@ function exportCSV() {
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   ElMessage.success(t('editor.variables.exportSuccess'))
 }
 
@@ -143,6 +143,7 @@ function handleImport(event: Event) {
   const file = target.files?.[0]
   if (!file) return
 
+  const targetModel = props.modelValue
   const reader = new FileReader()
   reader.onerror = () => {
     if (!disposed) {
@@ -150,7 +151,7 @@ function handleImport(event: Event) {
     }
   }
   reader.onload = (e) => {
-    if (disposed) return
+    if (disposed || props.modelValue !== targetModel) return
     const content = typeof e.target?.result === 'string' ? e.target.result : ''
     try {
       const rows = content.split(/\r?\n/).filter(r => r.trim())

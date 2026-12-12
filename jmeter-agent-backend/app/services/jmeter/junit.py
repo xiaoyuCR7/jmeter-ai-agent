@@ -3,15 +3,28 @@
 One test case per request label; a label with failed requests is a failed case. The suite's time is how
 long the run lasted and a case's time is that request's average response time, both in seconds.
 """
-from typing import Optional
+import math
+from typing import Any, Optional
 from xml.etree import ElementTree as ET
 
 from app.models.schemas import DetailedTestSummary
 
 
+def _finite(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def _failed(total: int, error_rate: float) -> int:
     """Failed requests from a percentage: rounded, since 3 failures of 1000 is 0.3% and not zero."""
-    return min(total, round(float(error_rate or 0) / 100 * total))
+    safe_total = max(0, int(total or 0))
+    rate = max(0.0, min(100.0, _finite(error_rate, 0.0)))
+    return min(safe_total, max(0, round(rate / 100 * safe_total)))
 
 
 def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp: Optional[str] = None) -> bytes:
@@ -23,9 +36,10 @@ def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp
         'p99_response_time': summary.percentiles.get('p99')}}
     failures = 0
     for label, stats in cases.items():
+        avg_ms = max(0.0, _finite(stats.get('avg_response_time'), 0.0))
         case = ET.SubElement(suite, 'testcase', classname=name, name=str(label),
-                             time=f"{float(stats.get('avg_response_time') or 0) / 1000:.3f}")
-        rate = float(stats.get('error_rate') or 0)
+                             time=f"{avg_ms / 1000:.3f}")
+        rate = _finite(stats.get('error_rate'), 0.0)
         if rate > 0:
             failures += 1
             count = int(stats.get('count') or stats.get('total_requests') or 0)
@@ -33,7 +47,8 @@ def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp
             failure = ET.SubElement(case, 'failure', message=f'Error rate: {rate:g}% ({failed})')
             failure.text = (f"P95: {stats.get('p95_response_time', 'N/A')}ms, "
                             f"P99: {stats.get('p99_response_time', 'N/A')}ms")
-    duration = summary.total_requests / summary.throughput if summary.throughput else 0.0
+    throughput = _finite(summary.throughput, 0.0)
+    duration = summary.total_requests / throughput if throughput > 0 else 0.0
     suite.set('tests', str(len(cases)))
     suite.set('failures', str(failures))
     suite.set('time', f'{duration:.3f}')
@@ -48,6 +63,8 @@ def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp
                        ('p95_response_time_ms', summary.percentiles.get('p95')),
                        ('p99_response_time_ms', summary.percentiles.get('p99'))):
         if value is not None:
+            if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+                continue
             ET.SubElement(properties, 'property', name=key, value=f'{value:g}' if isinstance(value, float) else str(value))
     suite.remove(properties)
     suite.insert(0, properties)

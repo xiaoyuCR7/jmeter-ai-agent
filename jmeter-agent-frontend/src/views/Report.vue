@@ -4,13 +4,13 @@
     <template v-else-if="report">
       <header class="report-head">
         <div class="title-block">
-          <router-link :to="`/executions?projectId=${report.project_id}`" class="back">← {{ L('执行记录', 'Runs') }}</router-link>
+          <router-link :to="report.project_id ? { path: '/executions', query: { projectId: report.project_id } } : '/executions'" class="back">← {{ L('执行记录', 'Runs') }}</router-link>
           <h2>{{ report.test_plan_name }}</h2>
           <div class="meta num">
             <span>{{ formatTime(report.start_time) }}</span>
             <span>{{ L('时长', 'Duration') }} {{ formatDuration(report.start_time, report.end_time) }}</span>
             <span>ID {{ report.execution_id }}</span>
-            <router-link :to="`/projects/${report.project_id}`">{{ L('所属项目', 'Project') }}</router-link>
+            <router-link v-if="report.project_id" :to="`/projects/${encodeURIComponent(report.project_id)}`">{{ L('所属项目', 'Project') }}</router-link>
           </div>
           <p v-if="report.environment" class="run-env">
             <el-tag size="small" :type="report.environment.kind === 'production' ? 'danger' : 'info'">
@@ -243,6 +243,7 @@ const missingAnalysis = computed(() => {
   return L('这次运行还没有 AI 分析。', 'This run has no AI analysis yet.')
 })
 const reanalyzing = ref(false)
+let reanalyzeSeq = 0
 const lessonDialog = ref<InstanceType<typeof SaveLessonDialog>>()
 const lessonsSaved = ref(0)
 // A finding names requests the way the report does, so those requests are preselected.
@@ -470,27 +471,32 @@ async function loadReport(quiet = false) {
 async function reanalyze() {
   const targetId = report.value?.execution_id
   if (!targetId || reanalyzing.value) return
+  const seq = ++reanalyzeSeq
   reanalyzing.value = true
   try {
     await api.reanalyzeRun(targetId)
-    if (disposed || route.params.id !== targetId) return
+    if (disposed || seq !== reanalyzeSeq || route.params.id !== targetId) return
     await loadReport(true)
   } catch (error: any) {
-    if (!disposed && route.params.id === targetId) ElMessage.error(error?.response?.data?.detail || L('无法开始分析', 'Could not start the analysis'))
+    if (!disposed && seq === reanalyzeSeq && route.params.id === targetId) ElMessage.error(error?.response?.data?.detail || L('无法开始分析', 'Could not start the analysis'))
   } finally {
-    if (!disposed) reanalyzing.value = false
+    if (!disposed && seq === reanalyzeSeq) reanalyzing.value = false
   }
 }
 
 function downloadJTL() {
+  const id = report.value?.execution_id
+  if (!id) return
   const a = document.createElement('a')
-  a.href = `/reports/${report.value.execution_id}/result.jtl`
-  a.download = `result_${report.value.execution_id}.jtl`
+  a.href = `/reports/${encodeURIComponent(id)}/result.jtl`
+  a.download = `result_${id}.jtl`
   a.click()
 }
 
 function openHtmlReport() {
-  window.open(`/reports/${report.value.execution_id}/html/index.html`, '_blank', 'noopener')
+  const id = report.value?.execution_id
+  if (!id) return
+  window.open(`/reports/${encodeURIComponent(id)}/html/index.html`, '_blank', 'noopener,noreferrer')
 }
 
 async function downloadAnalysis() {
@@ -522,6 +528,8 @@ function liveEnded() {
 watch(() => route.params.id, (nextId, prevId) => {
   if (!nextId || nextId === prevId) return
   clearTimeout(pollTimer)
+  reanalyzeSeq++
+  reanalyzing.value = false
   report.value = null
   liveRun.value = false
   loadReport()
@@ -531,6 +539,7 @@ onMounted(() => loadReport())
 onUnmounted(() => {
   disposed = true
   loadSeq++
+  reanalyzeSeq++
   clearTimeout(pollTimer)
 })
 </script>

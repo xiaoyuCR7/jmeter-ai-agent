@@ -74,9 +74,9 @@ async function poll() {
   const pollEpoch = epoch
   try {
     const result = await api.pendingConfirmations()
-    if (!stopped && pollEpoch === epoch) {
+    if (!stopped && !busy.value && pollEpoch === epoch) {
       const prevId = pending.value[0]?.id
-      pending.value = result.data
+      pending.value = Array.isArray(result.data) ? result.data : []
       if (pending.value[0]?.id !== prevId) error.value = ''
     }
   } catch { /* Authentication errors are handled by the shared transport. */ }

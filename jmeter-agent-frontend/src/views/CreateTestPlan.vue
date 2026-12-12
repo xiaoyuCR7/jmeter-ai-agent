@@ -309,18 +309,22 @@ const form = ref({
 const loadTemplates = async () => {
   try {
     const res = await api.getTemplates()
+    if (disposed) return
     templates.value = res.data || []
   } catch {
-    templates.value = []
+    if (!disposed) templates.value = []
   }
 }
 
 const loadModels = async () => {
   try {
     const res = await api.getModelConfigs()
-    aiModels.value = res.data.filter((config: any) => !config.is_builtin && config.enabled !== false)
+    if (disposed) return
+    aiModels.value = Array.isArray(res.data)
+      ? res.data.filter((config: any) => !config.is_builtin && config.enabled !== false)
+      : []
   } catch {
-    aiModels.value = []
+    if (!disposed) aiModels.value = []
   }
 }
 
@@ -381,9 +385,16 @@ const buildEndpointPayload = (e: any) => {
     headers['Authorization'] = `Bearer ${e.bearerToken}`
   }
   if (e.authType === 'basic' && e.basicUser) {
-    const encoded = typeof window !== 'undefined'
-      ? window.btoa(`${e.basicUser}:${e.basicPass || ''}`)
-      : Buffer.from(`${e.basicUser}:${e.basicPass || ''}`).toString('base64')
+    const credentials = `${e.basicUser}:${e.basicPass || ''}`
+    let encoded: string
+    if (typeof window !== 'undefined' && typeof window.btoa === 'function') {
+      const bytes = new TextEncoder().encode(credentials)
+      let binary = ''
+      for (const byte of bytes) binary += String.fromCharCode(byte)
+      encoded = window.btoa(binary)
+    } else {
+      encoded = Buffer.from(credentials, 'utf-8').toString('base64')
+    }
     headers['Authorization'] = `Basic ${encoded}`
   }
 
@@ -425,8 +436,32 @@ const prevStep = () => {
   }
 }
 
+let generateSeq = 0
+let projectBaseUrlSeq = 0
+
+async function loadProjectBaseUrl(): Promise<boolean> {
+  const targetProjectId = projectId.value || ''
+  const seq = ++projectBaseUrlSeq
+  if (!targetProjectId) return true
+  const initialBaseUrl = form.value.base_url
+  try {
+    const projectRes = await api.getProject(targetProjectId)
+    if (disposed || seq !== projectBaseUrlSeq || (projectId.value || '') !== targetProjectId) return false
+    const project = projectRes.data
+    if (project?.environment?.base_url && form.value.base_url === initialBaseUrl) {
+      form.value.base_url = project.environment.base_url
+    }
+    return true
+  } catch {
+    /* project may not exist yet */
+    return !disposed && seq === projectBaseUrlSeq && (projectId.value || '') === targetProjectId
+  }
+}
+
 const generatePlan = async () => {
   if (generating.value) return
+  const targetProjectId = projectId.value || ''
+  const seq = ++generateSeq
   generating.value = true
   try {
     const payload = {
@@ -439,18 +474,20 @@ const generatePlan = async () => {
 
     // Use project-scoped API if projectId is available
     let res
-    if (projectId.value) {
-      res = await api.generateTestPlanInProject(projectId.value, payload)
+    if (targetProjectId) {
+      res = await api.generateTestPlanInProject(targetProjectId, payload)
     } else {
       res = await api.generateTestPlan(payload)
     }
-    if (disposed) return
+    if (disposed || seq !== generateSeq || (projectId.value || '') !== targetProjectId) return
     generatedPlan.value = res.data
     ElMessage.success(t('createPlan.message.success'))
   } catch (e: any) {
-    if (!disposed) ElMessage.error(e.response?.data?.detail || t('createPlan.message.failed'))
+    if (!disposed && seq === generateSeq && (projectId.value || '') === targetProjectId) {
+      ElMessage.error(e.response?.data?.detail || t('createPlan.message.failed'))
+    }
   } finally {
-    if (!disposed) generating.value = false
+    if (!disposed && seq === generateSeq) generating.value = false
   }
 }
 
@@ -461,7 +498,7 @@ const executePlan = async () => {
     await api.executeTest(generatedPlan.value.id, form.value.ai_model || undefined)
     if (disposed) return
     ElMessage.success(t('createPlan.message.runStarted'))
-    router.push(projectId.value ? `/executions?projectId=${projectId.value}` : '/executions')
+    router.push(projectId.value ? { path: '/executions', query: { projectId: projectId.value } } : '/executions')
   } catch (e: any) {
     if (!disposed) ElMessage.error(e.response?.data?.detail || t('createPlan.message.runFailed'))
   } finally {
@@ -475,16 +512,7 @@ onMounted(async () => {
   loadModels()
 
   // Load project data if projectId is in route params
-  if (projectId.value) {
-    try {
-      const projectRes = await api.getProject(projectId.value)
-      if (disposed) return
-      const project = projectRes.data
-      if (project?.environment?.base_url) {
-        form.value.base_url = project.environment.base_url
-      }
-    } catch { /* project may not exist yet */ }
-  }
+  if (!await loadProjectBaseUrl()) return
 
   const templateId = route.query.template as string
   if (templateId) {
@@ -532,12 +560,18 @@ async function applyRequirementLoadProfile() {
 
 watch(projectId, (nextProjectId, prevProjectId) => {
   if (nextProjectId !== prevProjectId) {
+    generateSeq++
+    generatedPlan.value = null
+    generating.value = false
+    loadProjectBaseUrl()
     applyRequirementLoadProfile()
   }
 })
 
 onUnmounted(() => {
   disposed = true
+  generateSeq++
+  projectBaseUrlSeq++
   requirementProfileSeq++
 })
 </script>

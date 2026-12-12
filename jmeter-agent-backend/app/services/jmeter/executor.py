@@ -321,6 +321,10 @@ class JMeterExecutor:
                  'flag_file': flag_file, 'working_directory': working_directory or os.path.dirname(jmx_path),
                  'cancel_requested': False}
         with self._registry_lock:
+            if any(item.get('cleanup_failed') for item in self._running_processes.values()):
+                raise RuntimeError('A previous execution could not be stopped; clean it up before starting another test')
+            if execution_id in self._running_processes:
+                raise ValueError('Execution ID is already running')
             self._running_processes[execution_id] = entry
         monitor = None
         try:

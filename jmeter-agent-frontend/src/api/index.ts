@@ -358,7 +358,21 @@ instance.interceptors.response.use(
 
     console.log(`[API] Retrying request (${config.retry}/${MAX_RETRIES}) in ${Math.round(delay)}ms: ${config.url}`)
 
-    await new Promise((resolve) => setTimeout(resolve, delay))
+    const signal = config.signal as AbortSignal | undefined
+    if (signal?.aborted) {
+      return Promise.reject(error)
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(error)
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, delay)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
     return instance(config)
   }
 )
@@ -372,17 +386,17 @@ export const api = {
   getModelConfigs: () => instance.get('/ai/model-configs'),
   getProviders: () => instance.get('/ai/providers'),
   addModelConfig: (data: any) => instance.post('/ai/model-configs', data),
-  updateModelConfig: (id: string, data: any) => instance.put(`/ai/model-configs/${id}`, data),
-  deleteModelConfig: (id: string) => instance.delete(`/ai/model-configs/${id}`),
-  testModelConfig: (modelId: string) => instance.post(`/ai/model-configs/${modelId}/test`),
+  updateModelConfig: (id: string, data: any) => instance.put(`/ai/model-configs/${encodeURIComponent(id)}`, data),
+  deleteModelConfig: (id: string) => instance.delete(`/ai/model-configs/${encodeURIComponent(id)}`),
+  testModelConfig: (modelId: string) => instance.post(`/ai/model-configs/${encodeURIComponent(modelId)}/test`),
 
   getTemplates: () => instance.get('/templates'),
 
   getProjects: () => instance.get('/projects'),
-  getProject: (id: string) => instance.get(`/projects/${id}`),
+  getProject: (id: string) => instance.get(`/projects/${encodeURIComponent(id)}`),
   createProject: (data: any) => instance.post('/projects', data),
-  updateProject: (id: string, data: any) => instance.put(`/projects/${id}`, data),
-  deleteProject: (id: string) => instance.delete(`/projects/${id}`),
+  updateProject: (id: string, data: any) => instance.put(`/projects/${encodeURIComponent(id)}`, data),
+  deleteProject: (id: string) => instance.delete(`/projects/${encodeURIComponent(id)}`),
   getRequirements: (projectId: string) =>
     instance.get<PerformanceRequirements | null>(`/projects/${encodeURIComponent(projectId)}/requirements`),
   saveRequirements: (projectId: string, data: PerformanceRequirements) =>
@@ -405,13 +419,13 @@ export const api = {
 
   generateTestPlan: (data: any) => instance.post('/test-plans/generate', data),
   generateTestPlanInProject: (projectId: string, data: any) =>
-    instance.post(`/projects/${projectId}/test-plans/generate`, data),
-  getProjectTestPlans: (projectId: string) => instance.get(`/projects/${projectId}/test-plans`),
-  deleteTestPlan: (id: string) => instance.delete(`/test-plans/${id}`),
-  downloadTestPlan: (id: string) => instance.get(`/test-plans/${id}/download`, { responseType: 'blob' }),
-  parseTestPlan: (id: string) => instance.get(`/test-plans/${id}/parse`),
-  saveTestPlanTree: (id: string, data: any) => instance.put(`/test-plans/${id}/tree`, data),
-  getJmxContent: (id: string) => instance.get(`/test-plans/${id}/jmx/content`),
+    instance.post(`/projects/${encodeURIComponent(projectId)}/test-plans/generate`, data),
+  getProjectTestPlans: (projectId: string) => instance.get(`/projects/${encodeURIComponent(projectId)}/test-plans`),
+  deleteTestPlan: (id: string) => instance.delete(`/test-plans/${encodeURIComponent(id)}`),
+  downloadTestPlan: (id: string) => instance.get(`/test-plans/${encodeURIComponent(id)}/download`, { responseType: 'blob' }),
+  parseTestPlan: (id: string) => instance.get(`/test-plans/${encodeURIComponent(id)}/parse`),
+  saveTestPlanTree: (id: string, data: any) => instance.put(`/test-plans/${encodeURIComponent(id)}/tree`, data),
+  getJmxContent: (id: string) => instance.get(`/test-plans/${encodeURIComponent(id)}/jmx/content`),
   // One user, one pass through the plan; it waits for the load generator when a run is using it.
   trialRun: (planId: string) => withScriptApproval((approvedSha256, confirmProduction) =>
     instance.post<TrialResult>(`/test-plans/${encodeURIComponent(planId)}/trial`, null,
@@ -422,11 +436,11 @@ export const api = {
     instance.post(`/test-plans/${encodeURIComponent(planId)}/trial/fixes/${fixId}`),
 
   getComponents: () => instance.get('/jmeter/components'),
-  getComponentChildren: (parent: string) => instance.get(`/jmeter/components/${parent}/children`),
+  getComponentChildren: (parent: string) => instance.get(`/jmeter/components/${encodeURIComponent(parent)}/children`),
   getFunctions: () => instance.get('/jmeter/functions'),
 
   executeTest: (planId: string, aiModel?: string) => withScriptApproval((approvedSha256, confirmProduction) =>
-    instance.post(`/test-plans/${planId}/execute`, null,
+    instance.post(`/test-plans/${encodeURIComponent(planId)}/execute`, null,
       { params: { ai_model: aiModel, approved_sha256: approvedSha256, confirm_production: confirmProduction } })),
   // Reruns the hypothesis' plan at the load its prediction names; the run then settles the prediction.
   startVerificationRun: (hypothesisId: string) => withScriptApproval((approvedSha256, confirmProduction) =>
@@ -443,7 +457,7 @@ export const api = {
   // Newest first, a page at a time; `total` in the answer counts every run that matches.
   getExecutions: (projectId?: string, page: { status?: string; offset?: number; limit?: number } = {}) =>
     instance.get('/executions', { params: { ...(projectId ? { project_id: projectId } : {}), ...page } }),
-  cancelExecution: (id: string) => instance.post(`/executions/${id}/cancel`),
+  cancelExecution: (id: string) => instance.post(`/executions/${encodeURIComponent(id)}/cancel`),
   getExecution: (id: string) => instance.get(`/executions/${encodeURIComponent(id)}`),
   getExecutionLive: (id: string) => instance.get<LiveRun>(`/executions/${encodeURIComponent(id)}/live`),
   // The same view pushed as events whenever it changes; the stream ends with the run.
@@ -500,16 +514,16 @@ export const api = {
     })
   },
 
-  getProjectEnvironments: (projectId: string) => instance.get(`/projects/${projectId}/environments`),
-  createEnvironment: (projectId: string, data: any) => instance.post(`/projects/${projectId}/environments`, data),
-  updateEnvironment: (projectId: string, envId: string, data: any) => instance.put(`/projects/${projectId}/environments/${envId}`, data),
-  deleteEnvironment: (projectId: string, envId: string) => instance.delete(`/projects/${projectId}/environments/${envId}`),
-  setActiveEnvironment: (projectId: string, envId: string) => instance.put(`/projects/${projectId}/environments/active/${envId}`),
+  getProjectEnvironments: (projectId: string) => instance.get(`/projects/${encodeURIComponent(projectId)}/environments`),
+  createEnvironment: (projectId: string, data: any) => instance.post(`/projects/${encodeURIComponent(projectId)}/environments`, data),
+  updateEnvironment: (projectId: string, envId: string, data: any) => instance.put(`/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}`, data),
+  deleteEnvironment: (projectId: string, envId: string) => instance.delete(`/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}`),
+  setActiveEnvironment: (projectId: string, envId: string) => instance.put(`/projects/${encodeURIComponent(projectId)}/environments/active/${encodeURIComponent(envId)}`),
 
-  getReport: (id: string) => instance.get(`/executions/${id}/report`),
-  getLog: (id: string, lines?: number) => instance.get(`/executions/${id}/log`, { params: { lines } }),
+  getReport: (id: string) => instance.get(`/executions/${encodeURIComponent(id)}/report`),
+  getLog: (id: string, lines?: number) => instance.get(`/executions/${encodeURIComponent(id)}/log`, { params: { lines } }),
 
-  downloadAnalysisReport: (executionId: string) => instance.get(`/analysis/reports/${executionId}/download`, { responseType: 'blob' }),
+  downloadAnalysisReport: (executionId: string) => instance.get(`/analysis/reports/${encodeURIComponent(executionId)}/download`, { responseType: 'blob' }),
 
 
   importOpenAPI: (url: string) => instance.post('/openapi/import', { url }),

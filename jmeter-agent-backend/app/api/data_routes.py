@@ -11,6 +11,7 @@ from app.core.errors import ServiceError
 from fastapi import APIRouter, HTTPException, UploadFile, File, Query
 
 from app.core.config import settings
+from app.core.ids import validate_id
 
 router = APIRouter(tags=["test-data"])
 logger = logging.getLogger(__name__)
@@ -189,6 +190,10 @@ async def list_data_files(
     base_dir = TEST_DATA_DIR
 
     if project_id:
+        try:
+            project_id = validate_id(project_id)
+        except ValueError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
         search_dirs = [_data_path(os.path.join(base_dir, project_id))]
     else:
         search_dirs = []
@@ -217,12 +222,16 @@ async def list_data_files(
                     continue
                 if not os.path.isfile(fpath):
                     continue
+                try:
+                    stat = os.stat(fpath)
+                except FileNotFoundError:
+                    continue
                 files.append({
                     "filename": fname,
                     "filepath": fpath,
                     "project_id": pid,
-                    "size_bytes": os.path.getsize(fpath),
-                    "modified": os.path.getmtime(fpath),
+                    "size_bytes": stat.st_size,
+                    "modified": stat.st_mtime,
                 })
 
     return {"files": sorted(files, key=lambda f: f["modified"], reverse=True)}
@@ -240,10 +249,13 @@ async def preview_csv(
     if not filepath.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files can be previewed via this endpoint")
 
-    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-        header = f.readline().strip()
-        preview_lines = [f.readline().strip() for _ in range(rows)]
-        preview_lines = [l for l in preview_lines if l]
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            header = f.readline().strip()
+            preview_lines = [f.readline().strip() for _ in range(rows)]
+            preview_lines = [line for line in preview_lines if line]
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail="File not found") from error
 
     return {
         "filepath": filepath,
@@ -265,5 +277,8 @@ async def delete_data_file(
     if not filepath.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files can be deleted via this endpoint")
 
-    os.remove(filepath)
+    try:
+        os.remove(filepath)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail="File not found") from error
     return {"message": f"Deleted: {os.path.basename(filepath)}"}

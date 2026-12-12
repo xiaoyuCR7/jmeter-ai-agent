@@ -106,10 +106,12 @@ const startWorkflow = async () => {
 
     const decoder = new TextDecoder()
     let buffer = ''
+    let completed = false
 
     try {
       while (true) {
         const { done, value } = await reader.read()
+        if (done) completed = true
         if (runId !== workflowRunId) break
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split(/\r?\n/)
@@ -171,6 +173,9 @@ const startWorkflow = async () => {
         }
       }
     } finally {
+      if (!completed && typeof reader.cancel === 'function') {
+        await reader.cancel().catch(() => {})
+      }
       reader.releaseLock?.()
     }
   } catch (e: any) {

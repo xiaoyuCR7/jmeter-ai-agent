@@ -35,12 +35,16 @@ export async function requestAccess() {
         inputValidator: (text) => !!text?.trim() || (en ? 'Paste the link' : '请粘贴链接'),
         beforeClose: async (action, instance, done) => {
           if (action !== 'confirm') return done()
+          if (instance.confirmButtonLoading) return
+          instance.confirmButtonLoading = true
           try {
             await openSession(tokenFrom(instance.inputValue))
             done()
           } catch {
             instance.inputErrorMessage = en ? 'This link is not valid' : '链接无效'
             instance.editorErrorMessage = instance.inputErrorMessage
+          } finally {
+            instance.confirmButtonLoading = false
           }
         },
       })

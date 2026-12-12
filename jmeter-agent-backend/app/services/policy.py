@@ -492,6 +492,19 @@ def resolve_jmx_path(
 
 
 
+_EXECUTION_ENV_TOOLS = frozenset(
+    {
+        "execute_test",
+        "execute_distributed",
+        "trial_run_plan",
+        "start_capacity_search",
+        "start_verification_run",
+        "run_llm_benchmark",
+        "run_mcp_benchmark",
+    }
+)
+
+
 def resolve_active_environment_fingerprint(
     arguments: dict[str, Any],
     details: dict[str, Any] | None = None,
@@ -517,12 +530,14 @@ def resolve_active_environment_fingerprint(
         except ValueError:
             pass
     is_benchmark = tool_name in ("run_llm_benchmark", "run_mcp_benchmark")
-    if (not isinstance(project_id, str) or not project_id.strip()) and is_benchmark:
+    if (not isinstance(project_id, str) or not project_id.strip()) and (
+        is_benchmark or tool_name in ("execute_test", "execute_distributed")
+    ):
         project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     env_id, active_env = active_environment(project)
     if active_env is None:
-        if is_benchmark:
+        if is_benchmark or tool_name in _EXECUTION_ENV_TOOLS:
             return {"id": None, "kind": "none", "base_url": ""}
         return None
     return {
@@ -572,7 +587,7 @@ def _inspect_plan_context(
         except ValueError:
             pass
 
-    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
+    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark", "execute_test", "execute_distributed"):
         project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     _, active_env = active_environment(project)

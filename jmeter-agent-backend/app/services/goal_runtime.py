@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -56,7 +56,7 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
         return None
     try:
         dt = datetime.fromisoformat(raw.strip())
-        return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+        return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
     except ValueError:
         return None
 
@@ -496,7 +496,7 @@ class GoalRuntime:
                 continue
             ts = exe.end_time or exe.start_time or datetime.min
             if isinstance(ts, datetime) and ts.tzinfo is not None:
-                ts = ts.replace(tzinfo=None)
+                ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
             candidates_by_id[exe.id] = ts
 
         factory = get_session_factory()
@@ -526,7 +526,7 @@ class GoalRuntime:
                     if isinstance(sdata, dict) and int(sdata.get("total_requests") or 0) > 0:
                         ts = row.end_time or row.start_time or row.created_at or datetime.min
                         if isinstance(ts, datetime) and ts.tzinfo is not None:
-                            ts = ts.replace(tzinfo=None)
+                            ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
                         prev = candidates_by_id.get(row.id)
                         if prev is None or ts > prev:
                             candidates_by_id[row.id] = ts
