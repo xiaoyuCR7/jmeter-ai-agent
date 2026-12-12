@@ -28,8 +28,9 @@ def dispose_contained_jmx(path: str | None) -> str | None:
     """Remove one plan file that stays inside TEST_PLANS_DIR.
 
     A symlink is unlinked as itself, never by its target. A regular file is removed only when its
-    resolved path is strictly inside the plans root. Returns the original path when that entry still
-    exists (outside the root, or removal failed) so the caller can say the record is gone and the file is not.
+    resolved path is strictly inside the plans root. When the file is left in place, the return value
+    is a path that still names it after a project-directory alias is removed: the resolved file for a
+    regular file outside the root, otherwise the original spelling.
     """
     if not path or not (os.path.islink(path) or os.path.isfile(path)):
         return None
@@ -51,7 +52,9 @@ def dispose_contained_jmx(path: str | None) -> str | None:
             except ValueError:
                 inside = False
             if not inside:
-                return path
+                # The stored spelling may go through a project-directory symlink. Report the file
+                # itself so removing that alias does not hide the path that was kept.
+                return real_jmx if os.path.lexists(real_jmx) else path
             os.remove(real_jmx)
     except OSError as error:
         logger.warning('Could not remove plan file %s: %s', path, error)

@@ -1097,7 +1097,15 @@ class JMXGenerator:
 
         project_dir = os.path.join(settings.TEST_PLANS_DIR, project_id)
         filepath = os.path.join(project_dir, filename)
-        if os.path.dirname(os.path.realpath(filepath)) != os.path.realpath(project_dir):
+        project_root = os.path.realpath(project_dir)
+        if exclusive:
+            # Resolve the parent only. A symlink leaf must raise FileExistsError from O_EXCL so the
+            # caller can try another id, not ValueError from following that leaf out of the project.
+            parent = os.path.dirname(os.path.abspath(filepath))
+            outside = os.path.realpath(parent) != project_root
+        else:
+            outside = os.path.dirname(os.path.realpath(filepath)) != project_root
+        if outside:
             raise ValueError('JMX filename must remain within its project')
         os.makedirs(project_dir, exist_ok=True)
 

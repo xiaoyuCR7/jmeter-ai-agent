@@ -224,6 +224,7 @@ import {
   Plus, Edit, CopyDocument, Delete, CircleCheckFilled
 } from '@element-plus/icons-vue'
 import { api } from '@/api'
+import { retainedFilePaths } from '@/utils/retainedPaths'
 import MonitoringPanel from '@/components/MonitoringPanel.vue'
 import { useI18n } from '@/composables/useI18n'
 
@@ -439,9 +440,17 @@ async function deleteProject() {
     } catch { return }
     if (disposed || id !== projectId.value) return
     try {
-      await api.deleteProject(id)
+      const response = await api.deleteProject(id)
       if (disposed || id !== projectId.value) return
-      ElMessage.success(t('testPlans.message.projectDeleted'))
+      const kept = retainedFilePaths(response.data)
+      if (kept.length) {
+        ElMessage.warning(localText(
+          `项目记录已删除，这些文件仍留在磁盘上：${kept.join('，')}`,
+          `The project record was deleted. These files were kept: ${kept.join(', ')}`,
+        ))
+      } else {
+        ElMessage.success(t('testPlans.message.projectDeleted'))
+      }
       emit('deleted')
     } catch (e: any) {
       if (disposed || id !== projectId.value) return

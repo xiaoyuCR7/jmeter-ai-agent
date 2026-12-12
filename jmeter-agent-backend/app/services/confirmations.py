@@ -296,21 +296,66 @@ def _header_value_is_credential(value) -> bool:
     return lowered.startswith('bearer ') or lowered.startswith('basic ')
 
 
+# `key` is a credential name on its own. It is not a substring match: `keyword` stays visible.
+_QUERY_EXACT_CREDENTIALS = frozenset({'key'})
+_PATH_TOKEN_CHARS = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+-')
+
+
+def _query_name_is_secret(name: str) -> bool:
+    stripped = str(name).strip().lower()
+    return stripped in _QUERY_EXACT_CREDENTIALS or _is_sensitive_key(stripped)
+
+
 def _preview_query(query: str) -> str:
-    """Keep selectors; replace values whose names match the storage secret list."""
-    from urllib.parse import parse_qsl, quote
+    """Keep selectors. A bare name and the same name with an empty value stay different.
+
+    ``parse_qsl`` collapses ``checkout`` and ``checkout=`` into one empty value, so this splits
+    on ``&`` and keeps the ``=`` only when the original piece had one.
+    """
+    from urllib.parse import quote, unquote_plus
     pieces = []
-    for key, val in parse_qsl(query, keep_blank_values=True):
-        if val not in (None, '') and _is_sensitive_key(str(key)):
-            shown = '<redacted>'
+    for part in query.split('&'):
+        if part == '':
+            pieces.append('')
+            continue
+        if '=' in part:
+            raw_key, raw_val = part.split('=', 1)
+            name = unquote_plus(raw_key)
+            value = unquote_plus(raw_val)
+            shown = '<redacted>' if value != '' and _query_name_is_secret(name) else quote(value, safe='')
+            pieces.append(f'{quote(name, safe="")}={shown}')
         else:
-            shown = quote(val, safe='')
-        pieces.append(f"{quote(str(key), safe='')}={shown}")
+            pieces.append(quote(unquote_plus(part), safe=''))
     return '&'.join(pieces)
 
 
-def _preview_url(url: str) -> str:
-    """scheme://host[:port]/path plus non-secret query. Userinfo and fragments stay hidden."""
+def _path_segment_is_credential(segment: str) -> bool:
+    """Long or mixed letter/digit tokens, such as a Slack webhook secret. Words like ``pager`` stay."""
+    if not segment or segment in {'.', '..'}:
+        return False
+    if any(char not in _PATH_TOKEN_CHARS for char in segment):
+        return False
+    if len(segment) >= 16:
+        return True
+    return len(segment) >= 8 and any(char.isalpha() for char in segment) and any(char.isdigit() for char in segment)
+
+
+def _preview_callback_path(path: str) -> str:
+    """Keep readable path segments. Replace a credential segment with a short hash so two secrets differ."""
+    from urllib.parse import unquote
+    shown = []
+    for segment in path.split('/'):
+        decoded = unquote(segment)
+        if segment and _path_segment_is_credential(decoded):
+            digest = hashlib.sha256(decoded.encode('utf-8')).hexdigest()[:8]
+            shown.append(f'<redacted:{digest}>')
+        else:
+            shown.append(segment)
+    return '/'.join(shown)
+
+
+def _preview_http_url(url: str, *, callback: bool) -> str:
+    """scheme://host[:port] plus a path and non-secret query. Userinfo and fragments stay hidden."""
     from urllib.parse import urlsplit
     try:
         parts = urlsplit((url or '').strip())
@@ -324,10 +369,19 @@ def _preview_url(url: str) -> str:
     except ValueError:
         return '<redacted>'
     netloc = f'{host}:{port}' if port is not None else host
-    preview = f'{parts.scheme}://{netloc}{parts.path}'
+    path = _preview_callback_path(parts.path) if callback else parts.path
+    preview = f'{parts.scheme}://{netloc}{path}'
     if parts.query:
         preview = f'{preview}?{_preview_query(parts.query)}'
     return preview
+
+
+def _preview_url(url: str) -> str:
+    return _preview_http_url(url, callback=False)
+
+
+def _preview_callback_url(url: str) -> str:
+    return _preview_http_url(url, callback=True)
 
 
 def _redact_for_preview(value):
@@ -335,7 +389,8 @@ def _redact_for_preview(value):
 
     Persisted tickets keep ``_redact_arguments_for_storage`` (callback origin only, every header
     value, no query). The dialog still has to tell two requests apart, so non-secret selectors stay:
-    URL paths and query keys, callback paths, and header values that are not credentials.
+    URL paths and query keys, readable callback paths, and header values that are not credentials.
+    A callback path segment that looks like a token is replaced by a short hash of that segment.
     """
     if isinstance(value, dict):
         return _redact_dict_for_preview(value)
@@ -349,7 +404,9 @@ def _redact_dict_for_preview(mapping: dict) -> dict:
     for key, val in mapping.items():
         key_str = str(key)
         low = key_str.lower()
-        if low in ('callback_url', 'target_url', 'base_url', 'url') and isinstance(val, str) and val.strip():
+        if low == 'callback_url' and isinstance(val, str) and val.strip():
+            sanitized[key] = _preview_callback_url(val)
+        elif low in ('target_url', 'base_url', 'url') and isinstance(val, str) and val.strip():
             sanitized[key] = _preview_url(val)
         elif _is_sensitive_key(key_str):
             sanitized[key] = '<redacted>' if val not in (None, '') else val

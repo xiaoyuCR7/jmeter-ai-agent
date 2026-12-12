@@ -10,7 +10,10 @@ from app.api import plan_routes, project_routes, system_routes
 from app.core.config import MAX_REPORTS_RETENTION_DAYS, Settings, settings
 from app.models.schemas import GenerateTestPlanRequest, ProjectInfo, TestPlanInfo
 from app.services import report_retention
-from app.services.confirmations import ConfirmationManager, _redact_arguments_for_storage
+from app.services.confirmations import (
+    ConfirmationManager, _preview_callback_url, _preview_url, _redact_arguments_for_storage,
+)
+from app.services.goal_runtime import GoalRuntime
 from app.services.jmeter.jmx_generator import JMXGenerator
 from app.services.storage import store
 
@@ -98,6 +101,37 @@ async def test_confirmation_pending_preview_keeps_nonsecret_selectors():
     assert await task == "denied"
 
 
+def test_preview_redacts_exact_key_and_callback_path_tokens_without_collapsing_selectors():
+    shown = _preview_url(
+        "https://api.example.com/v1/chat?operation=checkout&key=secret&keyword=route&checkout&empty="
+    )
+    assert "operation=checkout" in shown
+    assert "key=<redacted>" in shown
+    assert "secret" not in shown
+    assert "keyword=route" in shown
+    assert shown == (
+        "https://api.example.com/v1/chat?operation=checkout&key=<redacted>&keyword=route&checkout&empty="
+    )
+    bare = _preview_url("https://api.example.com/v1?checkout")
+    empty = _preview_url("https://api.example.com/v1?checkout=")
+    assert bare.endswith("?checkout")
+    assert not bare.endswith("?checkout=")
+    assert empty.endswith("?checkout=")
+
+    secret_a = "https://hooks.example.com/notify/Abcd1234ef/abcdefghijklmnopqrstuvwx"
+    secret_b = "https://hooks.example.com/notify/Abcd1234ef/abcdefghijklmnopqrstuvwy"
+    preview_a = _preview_callback_url(secret_a)
+    preview_b = _preview_callback_url(secret_b)
+    assert "abcdefghijklmnopqrstuvwx" not in preview_a
+    assert "Abcd1234ef" not in preview_a
+    assert preview_a.startswith("https://hooks.example.com/notify/")
+    assert "<redacted:" in preview_a
+    assert preview_a != preview_b
+    readable = _preview_callback_url("https://hooks.example.com/alerts/pager?channel=ops")
+    assert "/alerts/pager" in readable
+    assert "channel=ops" in readable
+
+
 @pytest.mark.asyncio
 async def test_report_retention_prune_rejects_bool_and_overflow_days():
     with pytest.raises(ValueError):
@@ -183,6 +217,13 @@ def test_project_routes_uses_drop_lock_if_idle():
 def _use_plans_dir(monkeypatch, plans: str) -> None:
     monkeypatch.setattr(settings, "TEST_PLANS_DIR_DEFAULT", plans)
     monkeypatch.setattr("app.core.config.load_paths_config", lambda: {})
+
+
+def _symlink(link, target, *, directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available here: {exc}")
 
 
 class _FixedUUID:
@@ -299,7 +340,7 @@ async def test_delete_project_unlinks_symlink_and_keeps_target(tmp_path, monkeyp
     (target / "keep.txt").write_text("stay", encoding="utf-8")
     project_id = "aliasproj"
     link = plans / project_id
-    link.symlink_to(target, target_is_directory=True)
+    _symlink(link, target, directory=True)
     _use_plans_dir(monkeypatch, str(plans))
     monkeypatch.setitem(store.projects, project_id, ProjectInfo(id=project_id, name="Alias"))
     forgot = []
@@ -325,7 +366,7 @@ async def test_delete_project_continues_cleanup_when_plan_unlink_fails(tmp_path,
     project_id = "dangling1"
     (plans / project_id).mkdir(parents=True)
     link = plans / "gone.jmx"
-    link.symlink_to(plans / "missing.jmx")
+    _symlink(link, plans / "missing.jmx")
     _use_plans_dir(monkeypatch, str(plans))
     monkeypatch.setitem(store.projects, project_id, ProjectInfo(id=project_id, name="Dangling"))
     plan = _make_plan("plan-dangling", str(link)).model_copy(update={"project_id": project_id})
@@ -408,3 +449,76 @@ async def test_keep_pruned_skips_over_cap_without_calling_prune(monkeypatch):
         assert calls == []
     finally:
         report_retention._retention_over_cap_logged = False
+
+
+@pytest.mark.asyncio
+async def test_delete_project_reports_file_kept_behind_a_removed_alias(tmp_path, monkeypatch):
+    plans = tmp_path / "plans"
+    plans.mkdir()
+    outside = tmp_path / "legacy"
+    outside.mkdir()
+    kept = outside / "kept.jmx"
+    kept.write_text("OLD", encoding="utf-8")
+    project_id = "aliaskeep"
+    link = plans / project_id
+    _symlink(link, outside, directory=True)
+    _use_plans_dir(monkeypatch, str(plans))
+    monkeypatch.setitem(store.projects, project_id, ProjectInfo(id=project_id, name="Alias"))
+    plan = _make_plan("plan-kept", str(link / "kept.jmx")).model_copy(update={"project_id": project_id})
+    monkeypatch.setitem(store.test_plans, plan.id, plan)
+
+    async def forget(pid, executions):
+        return None
+
+    async def delete_db(pid):
+        return None
+
+    monkeypatch.setattr(project_routes, "_forget_project", forget)
+    monkeypatch.setattr(project_routes.db_store, "delete_project", delete_db)
+    res = await project_routes.delete_project(project_id)
+    assert kept.read_text(encoding="utf-8") == "OLD"
+    assert not link.exists()
+    assert os.path.realpath(kept) in res["retained_paths"]
+
+
+def test_exclusive_save_rejects_symlink_leaf_without_following_it(tmp_path, monkeypatch):
+    plans = tmp_path / "plans"
+    project_dir = plans / "default"
+    project_dir.mkdir(parents=True)
+    outside = tmp_path / "outside.jmx"
+    outside.write_text("OLD", encoding="utf-8")
+    link = project_dir / "abcd1234.jmx"
+    _symlink(link, outside)
+    _use_plans_dir(monkeypatch, str(plans))
+    generator = JMXGenerator()
+    with pytest.raises(FileExistsError):
+        generator.save_jmx("<jmeterTestPlan/>", project_id="default", plan_id="abcd1234", exclusive=True)
+    assert outside.read_text(encoding="utf-8") == "OLD"
+    with pytest.raises(ValueError, match="within its project"):
+        generator.save_jmx("<jmeterTestPlan/>", project_id="default", plan_id="abcd1234", exclusive=False)
+
+
+@pytest.mark.asyncio
+async def test_deleted_goal_status_does_not_wait_on_a_held_lock():
+    runtime = GoalRuntime()
+    goal_id = "gonegoal1"
+    lock = runtime._lock_for(goal_id)
+    await lock.acquire()
+
+    async def missing(_goal_id):
+        return False
+
+    runtime._goal_exists = missing
+    try:
+        with pytest.raises(LookupError):
+            await asyncio.wait_for(runtime.update_status(goal_id, "pause"), timeout=0.2)
+        with pytest.raises(LookupError):
+            await asyncio.wait_for(runtime.run_goal_once(goal_id), timeout=0.2)
+        assert goal_id in runtime._locks
+        assert lock.locked()
+    finally:
+        if lock.locked():
+            lock.release()
+    with pytest.raises(LookupError):
+        await runtime.update_status(goal_id, "pause")
+    assert goal_id not in runtime._locks
