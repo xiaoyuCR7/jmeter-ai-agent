@@ -9,6 +9,7 @@
   // Incremented on lock so in-flight responses from a locked session are discarded.
   let sessionGen = 0;
   let refreshGen = 0;
+  let detailGen = 0;
 
   const els = {
     projectFilter: document.getElementById("projectFilterSelect"),
@@ -196,14 +197,15 @@
 
   async function loadExecutionDetail(executionId) {
     const gen = sessionGen;
+    const dGen = ++detailGen;
     try {
       setBanner("Loading evidence for " + executionId + "...", "info");
       const data = await apiGet("/api/v1/console/executions/" + encodeURIComponent(executionId));
-      if (gen !== sessionGen) return;
+      if (gen !== sessionGen || dGen !== detailGen) return;
       renderDetail(data);
       setBanner("Loaded read-only evidence for " + executionId, "ok");
     } catch (err) {
-      if (gen !== sessionGen) return;
+      if (gen !== sessionGen || dGen !== detailGen) return;
       setBanner("Failed to load execution detail: " + err.message, "error");
     }
   }
@@ -409,10 +411,14 @@
   function clearAndLock() {
     sessionGen += 1;
     refreshGen += 1;
+    detailGen += 1;
     mcpToken = "";
     selectedProjectId = "";
     knownProjectIds = new Set();
     pendingDecision = null;
+    if (els.dialog && els.dialog.open) {
+      els.dialog.close();
+    }
     els.tokenInput.value = "";
     els.approvalTokenInput.value = "";
     if (els.projectFilter) {
