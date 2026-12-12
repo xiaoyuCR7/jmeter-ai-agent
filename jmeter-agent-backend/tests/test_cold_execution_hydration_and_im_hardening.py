@@ -187,6 +187,7 @@ async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_
     from fastapi import HTTPException
     from app.api import memory_routes
     from app.models.schemas import TestExecutionInfo, TestExecutionStatus
+    from app.services.storage import ExecutionCache
 
     headline = TestExecutionInfo(
         id="exec-cold-del",
@@ -196,22 +197,24 @@ async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_
         status=TestExecutionStatus.COMPLETED,
         detail_loaded=False,
     )
-    state = {"live": headline}
 
-    def fake_get(eid):
-        return state["live"] if eid == "exec-cold-del" else None
+    def forbid_sync_loader(_eid):
+        raise AssertionError("memory_routes._execution must not invoke blocking ExecutionCache sync loader")
+
+    cache = ExecutionCache(loader=forbid_sync_loader, hot_limit=8)
+    cache.add_headline("exec-cold-del", headline)
 
     async def fake_full(_eid):
-        state["live"] = None
+        cache.pop("exec-cold-del", None)
         return None
 
-    monkeypatch.setattr(memory_routes.store, "get_execution", fake_get)
+    monkeypatch.setattr(memory_routes.store, "_executions", cache)
     monkeypatch.setattr(memory_routes.store, "get_execution_full", fake_full)
     with pytest.raises(HTTPException) as exc:
         await memory_routes._execution("exec-cold-del")
     assert exc.value.status_code == 404
 
-    state["live"] = headline
+    cache.add_headline("exec-cold-del", headline)
 
     async def failing_full(_eid):
         raise ValueError("corrupt detail")
@@ -219,3 +222,50 @@ async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_
     monkeypatch.setattr(memory_routes.store, "get_execution_full", failing_full)
     degraded = await memory_routes._execution("exec-cold-del", allow_degraded=True)
     assert degraded.id == "exec-cold-del"
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_skips_record_hypotheses_when_execution_id_reused(monkeypatch):
+    from datetime import datetime, timedelta
+    from app.models.schemas import ReportAnalysis
+    from app.services.ai.memory import fact_ledger
+
+    old_start = datetime(2026, 1, 1, 10, 0, 0)
+    old_exec = TestExecutionInfo(
+        id="exec-reused",
+        project_id="proj-old",
+        test_plan_id="plan-old",
+        jmx_path="/tmp/old.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        start_time=old_start,
+        report_status="running",
+    )
+    replacement_exec = TestExecutionInfo(
+        id="exec-reused",
+        project_id="proj-new",
+        test_plan_id="plan-new",
+        jmx_path="/tmp/new.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        start_time=old_start + timedelta(minutes=5),
+        report_status="completed",
+    )
+
+    async def fake_write_analysis(execution, _ai_model, _lang):
+        execution.ai_analysis = ReportAnalysis(analysis_status="completed", overall_assessment="ok")
+        return True
+
+    recorded = []
+
+    async def fake_record_hypotheses(execution, fact):
+        recorded.append((execution.id, fact))
+
+    async def fake_fact_load(_eid):
+        return SimpleNamespace(project_id="proj-old", module="plan-old")
+
+    monkeypatch.setattr(post_run, "_write_analysis", fake_write_analysis)
+    monkeypatch.setattr(post_run, "record_hypotheses", fake_record_hypotheses)
+    monkeypatch.setattr(fact_ledger, "load", fake_fact_load)
+    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: replacement_exec if eid == "exec-reused" else None)
+
+    await post_run._reanalyze(old_exec, ai_model=None)
+    assert recorded == []

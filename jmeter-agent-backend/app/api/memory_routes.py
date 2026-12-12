@@ -42,8 +42,21 @@ def hypothesis_view(hyp) -> dict:
             'notes': hyp.verification_notes, 'created_at': hyp.created_at, 'updated_at': hyp.updated_at}
 
 
+def _peek_cached_execution(execution_id: str):
+    if 'get_execution' in getattr(store, '__dict__', {}):
+        return store.get_execution(execution_id)
+    if hasattr(store, 'peek_execution'):
+        return store.peek_execution(execution_id)
+    cache = getattr(store, 'executions', None)
+    if cache is not None:
+        if hasattr(cache, 'peek_cached'):
+            return cache.peek_cached(execution_id)
+        return cache.get(execution_id)
+    return None
+
+
 async def _execution(execution_id: str, *, allow_degraded: bool = False):
-    execution = store.get_execution(execution_id)
+    execution = _peek_cached_execution(execution_id)
     if execution is None or not getattr(execution, 'detail_loaded', True):
         try:
             hydrated = await store.get_execution_full(execution_id)
@@ -54,11 +67,11 @@ async def _execution(execution_id: str, *, allow_degraded: bool = False):
         if hydrated is not None:
             execution = hydrated
         elif not allow_degraded:
-            # Re-verify cache: if deletion removed the execution during hydration, fail with 404.
-            live = store.get_execution(execution_id)
+            # Cache-only recheck avoids blocking the event loop with sync DB hydration.
+            live = _peek_cached_execution(execution_id)
             execution = live if (live is not None and getattr(live, 'detail_loaded', True)) else None
         else:
-            execution = store.get_execution(execution_id)
+            execution = _peek_cached_execution(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     return execution

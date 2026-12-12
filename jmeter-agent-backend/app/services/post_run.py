@@ -429,10 +429,6 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             execution.report_error = tr('未配置可用 AI 模型凭据，已跳过分析', 'No usable AI model credentials configured; analysis skipped')
         else:
             execution.report_status = 'completed'
-            from app.services.ai.memory import fact_ledger
-            fact = await fact_ledger.load(execution.id)
-            if fact:
-                await record_hypotheses(execution, fact)
         current = store.get_execution(execution.id)
         same_execution = (
             current is not None
@@ -447,6 +443,11 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             persisted = True
             if produced is not False and execution.ai_analysis is not None:
                 save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+            if produced is not False:
+                from app.services.ai.memory import fact_ledger
+                fact = await fact_ledger.load(execution.id)
+                if fact and fact.project_id == execution.project_id and fact.module == execution.test_plan_id:
+                    await record_hypotheses(execution, fact)
         elif current is not None:
             # Execution ID was reused by a replacement run after deletion; do not overwrite its report dir or DB row.
             persisted = True
