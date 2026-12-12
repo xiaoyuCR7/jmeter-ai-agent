@@ -205,11 +205,13 @@ def _enabled(event: str) -> bool:
 
 def _key_metrics(summary: dict) -> dict:
     percentiles = summary.get('percentiles') if isinstance(summary.get('percentiles'), dict) else {}
+    p95 = summary.get('p95_response_time')
+    p99 = summary.get('p99_response_time')
     metrics = {
         'total_requests': summary.get('total_requests'),
         'avg_response_time': summary.get('avg_response_time'),
-        'p95_response_time': summary.get('p95_response_time') or percentiles.get('p95'),
-        'p99_response_time': summary.get('p99_response_time') or percentiles.get('p99'),
+        'p95_response_time': p95 if p95 is not None else percentiles.get('p95'),
+        'p99_response_time': p99 if p99 is not None else percentiles.get('p99'),
         'error_rate': summary.get('error_rate'),
         'throughput': summary.get('throughput'),
     }
