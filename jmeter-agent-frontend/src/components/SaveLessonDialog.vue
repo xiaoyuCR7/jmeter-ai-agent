@@ -78,8 +78,9 @@ async function save() {
   saving.value = true
   try {
     const lesson = (await api.saveLesson(targetExecutionId, { ...form, title: form.title.trim(), content: form.content.trim() })).data
-    if (disposed || seq !== dialogSeq || props.executionId !== targetExecutionId) return
+    if (disposed || props.executionId !== targetExecutionId) return
     emit('saved', lesson)
+    if (seq !== dialogSeq) return
     visible.value = false
     ElMessage.success(L('已保存，之后的报告会用到它', 'Saved; later reports will use it'))
   } catch (e: any) {
