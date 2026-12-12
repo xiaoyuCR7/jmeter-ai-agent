@@ -456,7 +456,7 @@ def _without_threads(content: str) -> str:
     return ET.tostring(root, encoding='unicode')
 
 
-def load_check(content: str) -> dict:
+def load_check(content: str, *, allow_risky: bool = False) -> dict:
     """Have JMeter load the plan with no threads, so nothing is sent anywhere.
 
     ``checked`` is False where JMeter is not installed locally, as in container mode:
@@ -471,13 +471,14 @@ def load_check(content: str) -> dict:
         zeroed = _without_threads(content)
     except ET.ParseError as error:
         return {'checked': True, 'ok': False, 'error': str(error)[:300]}
-    from app.services.jmeter import script_risk
-    if script_risk.scan(zeroed.encode('utf-8')):
-        return {
-            'checked': False,
-            'ok': None,
-            'error': 'Skipped local JMeter load check: plan contains risky scripts, functions, or file references',
-        }
+    if not allow_risky:
+        from app.services.jmeter import script_risk
+        if script_risk.scan(zeroed.encode('utf-8')):
+            return {
+                'checked': False,
+                'ok': None,
+                'error': 'Skipped local JMeter load check: plan contains risky scripts, functions, or file references',
+            }
     with tempfile.TemporaryDirectory(prefix='jmx-check-') as folder:
         plan, log = os.path.join(folder, 'plan.jmx'), os.path.join(folder, 'jmeter.log')
         with open(plan, 'w', encoding='utf-8') as stream:
