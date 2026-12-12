@@ -333,8 +333,13 @@ async def parse_test_plan(plan_id: str):
     plan = store.test_plans[plan_id]
     if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
+    def _read_and_parse_jmx(path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return parse_jmx(content)
+
     try:
-        return await asyncio.to_thread(parse_jmx, plan.jmx_path)
+        return await asyncio.to_thread(_read_and_parse_jmx, plan.jmx_path)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail="JMX file not found") from e
     except (ET.ParseError, ValueError) as e:

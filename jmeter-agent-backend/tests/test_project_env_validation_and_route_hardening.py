@@ -185,3 +185,63 @@ def test_delete_test_plan_tolerates_oserror_after_db_delete(tmp_path, monkeypatc
         assert res == {"success": True}
     finally:
         store.test_plans.pop(plan_id, None)
+
+
+@pytest.mark.asyncio
+async def test_parse_test_plan_returns_404_when_file_removed_before_worker_read(tmp_path, monkeypatch):
+    from datetime import datetime
+    from fastapi import HTTPException
+    from app.api import plan_routes
+    from app.models.schemas import TestConfig, TestPlanInfo, TestType
+
+    jmx = tmp_path / 'disappearing.jmx'
+    jmx.write_text('<jmeterTestPlan><hashTree/></jmeterTestPlan>', encoding='utf-8')
+    plan = TestPlanInfo(
+        id='plan-vanish',
+        project_id='proj-1',
+        name='Vanishing Plan',
+        jmx_path=str(jmx),
+        created_at=datetime.now(),
+        test_config=TestConfig(test_type=TestType.BASELINE),
+        endpoints_count=1,
+    )
+    monkeypatch.setattr(plan_routes.store, '_test_plans', {'plan-vanish': plan})
+
+    orig_to_thread = plan_routes.asyncio.to_thread
+
+    async def remove_then_run(fn, *args, **kwargs):
+        jmx.unlink()
+        return await orig_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(plan_routes.asyncio, 'to_thread', remove_then_run)
+
+    with pytest.raises(HTTPException) as exc:
+        await plan_routes.parse_test_plan('plan-vanish')
+    assert exc.value.status_code == 404
+
+
+def test_storage_plan_value_normalizes_legacy_nonfinite_stability_hours():
+    from datetime import datetime
+    from app.services.storage import SharedStore
+
+    plan = SharedStore._plan_value({
+        'id': 'plan-legacy-inf',
+        'project_id': 'proj-1',
+        'name': 'Legacy Baseline',
+        'jmx_path': '/tmp/legacy.jmx',
+        'created_at': datetime.now(),
+        'test_config': {'test_type': 'baseline', 'stability_hours': float('inf')},
+        'endpoints_count': 1,
+    })
+    assert plan.test_config.stability_hours is None
+
+    plan_str = SharedStore._plan_value({
+        'id': 'plan-legacy-nan',
+        'project_id': 'proj-1',
+        'name': 'Legacy NaN',
+        'jmx_path': '/tmp/legacy2.jmx',
+        'created_at': datetime.now(),
+        'test_config': {'test_type': 'baseline', 'stability_hours': 'Infinity'},
+        'endpoints_count': 1,
+    })
+    assert plan_str.test_config.stability_hours is None
