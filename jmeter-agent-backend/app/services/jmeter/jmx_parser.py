@@ -2,6 +2,7 @@
 import copy
 import os
 import xml.etree.ElementTree as ET
+import math
 import uuid
 from typing import Any, Dict, List
 
@@ -216,7 +217,10 @@ def _parse_property(elem: ET.Element) -> tuple:
         if text is None:
             text = elem.text or "0"
         try:
-            return name, float(text)
+            value = float(text)
+            if math.isfinite(value):
+                return name, value
+            return name, text
         except ValueError:
             return name, text
 

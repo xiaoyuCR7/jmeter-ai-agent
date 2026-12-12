@@ -105,17 +105,21 @@ def normalize_scenario(endpoints: List[APIEndpoint]) -> List[APIEndpoint]:
     each time. A value nothing reads only costs the extractor.
     """
     used = json.dumps([ep.model_dump(exclude={"extractions"}) for ep in endpoints], ensure_ascii=False)
-    names, seen = {}, {}
+    resolved_names: list[str] = []
+    first_name_map: dict[str, str] = {}
+    seen: dict[str, int] = {}
     for endpoint in endpoints:
         label = static_label(f"{endpoint.method.upper()} {endpoint.path.split('?')[0]}")
         seen[label] = seen.get(label, 0) + 1
-        names[endpoint.name] = label if seen[label] == 1 else f"{label} #{seen[label]}"
+        resolved = label if seen[label] == 1 else f"{label} #{seen[label]}"
+        resolved_names.append(resolved)
+        first_name_map.setdefault(endpoint.name, resolved)
     return [endpoint.model_copy(update={
-        "name": names[endpoint.name],
-        "depends_on": [names.get(name, name) for name in endpoint.depends_on or []],
+        "name": resolved,
+        "depends_on": [first_name_map.get(name, name) for name in endpoint.depends_on or []],
         "extractions": [rule for rule in endpoint.extractions or [] if "${" + rule.ref_name + "}" in used
                         or f'"variable_name": "{rule.ref_name}"' in used],
-    }) for endpoint in endpoints]
+    }) for endpoint, resolved in zip(endpoints, resolved_names)]
 
 
 def _parse_scenario(response: str) -> Scenario:
