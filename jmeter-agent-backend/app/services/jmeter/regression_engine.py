@@ -100,7 +100,15 @@ class RegressionEngine:
             regression_threshold_pct: Percentage change to flag as regression.
                 e.g. 20 means a 20%+ increase in response time is a regression.
         """
-        self.regression_threshold_pct = regression_threshold_pct
+        if isinstance(regression_threshold_pct, bool):
+            raise ValueError("regression_threshold_pct must be a finite non-negative number")
+        try:
+            threshold = float(regression_threshold_pct)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("regression_threshold_pct must be a finite non-negative number") from exc
+        if not math.isfinite(threshold) or threshold < 0:
+            raise ValueError("regression_threshold_pct must be a finite non-negative number")
+        self.regression_threshold_pct = threshold
 
     def compare(
         self,
