@@ -198,3 +198,29 @@ async def test_get_execution_evidence_falls_back_to_cached_headline_on_db_error(
 
     res = await evidence_tools.get_execution_evidence("exec-cached")
     assert res["summary_for_analysis"] == "cached-summary"
+
+
+@pytest.mark.asyncio
+async def test_get_execution_full_does_not_republish_evicted_execution_after_deletion(monkeypatch):
+    from app.services import db_store as db_store_mod
+    from app.services import storage
+
+    cache = storage.ExecutionCache(loader=lambda eid: None, hot_limit=4)
+    cache.add_headline("exec-del", SimpleNamespace(id="exec-del", detail_loaded=False))
+    monkeypatch.setattr(storage.store, "_executions", cache)
+
+    async def fake_db_get(eid: str):
+        # Simulate concurrent project deletion evicting the run while DB read is in flight.
+        cache.pop(eid, None)
+        return {"id": eid, "project_id": "proj-1", "test_plan_id": "plan-1", "status": "completed"}
+
+    monkeypatch.setattr(db_store_mod.db_store, "get_execution", fake_db_get)
+    monkeypatch.setattr(
+        storage.SharedStore,
+        "_execution_value",
+        staticmethod(lambda row: SimpleNamespace(id=row["id"], status="completed", detail_loaded=True)),
+    )
+
+    loaded = await storage.store.get_execution_full("exec-del")
+    assert loaded is not None and loaded.id == "exec-del"
+    assert "exec-del" not in cache
