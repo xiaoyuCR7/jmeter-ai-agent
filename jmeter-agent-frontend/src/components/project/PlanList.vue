@@ -64,6 +64,7 @@ import TrialRunDialog from '@/components/TrialRunDialog.vue'
 import CapacitySearchDialog from '@/components/CapacitySearchDialog.vue'
 import { useI18n } from '@/composables/useI18n'
 import { formatTime, testTypeText } from '@/utils/format'
+import { retainedFilePaths } from '@/utils/retainedPaths'
 
 const props = defineProps<{ projectId: string }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -160,9 +161,17 @@ async function remove(plan: any) {
   if (disposed || id !== props.projectId || removing) return
   removing = true
   try {
-    await api.deleteTestPlan(plan.id)
+    const response = await api.deleteTestPlan(plan.id)
     if (disposed || id !== props.projectId) return
-    ElMessage.success(L('已删除', 'Deleted'))
+    const kept = retainedFilePaths(response.data)
+    if (kept.length) {
+      ElMessage.warning(L(
+        `记录已删除，这些文件仍留在磁盘上：${kept.join('，')}`,
+        `The record was deleted. These files were kept: ${kept.join(', ')}`,
+      ))
+    } else {
+      ElMessage.success(L('已删除', 'Deleted'))
+    }
     await load()
     if (disposed || id !== props.projectId) return
     emit('changed')
