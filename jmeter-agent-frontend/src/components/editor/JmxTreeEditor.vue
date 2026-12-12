@@ -2,10 +2,10 @@
   <div class="editor-page">
     <div class="editor-toolbar">
       <div class="toolbar-center">
-        <el-button type="primary" @click="handleSave" :loading="saving">
+        <el-button type="primary" @click="handleSave" :loading="saving" :disabled="loadingPlan">
           <el-icon><DocumentChecked /></el-icon> {{ t('jmxEditor.save') }}
         </el-button>
-        <el-button type="primary" @click="handleRun" :loading="running">
+        <el-button type="primary" @click="handleRun" :loading="running" :disabled="loadingPlan">
           <el-icon><VideoPlay /></el-icon> {{ t('jmxEditor.run') }}
         </el-button>
         <el-button @click="handleAddChild" :disabled="!canAddChild">
@@ -23,13 +23,13 @@
         <el-button @click="functionHelperVisible = true">
           <span class="fx-label">fx</span> {{ t('jmxEditor.functionHelper') }}
         </el-button>
-        <el-button @click="handleViewSource">
+        <el-button @click="handleViewSource" :disabled="loadingPlan">
           <el-icon><Document /></el-icon> {{ t('jmxEditor.viewJmx') }}
         </el-button>
       </div>
     </div>
 
-    <div class="editor-body">
+    <div class="editor-body" v-loading="loadingPlan">
       <div class="tree-panel">
         <div class="panel-header">{{ t('jmxEditor.componentTree') }}</div>
         <el-tree
@@ -211,6 +211,7 @@ const selectedNode = ref<any>(null)
 const treeRef = ref<any>(null)
 const saving = ref(false)
 const running = ref(false)
+const loadingPlan = ref(false)
 
 const addDialogVisible = ref(false)
 const selectedAddComponent = ref('')
@@ -467,7 +468,7 @@ async function handleSave() {
     ElMessage.success(t('jmxEditor.saveSuccess'))
     return true
   } catch (e: any) {
-    if (!disposed && seq === saveSeq && props.planId === targetPlanId) {
+    if (!disposed && props.planId === targetPlanId) {
       ElMessage.error(t('jmxEditor.saveFailed', { msg: e.response?.data?.detail || e.message }))
     }
     return false
@@ -531,6 +532,8 @@ async function loadPlan(targetPlanId: string) {
   running.value = false
   addDialogVisible.value = false
   sourceDialogVisible.value = false
+  loadingPlan.value = true
+  treeData.value = []
   loadedPlanId.value = null
   selectedNode.value = null
   try {
@@ -566,6 +569,8 @@ async function loadPlan(targetPlanId: string) {
     if (!disposed && seq === loadSeq) {
       ElMessage.error(t('jmxEditor.loadError', { msg: e.response?.data?.detail || e.message }))
     }
+  } finally {
+    if (!disposed && seq === loadSeq) loadingPlan.value = false
   }
 }
 
