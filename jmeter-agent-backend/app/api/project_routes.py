@@ -1,6 +1,7 @@
 """Projects and their environments."""
 import logging
 import os
+import stat
 import shutil
 import uuid
 import asyncio
@@ -174,7 +175,16 @@ async def delete_project(project_id: str):
                     os.remove(real_jmx)
     is_junction = getattr(os.path, "isjunction", None)
     project_is_link = os.path.islink(project_dir)
-    project_is_junction = callable(is_junction) and is_junction(project_dir)
+    if callable(is_junction):
+        project_is_junction = is_junction(project_dir)
+    else:
+        try:
+            st = os.lstat(project_dir)
+            reparse_tag = getattr(st, "st_reparse_tag", 0)
+            mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            project_is_junction = bool(reparse_tag == mount_point_tag)
+        except OSError:
+            project_is_junction = False
     if project_is_link or project_is_junction:
         link_parent = os.path.realpath(os.path.dirname(os.path.abspath(project_dir)))
         try:
@@ -182,10 +192,13 @@ async def delete_project(project_id: str):
         except ValueError:
             parent_inside = False
         if parent_inside:
-            if project_is_link:
-                os.unlink(project_dir)
-            else:
-                os.rmdir(project_dir)
+            try:
+                if project_is_link:
+                    os.unlink(project_dir)
+                else:
+                    os.rmdir(project_dir)
+            except OSError:
+                pass
     elif os.path.exists(project_dir):
         real_proj = os.path.realpath(project_dir)
         try:
