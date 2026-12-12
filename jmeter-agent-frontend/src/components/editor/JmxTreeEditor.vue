@@ -543,6 +543,12 @@ async function loadPlan(targetPlanId: string) {
       componentsLoaded = true
     }
 
+    const pendingSave = planSaveChains.get(targetPlanId)
+    if (pendingSave) {
+      await pendingSave
+      if (disposed || seq !== loadSeq) return
+    }
+
     const parseRes = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== loadSeq) return
     selectedNode.value = null

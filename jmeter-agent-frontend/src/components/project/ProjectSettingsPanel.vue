@@ -216,6 +216,12 @@
   </div>
 </template>
 
+<script lang="ts">
+const projectInfoSaves = new Map<string, Promise<void>>()
+// Auto-saves and edit dialog updates send environment records, so serialize per project+env.
+const envSaves = new Map<string, Promise<void>>()
+</script>
+
 <script setup lang="ts">
 import { ref, reactive, watch, computed, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
@@ -416,12 +422,20 @@ async function saveProjectInfo() {
   if (savingInfo.value) return
   const id = projectId.value
   const seq = ++saveInfoSeq
+  const payload = {
+    name: projectForm.name,
+    description: projectForm.description || null,
+  }
   savingInfo.value = true
+  const prev = projectInfoSaves.get(id) || Promise.resolve()
+  const run = prev.then(() => api.updateProject(id, payload))
+  const settled = run.then(() => {}, () => {})
+  projectInfoSaves.set(id, settled)
+  settled.finally(() => {
+    if (projectInfoSaves.get(id) === settled) projectInfoSaves.delete(id)
+  })
   try {
-    await api.updateProject(id, {
-      name: projectForm.name,
-      description: projectForm.description || null,
-    })
+    await run
     if (!disposed) emit('updated')
     if (disposed || seq !== saveInfoSeq || id !== projectId.value) return
     ElMessage.success(t('projectSettings.message.saveSuccess'))
@@ -488,11 +502,21 @@ async function submitEnvDialog() {
   savingEnv.value = true
   try {
     if (editingEnvId.value) {
-      await api.updateEnvironment(id, editingEnvId.value, {
+      const targetEnvId = editingEnvId.value
+      const envKey = `${id}:${targetEnvId}`
+      const payload = {
         name: envDialogForm.name,
         base_url: envDialogForm.base_url,
         kind: envDialogForm.kind,
+      }
+      const prev = envSaves.get(envKey) || Promise.resolve()
+      const run = prev.then(() => api.updateEnvironment(id, targetEnvId, payload))
+      const settled = run.then(() => {}, () => {})
+      envSaves.set(envKey, settled)
+      settled.finally(() => {
+        if (envSaves.get(envKey) === settled) envSaves.delete(envKey)
       })
+      await run
       if (disposed || id !== projectId.value) return
       if (seq === saveEnvSeq) {
         ElMessage.success(t('projectSettings.message.envUpdated'))
@@ -521,8 +545,6 @@ async function submitEnvDialog() {
   }
 }
 
-// Auto-saves send the whole record, so they must reach the server in edit order.
-const envSaves = new Map<string, Promise<void>>()
 
 function updateEnv(env: EnvData) {
   const id = projectId.value
@@ -537,7 +559,8 @@ function updateEnv(env: EnvData) {
     clear_max_threads: !env.max_threads,
     prometheus_url: env.prometheus_url || null,
   }
-  const save = (envSaves.get(env.id) || Promise.resolve()).then(async () => {
+  const envKey = `${id}:${env.id}`
+  const save = (envSaves.get(envKey) || Promise.resolve()).then(async () => {
     try {
       await api.updateEnvironment(id, env.id, payload)
     } catch (e: any) {
@@ -545,10 +568,10 @@ function updateEnv(env: EnvData) {
         ElMessage.error(t('projectSettings.message.saveFailed') + ': ' + (e.response?.data?.detail || e.message))
       }
     } finally {
-      if (envSaves.get(env.id) === save) envSaves.delete(env.id)
+      if (envSaves.get(envKey) === save) envSaves.delete(envKey)
     }
   })
-  envSaves.set(env.id, save)
+  envSaves.set(envKey, save)
   return save
 }
 
