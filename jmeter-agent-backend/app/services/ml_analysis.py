@@ -86,9 +86,11 @@ class MLAnomalyDetector:
         throughputs = []
 
         def _safe_float(raw) -> float:
+            if isinstance(raw, bool):
+                return 0.0
             try:
                 num = float(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0.0
             return num if math.isfinite(num) else 0.0
 
@@ -173,19 +175,24 @@ class MLAnomalyDetector:
 
         compared = 0
         for metric, unit, direction in metrics_to_check:
+            raw_curr = current.get(metric)
+            raw_base = baseline.get(metric)
+            if isinstance(raw_curr, bool) or isinstance(raw_base, bool):
+                continue
             try:
-                curr_val = float(current[metric])
-                base_val = float(baseline[metric])
-            except (KeyError, TypeError, ValueError):
+                curr_val = float(raw_curr)
+                base_val = float(raw_base)
+            except (TypeError, ValueError, OverflowError):
                 continue
             if not math.isfinite(curr_val) or not math.isfinite(base_val):
                 continue
 
             if base_val == 0:
                 continue
-            compared += 1
-
             change_pct = (curr_val - base_val) / base_val * 100
+            if not math.isfinite(change_pct):
+                continue
+            compared += 1
 
             if direction == "lt" and change_pct > 20:
                 severity = "high" if change_pct > 50 else "medium"
@@ -228,7 +235,7 @@ class MLAnomalyDetector:
 
     @staticmethod
     def _where(ranges: Optional[list], index: int) -> str:
-        return ranges[index] if ranges and ranges[index] else f"segment {index}"
+        return ranges[index] if ranges and 0 <= index < len(ranges) and ranges[index] else f"segment {index}"
 
     def _detect_spikes(self, values: list[float], metric: str, ranges: Optional[list] = None) -> list[Anomaly]:
         """Flag values far above the median. Only upward: a fast or error-free segment is not a problem."""

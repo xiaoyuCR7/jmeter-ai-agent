@@ -68,9 +68,11 @@ MAX_DURATION_RATIO = 3.0
 
 
 def _number(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -139,15 +141,20 @@ def from_text(text: Optional[str]) -> Optional[dict]:
 
 
 def describe(prediction: Optional[dict]) -> str:
-    if not prediction:
+    if not prediction or not isinstance(prediction, dict):
         return ''
     target = f"{prediction['label']} 的" if prediction.get('label') else '整体'
-    metric = prediction['metric']
+    metric = prediction.get('metric')
     if metric not in _NAMES:
         return ''
-    value, unit = prediction['value'], _UNITS[metric]
+    value = _number(prediction.get('value'))
+    if value is None:
+        return ''
+    unit = _UNITS[metric]
     how = {'decrease': f'下降至少 {value:g}%', 'increase': f'上升至少 {value:g}%',
-           'below': f'低于 {value:g}{unit}', 'above': f'高于 {value:g}{unit}'}[prediction['change']]
+           'below': f'低于 {value:g}{unit}', 'above': f'高于 {value:g}{unit}'}.get(prediction.get('change'))
+    if how is None:
+        return ''
     when = f"（线程数 {prediction['threads']}）" if prediction.get('threads') else '（负载不变）'
     after = f"，前提：{prediction['after']}" if prediction.get('after') else ''
     return f"{target}{_NAMES[metric]}{how}{when}{after}"
@@ -166,7 +173,10 @@ def _value(fact, prediction) -> Optional[float]:
             sm_per_label = (getattr(sm, 'per_label', None) or {}) if sm is not None else {}
             sm_row = sm_per_label.get(label) or {}
             if sm_row:
-                val = _number(sm_row.get(_PER_LABEL[metric]))
+                raw_sm = sm_row.get(_PER_LABEL[metric])
+                if raw_sm is None:
+                    raw_sm = sm_row.get(metric)
+                val = _number(raw_sm)
         return val
     return _number(_TOTALS[metric](fact))
 
@@ -216,8 +226,11 @@ def applies(prediction: dict, source, run) -> bool:
 
 def check_values(prediction: dict, source, run) -> Optional[tuple[bool, str]]:
     """Evaluate metric movement/threshold without requiring ``checkable(prediction)``."""
-    change, value = prediction['change'], prediction['value']
-    if not math.isfinite(value) or (change in ('decrease', 'increase') and value > 1000):
+    if not isinstance(prediction, dict):
+        return None
+    change = prediction.get('change')
+    value = _number(prediction.get('value'))
+    if change not in CHANGES or value is None or value < 0 or (change in ('decrease', 'increase') and value > 1000):
         return None
     new = _value(run, prediction)
     metric = prediction['metric']
