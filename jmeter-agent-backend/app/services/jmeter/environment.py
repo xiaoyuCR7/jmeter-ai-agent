@@ -230,7 +230,9 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
     raw_base_url = environment.get('base_url') or ''
     stripped_base_url = raw_base_url.strip()
     target = _origin(stripped_base_url)
-    if stripped_base_url and target is None:
+    if (isinstance(raw_base_url, str) and raw_base_url != '' and not stripped_base_url) or (
+        stripped_base_url and target is None
+    ):
         raise ValueError(tr(
             f'环境地址「{raw_base_url}」不合法，已中止应用环境配置',
             f'Environment base_url "{raw_base_url}" is invalid; aborting environment application'))

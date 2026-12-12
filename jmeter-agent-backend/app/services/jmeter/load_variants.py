@@ -49,11 +49,7 @@ def planned_seconds(content: bytes):
     longest = 0
     for group in groups:
         duration, delay = _prop(group, 'ThreadGroup.duration'), _prop(group, 'ThreadGroup.delay') or '0'
-        if (
-            _prop(group, 'ThreadGroup.scheduler').lower() != 'true'
-            or not (duration.isascii() and duration.isdigit())
-            or not (delay.isascii() and delay.isdigit())
-        ):
+        if _prop(group, 'ThreadGroup.scheduler').lower() != 'true' or not duration.isdecimal() or not delay.isdecimal():
             return None
         longest = max(longest, int(delay) + int(duration))
     return longest or None

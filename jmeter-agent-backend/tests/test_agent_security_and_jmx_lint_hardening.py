@@ -181,8 +181,10 @@ def test_environment_apply_treats_whitespace_urls_as_unset_and_qualifies_dns_url
         b"</HTTPSamplerProxy><hashTree/>"
         b"</hashTree></hashTree></jmeterTestPlan>"
     )
-    # Whitespace base_url is treated as unset, not invalid.
-    out, applied = environment.apply(plan, {"base_url": "   "}, ["   "])
+    # Whitespace-only base_url is rejected; empty base_url is treated as unset.
+    with pytest.raises(ValueError):
+        environment.apply(plan, {"base_url": "   "}, ["   "])
+    out, applied = environment.apply(plan, {"base_url": ""}, ["   "])
     assert out == plan
     assert applied["hosts_replaced"] == []
 
