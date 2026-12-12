@@ -4,6 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from app.core.ids import validate_id
 from app.services import requirements as requirement_service
 from app.services import server_metrics
 from app.services.storage import store
@@ -95,10 +96,18 @@ async def test_monitoring(project_id: str, body: server_metrics.MonitoringConfig
     return result
 
 
+def _validate_execution_id(execution_id: str) -> None:
+    try:
+        validate_id(execution_id)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
 @router.post("/executions/{execution_id}/server-metrics/refresh")
 async def refresh_server_metrics(execution_id: str):
     """Query Prometheus again for this run without deleting the cached snapshot unless collection succeeds."""
-    execution = store.executions.get(execution_id)
+    _validate_execution_id(execution_id)
+    execution = await store.get_execution_full(execution_id)
     if execution is None:
         raise HTTPException(404, "Execution not found")
     if not execution.summary or not execution.summary.total_requests:
@@ -109,7 +118,8 @@ async def refresh_server_metrics(execution_id: str):
 
 @router.get("/executions/{execution_id}/evidence")
 async def execution_evidence(execution_id: str):
-    execution = store.executions.get(execution_id)
+    _validate_execution_id(execution_id)
+    execution = await store.get_execution_full(execution_id)
     if execution is None:
         raise HTTPException(404, "Execution not found")
     if not execution.summary or not execution.summary.total_requests:

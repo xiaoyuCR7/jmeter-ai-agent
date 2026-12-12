@@ -4,7 +4,7 @@ import os
 import json
 import asyncio
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from app.core.errors import ServiceError
@@ -36,6 +36,13 @@ router = APIRouter()
 
 MAX_FOLLOW_UP_CONTEXT = 3  # Earlier answers a follow-up question can build on.
 _question_lock = asyncio.Lock()  # One answer saved at a time; saving is a quick write.
+
+def _naive_utc(dt: Optional[datetime]) -> datetime:
+    if dt is None:
+        return datetime.min
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 # ===== Test Execution =====
@@ -76,7 +83,7 @@ async def list_executions(
     from app.services import requirements as requirements_service
     execs = [e for e in store.executions.values()
              if (not project_id or e.project_id == project_id) and (status is None or e.status == status)]
-    execs.sort(key=lambda e: e.start_time or datetime.min, reverse=True)
+    execs.sort(key=lambda e: _naive_utc(e.start_time), reverse=True)
     # The scan gives headline copies; the rows shown need the whole run (per-request numbers for the verdict).
     page = [store.get_execution(e.id) or e for e in execs[offset:offset + limit]]
     project_requirements = {}
@@ -128,7 +135,7 @@ async def list_project_executions(project_id: str, offset: int = Query(0, ge=0),
     await ensure_default_project()
     # A page at a time: every run of a project, whole, used to be read from the database and returned at once.
     execs = sorted((e for e in store.executions.values() if e.project_id == project_id),
-                   key=lambda e: e.start_time or datetime.min, reverse=True)
+                   key=lambda e: _naive_utc(e.start_time), reverse=True)
     return [store.get_execution(e.id) or e for e in execs[offset:offset + limit]]
 
 
@@ -352,7 +359,7 @@ async def get_report(execution_id: str):
         test_plan_name=plan.name if plan else "Unknown",
         start_time=execution.start_time,
         end_time=execution.end_time or datetime.now(),
-        duration_seconds=(execution.end_time - execution.start_time).total_seconds() if execution.end_time and execution.start_time else 0,
+        duration_seconds=(_naive_utc(execution.end_time) - _naive_utc(execution.start_time)).total_seconds() if execution.end_time and execution.start_time else 0,
         summary=summary,
         raw_data_path=jtl_path,
         html_report_path=html_path,
