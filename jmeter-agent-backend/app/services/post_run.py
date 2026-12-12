@@ -4,6 +4,7 @@ The lifecycle calls ``finish_run`` for runs from the Web, agents, the scheduler 
 so a run's history does not depend on the button that started it.
 """
 import asyncio
+import anyio
 import contextvars
 import hashlib
 import json
@@ -450,14 +451,15 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             _reanalyses.pop(execution.id, None)
         if not persisted:
             # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
-            current = store.get_execution(execution.id)
-            if current is not None:
-                execution.storage_version = current.storage_version
-                from app.services.execution_lifecycle import persist_execution
-                try:
-                    await persist_execution(execution)
-                except Exception as error:
-                    logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
+            with anyio.CancelScope(shield=True):
+                current = store.get_execution(execution.id)
+                if current is not None:
+                    execution.storage_version = current.storage_version
+                    from app.services.execution_lifecycle import persist_execution
+                    try:
+                        await persist_execution(execution)
+                    except Exception as error:
+                        logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
     if should_emit:
         await execution_lifecycle.emit('analysis_completed', execution)
 
@@ -466,6 +468,10 @@ async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestE
     """Write the run's AI analysis again in the background; the report page polls report_status."""
     from app.services.execution_lifecycle import persist_execution
     current = store.get_execution(execution_id)
+    if current is None or not getattr(current, 'detail_loaded', True):
+        hydrated = await store.get_execution_full(execution_id)
+        if hydrated is not None:
+            current = hydrated
     if current is None:
         raise LookupError(execution_id)
     if current.status != TestExecutionStatus.COMPLETED or not current.summary:
@@ -508,7 +514,10 @@ async def recover_interrupted():
     from app.services.execution_lifecycle import TERMINAL, persist_execution
     for execution in list(store.executions.values()):
         if execution.report_status == 'running' and execution.status in TERMINAL:
-            execution = (store.get_execution(execution.id) or execution).model_copy(deep=True)  # Whole, to be saved.
+            loaded = store.get_execution(execution.id)
+            if loaded is None or not getattr(loaded, 'detail_loaded', True):
+                loaded = await store.get_execution_full(execution.id) or loaded
+            execution = (loaded or execution).model_copy(deep=True)  # Whole, to be saved.
             execution.report_status, execution.report_error = 'failed', interrupted()
             try:
                 await persist_execution(execution)

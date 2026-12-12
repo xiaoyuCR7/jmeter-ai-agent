@@ -1,0 +1,120 @@
+"""Regression tests for cold execution hydration, console/evidence/IM bool & non-finite guards."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.api import analysis_routes, console_routes, memory_routes
+from app.models.schemas import DetailedTestSummary, TestExecutionInfo, TestExecutionStatus
+from app.services import evidence, im_channels, post_run
+
+
+@pytest.mark.asyncio
+async def test_analysis_and_memory_routes_hydrate_cold_execution(monkeypatch):
+    summary = DetailedTestSummary(
+        total_requests=10,
+        successful_requests=10,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=50.0,
+        min_response_time=10.0,
+        max_response_time=100.0,
+        throughput=10.0,
+        received_bytes_per_sec=1024.0,
+        sent_bytes_per_sec=512.0,
+        per_label={"GET /items": {"count": 10}},
+    )
+    cold_stub = TestExecutionInfo(
+        id="exec-cold-1",
+        project_id="default",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        detail_loaded=False,
+    )
+    hydrated = TestExecutionInfo(
+        id="exec-cold-1",
+        project_id="default",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        summary=summary,
+        detail_loaded=True,
+    )
+    get_full = AsyncMock(return_value=hydrated)
+    monkeypatch.setattr(analysis_routes.store, "get_execution", lambda _id: cold_stub)
+    monkeypatch.setattr(analysis_routes.store, "get_execution_full", get_full)
+    monkeypatch.setattr(memory_routes.store, "get_execution", lambda _id: cold_stub)
+    monkeypatch.setattr(memory_routes.store, "get_execution_full", get_full)
+
+    res_a = await analysis_routes._execution("exec-cold-1")
+    res_m = await memory_routes._execution("exec-cold-1")
+    assert res_a.detail_loaded is True and res_a.summary is not None
+    assert res_m.detail_loaded is True and res_m.summary is not None
+    assert get_full.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_post_run_start_reanalysis_hydrates_cold_execution(monkeypatch):
+    get_full = AsyncMock(return_value=None)
+    monkeypatch.setattr(post_run.store, "get_execution", lambda _id: None)
+    monkeypatch.setattr(post_run.store, "get_execution_full", get_full)
+    with pytest.raises(LookupError):
+        await post_run.start_reanalysis("exec-missing")
+    get_full.assert_awaited_once_with("exec-missing")
+
+
+def test_console_git_context_rejects_bool_files_changed():
+    res = console_routes._sanitize_git_context(
+        {"commits": [{"sha": "abcdef1", "files_changed": True}, {"sha": "1234567", "files_changed": 4}]}
+    )
+    assert res is not None
+    assert res["commits"][0]["files_changed"] is None
+    assert res["commits"][1]["files_changed"] == 4
+
+
+def test_evidence_comparison_values_filters_bool_and_non_finite():
+    ev = SimpleNamespace(
+        requirements=SimpleNamespace(
+            items=[
+                SimpleNamespace(expected=True),
+                SimpleNamespace(expected=float("nan")),
+                SimpleNamespace(expected=200.0),
+            ]
+        ),
+        configured_load={"threads": False, "duration_seconds": float("inf"), "ramp_up": 30},
+        recorded_load=None,
+        throughput_cap=None,
+        baseline={"baseline": {"deltas": [{"baseline": float("-inf"), "target": 12.5}]}},
+    )
+    vals = evidence.comparison_values(ev)
+    assert vals == [200.0, 12.5] or 200.0 in vals and 12.5 in vals
+    assert all(not isinstance(v, bool) for v in vals)
+    assert True not in vals
+
+
+def test_im_channels_feishu_bool_code_and_non_finite_numbers():
+    adapter = im_channels.FeishuWebhookAdapter()
+    ok_code, reason_code = adapter.check_response(200, json.dumps({"code": False, "msg": "bad"}))
+    assert ok_code is False
+    assert "code=False" in reason_code
+
+    ok_sc, reason_sc = adapter.check_response(200, json.dumps({"StatusCode": False, "StatusMessage": "bad"}))
+    assert ok_sc is False
+    assert "StatusCode=False" in reason_sc
+
+    assert im_channels._fmt_num(float("nan"), "ms") == "N/A"
+    assert im_channels._fmt_num(float("inf"), "%") == "N/A"
+    rendered = im_channels._format_finding(
+        {
+            "kind": "baseline_overall_regression",
+            "metric": "p95",
+            "baseline": 100.0,
+            "target": 150.0,
+            "delta_pct": float("nan"),
+        }
+    )
+    assert "nan" not in rendered.lower()

@@ -133,7 +133,7 @@ def _sanitize_git_context(raw_ctx: Any) -> Optional[dict[str, Any]]:
                 "author": _sanitize_text(item.get("author"), limit=80),
                 "subject": _sanitize_text(item.get("commit_message") or item.get("subject") or item.get("title"), limit=140),
                 "committed_at": _iso(item.get("committed_at") or item.get("date")),
-                "files_changed": item.get("files_changed") if isinstance(item.get("files_changed"), int) else None,
+                "files_changed": item.get("files_changed") if isinstance(item.get("files_changed"), int) and not isinstance(item.get("files_changed"), bool) else None,
             }
         )
     return {
@@ -470,6 +470,10 @@ async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Execution not found")
 
     exe = store.get_execution(execution_id)
+    if exe is None or not getattr(exe, "detail_loaded", True):
+        hydrated = await store.get_execution_full(execution_id)
+        if hydrated is not None:
+            exe = hydrated
     raw_dict: Optional[dict[str, Any]] = None
     if exe is not None:
         raw_dict = exe.model_dump()

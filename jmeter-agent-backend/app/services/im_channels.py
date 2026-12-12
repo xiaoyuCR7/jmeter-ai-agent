@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from typing import Any, Optional, Protocol
@@ -87,7 +88,7 @@ def sanitize_im_text(text: Any, *, limit: int = 300) -> str:
 
 
 def _fmt_num(val: Any, unit: str = "") -> str:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
         return "N/A"
     rendered = f"{val:.2f}".rstrip("0").rstrip(".") if isinstance(val, float) else str(val)
     return f"{rendered}{unit}"
@@ -113,7 +114,7 @@ def _format_finding(finding: Any, *, limit: int = 160) -> str:
         base_val = _fmt_num(finding.get("baseline")) if isinstance(finding.get("baseline"), (int, float)) else sanitize_im_text(finding.get("baseline"), limit=24)
         tgt_val = _fmt_num(finding.get("target")) if isinstance(finding.get("target"), (int, float)) else sanitize_im_text(finding.get("target"), limit=24)
         delta_pct = finding.get("delta_pct")
-        delta_str = f" ({delta_pct:+.1f}%)" if isinstance(delta_pct, (int, float)) and not isinstance(delta_pct, bool) else ""
+        delta_str = f" ({delta_pct:+.1f}%)" if isinstance(delta_pct, (int, float)) and not isinstance(delta_pct, bool) and math.isfinite(delta_pct) else ""
         scope = f"[{label}] " if label else ""
         return sanitize_im_text(f"Baseline {scope}{metric}: {base_val} -> {tgt_val}{delta_str}", limit=limit)
     # Generic structured dict fallback: compact key=value pairs instead of raw dict repr.
@@ -532,11 +533,11 @@ class FeishuWebhookAdapter:
         if not isinstance(parsed, dict):
             return False, "feishu unexpected non-object JSON response"
         code = parsed.get("code")
-        if code is not None and code != 0:
+        if code is not None and (isinstance(code, bool) or code != 0):
             msg = sanitize_im_text(parsed.get("msg") or parsed.get("message") or "", limit=120)
             return False, f"feishu code={code}: {msg}"
         sc = parsed.get("StatusCode")
-        if sc is not None and sc != 0:
+        if sc is not None and (isinstance(sc, bool) or sc != 0):
             msg = sanitize_im_text(parsed.get("StatusMessage") or "", limit=120)
             return False, f"feishu StatusCode={sc}: {msg}"
         return True, ""
