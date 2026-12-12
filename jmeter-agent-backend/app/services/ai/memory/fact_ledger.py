@@ -530,7 +530,12 @@ class FactLedger(MemoryDatabase):
             row = await cursor.fetchone()
             if not row:
                 return False
-            data = json.loads(row[0])
+            try:
+                data = json.loads(row[0])
+            except (TypeError, ValueError, RecursionError):
+                return False
+            if not isinstance(data, dict):
+                return False
             if only_missing:
                 fields = {key: value for key, value in fields.items() if not data.get(key)}
             if all(data.get(key) == value for key, value in fields.items()):
@@ -545,11 +550,13 @@ class FactLedger(MemoryDatabase):
                 set_clauses.append('engine = ?')
                 params.append(str(data.get('engine') or ''))
             if 'version' in fields:
-                set_clauses.append('git_sha = ?')
-                params.append(str(data.get('version') or ''))
+                version_val = str(data.get('version') or '')
+                set_clauses.extend(('version = ?', 'git_sha = ?'))
+                params.extend((version_val, version_val))
             if 'module' in fields:
-                set_clauses.append('test_plan_id = ?')
-                params.append(str(data.get('module') or ''))
+                module_val = str(data.get('module') or '')
+                set_clauses.extend(('module = ?', 'test_plan_id = ?'))
+                params.extend((module_val, module_val))
             params.append(execution_id)
             try:
                 await db.execute(
