@@ -153,11 +153,24 @@ async def delete_project(project_id: str):
     for execution in executions:
         store.executions.pop(execution.id, None)
     store.projects.pop(project_id, None)
+    plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
     for plan in plans:
-        if os.path.isfile(plan.jmx_path):
-            os.remove(plan.jmx_path)
+        if plan.jmx_path and os.path.isfile(plan.jmx_path):
+            real_jmx = os.path.realpath(plan.jmx_path)
+            try:
+                inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
+            except ValueError:
+                inside = False
+            if inside:
+                os.remove(real_jmx)
     if os.path.exists(project_dir):
-        shutil.rmtree(project_dir, ignore_errors=True)
+        real_proj = os.path.realpath(project_dir)
+        try:
+            inside_proj = real_proj != plans_root and os.path.commonpath([real_proj, plans_root]) == plans_root
+        except ValueError:
+            inside_proj = False
+        if inside_proj:
+            shutil.rmtree(real_proj, ignore_errors=True)
     await _forget_project(project_id, executions)
     return {"success": True}
 
@@ -192,7 +205,7 @@ async def _forget_project(project_id: str, executions: list):
                 await session.execute(delete(WatchGoalModel).where(WatchGoalModel.id.in_(goal_ids)))
                 await session.commit()
                 for gid in goal_ids:
-                    goal_runtime._locks.pop(gid, None)
+                    goal_runtime._drop_lock_if_idle(gid)
 
     for name, forget in (('facts', lambda: fact_ledger.forget_project(project_id, execution_ids)),
                          ('hypotheses', lambda: hypothesis_ledger.forget_project(project_id, execution_ids)),

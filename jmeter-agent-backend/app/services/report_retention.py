@@ -191,10 +191,13 @@ def _as_naive_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+MAX_RETENTION_DAYS = 36500
+
+
 async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = None) -> dict:
     """Remove the dashboard (and with ``include_jtl`` the raw results) of runs that ended over ``days`` ago."""
-    if days < 1:
-        raise ValueError('days must be at least 1')
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > MAX_RETENTION_DAYS:
+        raise ValueError(f'days must be an integer between 1 and {MAX_RETENTION_DAYS}')
     cutoff = _as_naive_utc(now or datetime.now(timezone.utc)) - timedelta(days=days)
     protected = await _protected()
     pruned, freed = 0, 0
