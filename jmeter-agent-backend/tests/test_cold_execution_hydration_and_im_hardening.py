@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -91,7 +92,8 @@ def test_evidence_comparison_values_filters_bool_and_non_finite():
         baseline={"baseline": {"deltas": [{"baseline": float("-inf"), "target": 12.5}]}},
     )
     vals = evidence.comparison_values(ev)
-    assert vals == [200.0, 12.5] or 200.0 in vals and 12.5 in vals
+    assert all(math.isfinite(value) for value in vals)
+    assert 200.0 in vals and 12.5 in vals
     assert all(not isinstance(v, bool) for v in vals)
     assert True not in vals
 
@@ -118,3 +120,63 @@ def test_im_channels_feishu_bool_code_and_non_finite_numbers():
         }
     )
     assert "nan" not in rendered.lower()
+
+
+def test_im_channels_large_int_renders_without_overflow():
+    huge = 10**309
+    assert im_channels._fmt_num(huge, "ms") == f"{huge}ms"
+    rendered = im_channels._format_finding(
+        {
+            "kind": "baseline_overall_regression",
+            "metric": "p95",
+            "baseline": 100,
+            "target": huge,
+            "delta_pct": huge,
+        }
+    )
+    assert rendered.startswith("Baseline p95: 100 -> 100000")
+
+
+@pytest.mark.asyncio
+async def test_recover_interrupted_isolates_hydration_errors(monkeypatch):
+    bad = TestExecutionInfo(
+        id="exec-bad",
+        project_id="default",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        report_status="running",
+        detail_loaded=False,
+    )
+    good = TestExecutionInfo(
+        id="exec-good",
+        project_id="default",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        report_status="running",
+        detail_loaded=False,
+    )
+    good_full = good.model_copy(update={"detail_loaded": True})
+    persisted: list[str] = []
+
+    async def fake_get_full(exec_id: str):
+        if exec_id == "exec-bad":
+            raise ValueError("corrupt summary_data.per_label")
+        return good_full
+
+    async def fake_persist(execution):
+        persisted.append(execution.id)
+
+    fake_execs = {"exec-bad": bad, "exec-good": good}
+    fake_store = SimpleNamespace(
+        executions=fake_execs,
+        get_execution=lambda eid: fake_execs.get(eid),
+        get_execution_full=fake_get_full,
+    )
+    monkeypatch.setattr(post_run, "store", fake_store)
+    from app.services import execution_lifecycle
+    monkeypatch.setattr(execution_lifecycle, "persist_execution", fake_persist)
+
+    await post_run.recover_interrupted()
+    assert persisted == ["exec-good"]

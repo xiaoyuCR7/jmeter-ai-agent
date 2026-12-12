@@ -88,9 +88,14 @@ def sanitize_im_text(text: Any, *, limit: int = 300) -> str:
 
 
 def _fmt_num(val: Any, unit: str = "") -> str:
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return "N/A"
-    rendered = f"{val:.2f}".rstrip("0").rstrip(".") if isinstance(val, float) else str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return "N/A"
+        rendered = f"{val:.2f}".rstrip("0").rstrip(".")
+    else:
+        rendered = str(val)
     return f"{rendered}{unit}"
 
 
@@ -114,7 +119,15 @@ def _format_finding(finding: Any, *, limit: int = 160) -> str:
         base_val = _fmt_num(finding.get("baseline")) if isinstance(finding.get("baseline"), (int, float)) else sanitize_im_text(finding.get("baseline"), limit=24)
         tgt_val = _fmt_num(finding.get("target")) if isinstance(finding.get("target"), (int, float)) else sanitize_im_text(finding.get("target"), limit=24)
         delta_pct = finding.get("delta_pct")
-        delta_str = f" ({delta_pct:+.1f}%)" if isinstance(delta_pct, (int, float)) and not isinstance(delta_pct, bool) and math.isfinite(delta_pct) else ""
+        if isinstance(delta_pct, bool) or not isinstance(delta_pct, (int, float)):
+            delta_str = ""
+        elif isinstance(delta_pct, float):
+            delta_str = f" ({delta_pct:+.1f}%)" if math.isfinite(delta_pct) else ""
+        else:
+            try:
+                delta_str = f" ({delta_pct:+.1f}%)"
+            except OverflowError:
+                delta_str = f" ({delta_pct:+d}%)"
         scope = f"[{label}] " if label else ""
         return sanitize_im_text(f"Baseline {scope}{metric}: {base_val} -> {tgt_val}{delta_str}", limit=limit)
     # Generic structured dict fallback: compact key=value pairs instead of raw dict repr.

@@ -514,12 +514,12 @@ async def recover_interrupted():
     from app.services.execution_lifecycle import TERMINAL, persist_execution
     for execution in list(store.executions.values()):
         if execution.report_status == 'running' and execution.status in TERMINAL:
-            loaded = store.get_execution(execution.id)
-            if loaded is None or not getattr(loaded, 'detail_loaded', True):
-                loaded = await store.get_execution_full(execution.id) or loaded
-            execution = (loaded or execution).model_copy(deep=True)  # Whole, to be saved.
-            execution.report_status, execution.report_error = 'failed', interrupted()
             try:
+                loaded = store.get_execution(execution.id)
+                if loaded is None or not getattr(loaded, 'detail_loaded', True):
+                    loaded = await store.get_execution_full(execution.id) or loaded
+                execution = (loaded or execution).model_copy(deep=True)  # Whole, to be saved.
+                execution.report_status, execution.report_error = 'failed', interrupted()
                 await persist_execution(execution)
             except Exception as error:
                 logger.warning("Could not mark %s as interrupted: %s", execution.id, error)
