@@ -134,22 +134,22 @@ const toolGroups = computed(() => {
   ].filter(group => group.tools.length)
 })
 
-async function loadStatus(): Promise<boolean> {
+async function loadStatus(): Promise<'ok' | 'failed' | 'stale'> {
   const seq = ++statusSeq
   try {
     const tokenRes = await api.instance.get('/session/token')
-    if (disposed || seq !== statusSeq) return false
+    if (disposed || seq !== statusSeq) return 'stale'
     accessToken.value = tokenRes.data.token
     const res = await api.instance.get('/mcp/status')
-    if (disposed || seq !== statusSeq) return false
+    if (disposed || seq !== statusSeq) return 'stale'
     status.value = res.data
     serverState.value = 'online'
-    return true
+    return 'ok'
   } catch {
-    if (disposed || seq !== statusSeq) return false
+    if (disposed || seq !== statusSeq) return 'stale'
     status.value = null
     serverState.value = 'offline'
-    return false
+    return 'failed'
   }
 }
 
@@ -187,6 +187,7 @@ async function copy(key: string, text: string) {
 }
 
 async function testConnection() {
+  if (testing.value) return
   testing.value = true
   try {
     const init = await api.instance.post('/mcp', {
@@ -194,20 +195,20 @@ async function testConnection() {
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'web-ui', version: '1.0' } },
     })
     if (disposed) return
-    if (init.data.error) throw new Error(init.data.error.message)
+    if (init.data?.error) throw new Error(init.data.error.message)
     const ping = await api.instance.post('/mcp', { jsonrpc: '2.0', id: 'probe', method: 'ping' })
     if (disposed) return
-    if (ping.data.error) throw new Error(ping.data.error.message)
-    const ok = await loadStatus()
-    if (disposed) return
-    if (!ok) throw new Error('')
-    ElMessage.success(t('mcpConnect.message.connectionSuccess', init.data.result.serverInfo))
+    if (ping.data?.error) throw new Error(ping.data.error.message)
+    const statusResult = await loadStatus()
+    if (disposed || statusResult === 'stale') return
+    if (statusResult !== 'ok') throw new Error('')
+    ElMessage.success(t('mcpConnect.message.connectionSuccess', init.data?.result?.serverInfo || {}))
   } catch (error) {
     if (disposed) return
     serverState.value = 'offline'
     ElMessage.error(t('mcpConnect.message.connectionFailed', { message: error instanceof Error ? error.message : '' }))
   } finally {
-    testing.value = false
+    if (!disposed) testing.value = false
   }
 }
 

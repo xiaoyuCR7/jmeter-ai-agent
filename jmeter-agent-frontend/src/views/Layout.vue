@@ -95,9 +95,9 @@ const fetchResources = async () => {
 onMounted(async () => {
   try {
     await api.getModels()
-    aiConnected.value = true
+    if (!disposed) aiConnected.value = true
   } catch {
-    aiConnected.value = false
+    if (!disposed) aiConnected.value = false
   }
   if (disposed) return
   fetchResources()

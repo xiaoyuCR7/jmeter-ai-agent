@@ -243,6 +243,7 @@ const missingAnalysis = computed(() => {
   return L('这次运行还没有 AI 分析。', 'This run has no AI analysis yet.')
 })
 const reanalyzing = ref(false)
+let reanalyzeSeq = 0
 const lessonDialog = ref<InstanceType<typeof SaveLessonDialog>>()
 const lessonsSaved = ref(0)
 // A finding names requests the way the report does, so those requests are preselected.
@@ -470,15 +471,16 @@ async function loadReport(quiet = false) {
 async function reanalyze() {
   const targetId = report.value?.execution_id
   if (!targetId || reanalyzing.value) return
+  const seq = ++reanalyzeSeq
   reanalyzing.value = true
   try {
     await api.reanalyzeRun(targetId)
-    if (disposed || route.params.id !== targetId) return
+    if (disposed || seq !== reanalyzeSeq || route.params.id !== targetId) return
     await loadReport(true)
   } catch (error: any) {
-    if (!disposed && route.params.id === targetId) ElMessage.error(error?.response?.data?.detail || L('无法开始分析', 'Could not start the analysis'))
+    if (!disposed && seq === reanalyzeSeq && route.params.id === targetId) ElMessage.error(error?.response?.data?.detail || L('无法开始分析', 'Could not start the analysis'))
   } finally {
-    if (!disposed) reanalyzing.value = false
+    if (!disposed && seq === reanalyzeSeq) reanalyzing.value = false
   }
 }
 
@@ -522,6 +524,8 @@ function liveEnded() {
 watch(() => route.params.id, (nextId, prevId) => {
   if (!nextId || nextId === prevId) return
   clearTimeout(pollTimer)
+  reanalyzeSeq++
+  reanalyzing.value = false
   report.value = null
   liveRun.value = false
   loadReport()
@@ -531,6 +535,7 @@ onMounted(() => loadReport())
 onUnmounted(() => {
   disposed = true
   loadSeq++
+  reanalyzeSeq++
   clearTimeout(pollTimer)
 })
 </script>
