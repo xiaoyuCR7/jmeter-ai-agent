@@ -19,7 +19,7 @@ def test_jmx_generator_preserves_match_number_zero_for_all_extractors():
         (ExtractionType.JSON_PATH, gen._create_json_extractor, "JSONPostProcessor.match_numbers"),
         (ExtractionType.REGEX, gen._create_regex_extractor, "RegexExtractor.match_number"),
         (ExtractionType.BOUNDARY, gen._create_boundary_extractor, "BoundaryExtractor.match_number"),
-        (ExtractionType.X_PATH, gen._create_xpath_extractor, "XPath2Extractor.matchNumber"),
+        (ExtractionType.X_PATH, gen._create_xpath_extractor, "XPathExtractor2.matchNumber"),
     ]
     for extract_type, builder, prop_name in cases:
         parent = ET.Element("hashTree")
@@ -152,3 +152,14 @@ def test_baseline_compare_ignores_bool_and_nonfinite_transaction_metrics():
     assert len(rows) == 1
     assert rows[0]["label"] == "GET /b"
     assert rows[0]["metric"] == "p95_response_time"
+
+
+def test_compare_transactions_handles_oversized_int():
+    from types import SimpleNamespace
+    from app.services.baseline_compare import compare_transactions
+
+    base = SimpleNamespace(per_label={"/big": {"count": 100, "p95_response_time": 10**400}})
+    target = SimpleNamespace(per_label={"/big": {"count": 100, "p95_response_time": 2 * 10**400}})
+    rows = compare_transactions(base, target)
+    assert len(rows) == 1
+    assert rows[0]["delta_pct"] == 100.0

@@ -780,19 +780,19 @@ class JMXGenerator:
         elem.set("enabled", "true")
 
         sp = ET.SubElement(elem, "stringProp")
-        sp.set("name", "XPath2Extractor.refname")
+        sp.set("name", "XPathExtractor2.refname")
         sp.text = extraction.ref_name
 
         sp2 = ET.SubElement(elem, "stringProp")
-        sp2.set("name", "XPath2Extractor.xpathQuery")
+        sp2.set("name", "XPathExtractor2.xpathQuery")
         sp2.text = extraction.expression
 
         sp3 = ET.SubElement(elem, "stringProp")
-        sp3.set("name", "XPath2Extractor.default")
+        sp3.set("name", "XPathExtractor2.default")
         sp3.text = extraction.default_value or "NOT_FOUND"
 
         sp4 = ET.SubElement(elem, "stringProp")
-        sp4.set("name", "XPath2Extractor.matchNumber")
+        sp4.set("name", "XPathExtractor2.matchNumber")
         sp4.text = str(1 if extraction.match_number is None else extraction.match_number)
 
     def _create_header_extractor(self, parent: ET.Element, extraction):

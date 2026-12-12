@@ -267,6 +267,9 @@ async def _get_bounded_json(
             except ValueError as exc:
                 if 'exceeds' in str(exc):
                     raise
+        content_encoding = (response.headers.get('content-encoding') or '').strip().lower()
+        if content_encoding and content_encoding != 'identity':
+            raise ValueError(f'Unsupported Prometheus Content-Encoding: {content_encoding}')
         chunks = bytearray()
         async for chunk in response.aiter_bytes():
             chunks.extend(chunk)
