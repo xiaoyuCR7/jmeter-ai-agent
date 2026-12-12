@@ -158,3 +158,68 @@ async def test_model_limits_dns_resolution_respects_connect_timeout(monkeypatch)
     monkeypatch.setattr(model_limits, "_TIMEOUT", model_limits.httpx.Timeout(1.0, connect=0.05))
     with pytest.raises(asyncio.TimeoutError):
         await model_limits._resolve_pinned_transport("https://api.example.com/v1", trust_env=False)
+
+
+def test_each_scope_marks_missing_when_any_candidate_has_invalid_or_bool_reading():
+    from app.models.schemas import DetailedTestSummary
+    from app.services.requirements import RequirementItem, PerformanceRequirements, evaluate
+
+    reqs = PerformanceRequirements(
+        items=[
+            RequirementItem(
+                id="R-each",
+                scope="each",
+                metric="error_rate",
+                operator="lte",
+                value=0.5,
+            )
+        ]
+    )
+    summary = DetailedTestSummary(
+        total_requests=10,
+        avg_response_time=10.0,
+        min_response_time=5.0,
+        max_response_time=20.0,
+        error_rate=0.0,
+        throughput=10.0,
+        received_bytes_per_sec=0.0,
+        sent_bytes_per_sec=0.0,
+        per_label={
+            "GET /ok": {"error_rate": 0.0, "success": {"p95_response_time": 10.0}},
+            "GET /bad": {"error_rate": True, "success": {"p95_response_time": float("inf")}},
+        },
+    )
+    res = evaluate(reqs, summary)
+    assert res.verdict == "incomplete"
+    assert res.items[0].status == "missing"
+    assert res.items[0].actual is None
+
+
+def test_throughput_cap_accepts_unicode_decimal_digits_and_rejects_superscript():
+    from app.services.requirements import _throughput_cap_cached
+
+    jmx_arabic = (
+        b'<jmeterTestPlan><hashTree>'
+        b'<ThreadGroup enabled="true"><stringProp name="ThreadGroup.num_threads">'
+        + "١٠".encode("utf-8")
+        + b'</stringProp></ThreadGroup>'
+        b'<ConstantThroughputTimer enabled="true">'
+        b'<doubleProp><name>throughput</name><value>60</value></doubleProp>'
+        b'<stringProp name="calcMode">0</stringProp>'
+        b'</ConstantThroughputTimer>'
+        b'</hashTree></jmeterTestPlan>'
+    )
+    assert _throughput_cap_cached(jmx_arabic) == pytest.approx(10.0)
+
+    jmx_super = (
+        b'<jmeterTestPlan><hashTree>'
+        b'<ThreadGroup enabled="true"><stringProp name="ThreadGroup.num_threads">'
+        + "²".encode("utf-8")
+        + b'</stringProp></ThreadGroup>'
+        b'<ConstantThroughputTimer enabled="true">'
+        b'<doubleProp><name>throughput</name><value>60</value></doubleProp>'
+        b'<stringProp name="calcMode">0</stringProp>'
+        b'</ConstantThroughputTimer>'
+        b'</hashTree></jmeterTestPlan>'
+    )
+    assert _throughput_cap_cached(jmx_super) == pytest.approx(1.0)

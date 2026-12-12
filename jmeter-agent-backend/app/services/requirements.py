@@ -527,7 +527,7 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
         if group.tag.endswith('ThreadGroup') and group.get('enabled') != 'false':
             value = next((p.text for p in group if p.get('name') == 'ThreadGroup.num_threads'), None)
             cleaned_threads = value.strip() if value else ''
-            threads += int(cleaned_threads) if cleaned_threads.isascii() and cleaned_threads.isdigit() else 0
+            threads += int(cleaned_threads) if cleaned_threads.isdecimal() else 0
     caps = []
     for timer in root.iter('ConstantThroughputTimer'):
         if timer.get('enabled') == 'false':
@@ -587,7 +587,7 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
                     candidates = list(per_label) if item.scope == 'each' else _matching_labels(summary, item.transaction, routes)
                     values = {label: v for label in candidates
                               if (v := _label_value(per_label[label], item.metric)) is not None}
-                    has_unmeasured_candidate = False
+                    has_unmeasured_candidate = bool(candidates) and len(values) < len(candidates)
                 actual = None if has_unmeasured_candidate or not values else _worst(list(values.values()), item.operator)
                 labels = list(values) if item.scope == 'transaction' else \
                     [label for label, v in values.items() if not _passes(v, item.operator, item.value)]
