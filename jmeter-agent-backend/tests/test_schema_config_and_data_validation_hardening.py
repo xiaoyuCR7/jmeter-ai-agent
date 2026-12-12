@@ -1,0 +1,101 @@
+"""Regression tests for schema, config, experiment request, and data route hardening."""
+from __future__ import annotations
+
+import json
+import os
+from unittest.mock import patch
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from app.api import data_routes
+from app.api.experiment_routes import CapacitySearchRequest
+from app.core import config as config_mod
+from app.models.schemas import check_base_url
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"start_threads": 1, "max_threads": 10, "factor": float("nan")},
+        {"start_threads": 1, "max_threads": 10, "factor": float("inf")},
+        {"start_threads": 1, "max_threads": 10, "max_error_rate": float("nan")},
+        {"start_threads": 1, "max_threads": 10, "max_ttft_p95_ms": float("inf")},
+        {"start_threads": 1, "max_threads": 10, "max_ttft_p95_ms": float("nan")},
+    ],
+)
+def test_capacity_search_request_rejects_nonfinite_floats(payload):
+    with pytest.raises(ValidationError):
+        CapacitySearchRequest(**payload)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://example.com/${__groovy(1+1)}",
+        "https://example.com/\r\nX-Injected: 1",
+        "https://example.com/\x00evil",
+        "https://example.com/\x7fbad",
+    ],
+)
+def test_check_base_url_rejects_jmeter_functions_and_control_chars(bad_url):
+    with pytest.raises(ValueError, match="JMeter 函数或控制字符"):
+        check_base_url(bad_url)
+
+
+def test_check_base_url_still_accepts_valid_urls():
+    assert check_base_url("  https://api.example.com:8443/v1/  ") == "https://api.example.com:8443/v1"
+    assert check_base_url("") == ""
+    assert check_base_url(None) is None
+
+
+def test_load_user_model_configs_filters_non_dict_and_non_list(monkeypatch, tmp_path):
+    cfg = tmp_path / "models.json"
+    monkeypatch.setattr(config_mod.settings, "AI_MODELS_CONFIG_FILE", str(cfg))
+
+    cfg.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
+    assert config_mod.load_user_model_configs() == []
+
+    cfg.write_text(json.dumps(["bad", 123, {"id": "ok", "provider": "openai"}]), encoding="utf-8")
+    assert config_mod.load_user_model_configs() == [{"id": "ok", "provider": "openai"}]
+
+
+@pytest.mark.asyncio
+async def test_list_data_files_rejects_invalid_project_id():
+    with pytest.raises(HTTPException) as exc:
+        await data_routes.list_data_files(project_id="../escape")
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_data_routes_handle_concurrent_deletion_toctou(monkeypatch, tmp_path):
+    monkeypatch.setattr(data_routes, "TEST_DATA_DIR", str(tmp_path))
+    proj_dir = tmp_path / "proj_a"
+    proj_dir.mkdir()
+    csv_file = proj_dir / "users.csv"
+    csv_file.write_text("id,name\n1,alice\n", encoding="utf-8")
+
+    # 1. list_data_files skips a file vanished between listdir and stat
+    real_stat = os.stat
+
+    def vanishing_stat(path, *args, **kwargs):
+        if str(path).endswith("users.csv"):
+            raise FileNotFoundError("vanished")
+        return real_stat(path, *args, **kwargs)
+
+    with patch.object(os, "stat", side_effect=vanishing_stat):
+        res = await data_routes.list_data_files(project_id="proj_a")
+        assert res["files"] == []
+
+    # 2. preview_csv returns 404 when open hits FileNotFoundError
+    with patch("builtins.open", side_effect=FileNotFoundError("vanished")):
+        with pytest.raises(HTTPException) as exc:
+            await data_routes.preview_csv(filepath=str(csv_file), rows=5)
+        assert exc.value.status_code == 404
+
+    # 3. delete_data_file returns 404 when os.remove hits FileNotFoundError
+    with patch.object(os, "remove", side_effect=FileNotFoundError("vanished")):
+        with pytest.raises(HTTPException) as exc:
+            await data_routes.delete_data_file(filepath=str(csv_file))
+        assert exc.value.status_code == 404
