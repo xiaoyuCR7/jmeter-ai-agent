@@ -446,6 +446,7 @@ function applyRawProperties() {
 }
 
 const planSaveChains = new Map<string, Promise<unknown>>()
+const pendingRuns = new Set<string>()
 
 async function handleSave() {
   const targetPlanId = props.planId
@@ -479,22 +480,28 @@ async function handleSave() {
 
 async function handleRun() {
   const targetPlanId = props.planId
-  if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return
+  if (pendingRuns.has(targetPlanId) || !targetPlanId || loadedPlanId.value !== targetPlanId) return
   const seq = ++runSeq
+  pendingRuns.add(targetPlanId)
   running.value = true
   try {
     if (!await handleSave()) return
     if (disposed || seq !== runSeq || props.planId !== targetPlanId) return
     await api.executeTest(targetPlanId)
-    if (disposed || seq !== runSeq || props.planId !== targetPlanId) return
+    if (disposed || props.planId !== targetPlanId) return
     ElMessage.success(t('jmxEditor.runStarted'))
-    router.push('/executions')
+    if (seq === runSeq) {
+      router.push('/executions')
+    }
   } catch (e: any) {
-    if (!disposed && seq === runSeq && props.planId === targetPlanId) {
+    if (!disposed && props.planId === targetPlanId) {
       ElMessage.error(t('jmxEditor.runFailed', { msg: e.response?.data?.detail || e.message }))
     }
   } finally {
-    if (!disposed && seq === runSeq) running.value = false
+    pendingRuns.delete(targetPlanId)
+    if (!disposed && (seq === runSeq || props.planId === targetPlanId)) {
+      running.value = pendingRuns.has(props.planId)
+    }
   }
 }
 
@@ -529,7 +536,7 @@ async function loadPlan(targetPlanId: string) {
   saveSeq += 1
   runSeq += 1
   saving.value = false
-  running.value = false
+  running.value = pendingRuns.has(targetPlanId)
   addDialogVisible.value = false
   sourceDialogVisible.value = false
   loadingPlan.value = true
