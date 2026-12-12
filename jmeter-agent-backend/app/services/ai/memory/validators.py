@@ -52,6 +52,12 @@ _COMPARISON = re.compile(
     r"|threshold|limit|expected|goal", re.IGNORECASE)
 _OVERALL = re.compile(r"整体|总体|全部请求|所有请求|全局|overall|in\s+total|all\s+requests", re.IGNORECASE)
 _SEGMENT_END = re.compile(r"[，,、]")
+_CONTINUATION_ONLY = re.compile(
+    r'^(?:[\s,;:、，；：\-–—/|()（）\[\]【】]+'
+    r'|\b(?:and|or|with|plus|while|whereas|then|also|vs\.?|versus|to|at|of|for|in|is|was|are|were|the|a|an)\b'
+    r'|(?:和|与|及|以及|同时|且|并|并且|而|但|但是|其中|其|为|是|的))*$',
+    re.I,
+)
 _AFTER_CONJUNCTION = re.compile(r"\b(?:and|but|while|whereas|versus|vs\.?)\b|而|但|且|以及|对比|相比", re.I)
 _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|其中|整体|总体))")
 
@@ -652,6 +658,10 @@ class FactValidator:
             own_before_start = max(clause_start + seg_rel_start, prev_span_end)
             own_before = analysis_text[own_before_start:span.start]
             listed = label is not None and self._named_label(fact, segment) is None
+            if listed and not _CONTINUATION_ONLY.match(own_before):
+                # Segment introduces an unmeasured label name rather than continuing the prior label.
+                label = None
+                listed = False
             explicit_overall = bool(_OVERALL.search(before)) or span.table_overall
 
             # Resolve run subject separately from metric scope (overall vs label) before deciding whether to skip.

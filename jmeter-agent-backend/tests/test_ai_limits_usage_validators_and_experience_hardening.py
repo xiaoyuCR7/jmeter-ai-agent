@@ -381,6 +381,7 @@ def test_experience_per_project_locks_do_not_block_unrelated_project(monkeypatch
     entered_save = threading.Event()
     release_save = threading.Event()
     deleted_projects = []
+    save_wait_timed_out = threading.Event()
 
     class FakeStore:
         def get(self, doc_id):
@@ -388,7 +389,8 @@ def test_experience_per_project_locks_do_not_block_unrelated_project(monkeypatch
 
         def add(self, doc):
             entered_save.set()
-            assert release_save.wait(timeout=2.0)
+            if not release_save.wait(timeout=2.0):
+                save_wait_timed_out.set()
 
         def delete_project(self, project_id, doc_types=None):
             deleted_projects.append(project_id)
@@ -404,7 +406,43 @@ def test_experience_per_project_locks_do_not_block_unrelated_project(monkeypatch
         assert entered_save.wait(timeout=2.0)
         # Unrelated project B cleanup must complete without waiting for project A's save.
         assert experience.forget_project('proj-b') == 1
+        assert not save_wait_timed_out.is_set()
         assert deleted_projects == ['proj-b']
     finally:
         release_save.set()
         t.join(timeout=2.0)
+
+
+def test_validator_rejects_unmeasured_second_label_instead_of_reusing_prior_label():
+    streaming = SimpleNamespace(
+        total_streaming_samples=1,
+        ttft_avg_ms=None,
+        ttft_max_ms=None,
+        ttft_p95_ms=None,
+        ttft_percentiles={},
+        tpot_avg_ms=None,
+        tpot_p95_ms=None,
+        tpot_percentiles={},
+        tokens_per_sec=None,
+        per_stream_tokens_per_sec_avg=None,
+        stream_interruption_rate=None,
+        per_label={'checkout': {'ttft_avg': 42.0}},
+    )
+    fact = SimpleNamespace(
+        execution_id='exec-unmeasured-label',
+        summary=None,
+        raw_summary=None,
+        total_requests=1,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=50.0,
+        max_response_time=50.0,
+        percentiles={},
+        throughput=10.0,
+        per_label={'checkout': {'count': 1, 'avg_response_time': 50.0}},
+        streaming_metrics=streaming,
+        comparison_context=None,
+    )
+    validator = FactValidator()
+    res = validator.validate('checkout average TTFT 42 ms, login average TTFT 42 ms', fact)
+    assert res.missing_fields == ['ttft_avg']
