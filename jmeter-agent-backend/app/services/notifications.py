@@ -203,6 +203,12 @@ def _enabled(event: str) -> bool:
     }[event]
 
 
+def _metric_percentile(direct, fallback):
+    if direct is not None and (direct != 0 or fallback is None):
+        return direct
+    return fallback
+
+
 def _key_metrics(summary: dict) -> dict:
     percentiles = summary.get('percentiles') if isinstance(summary.get('percentiles'), dict) else {}
     p95 = summary.get('p95_response_time')
@@ -210,8 +216,8 @@ def _key_metrics(summary: dict) -> dict:
     metrics = {
         'total_requests': summary.get('total_requests'),
         'avg_response_time': summary.get('avg_response_time'),
-        'p95_response_time': p95 if p95 is not None else percentiles.get('p95'),
-        'p99_response_time': p99 if p99 is not None else percentiles.get('p99'),
+        'p95_response_time': _metric_percentile(p95, percentiles.get('p95')),
+        'p99_response_time': _metric_percentile(p99, percentiles.get('p99')),
         'error_rate': summary.get('error_rate'),
         'throughput': summary.get('throughput'),
     }
