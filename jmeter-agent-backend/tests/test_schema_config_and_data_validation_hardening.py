@@ -58,7 +58,8 @@ def test_load_user_model_configs_filters_non_dict_and_non_list(monkeypatch, tmp_
     assert config_mod.load_user_model_configs() == []
 
     cfg.write_text(json.dumps(["bad", 123, {"id": "ok", "provider": "openai"}]), encoding="utf-8")
-    assert config_mod.load_user_model_configs() == [{"id": "ok", "provider": "openai"}]
+    assert config_mod.load_user_model_configs() == []
+    assert config_mod.get_all_model_configs() == []
 
 
 @pytest.mark.asyncio
@@ -208,3 +209,22 @@ async def test_mixed_models_json_list_rejected_on_write(tmp_path, monkeypatch):
         await model_routes.delete_model_config("m1")
     assert del_exc.value.status_code == 500
     assert cfg_file.read_text(encoding="utf-8") == original_content
+
+
+@pytest.mark.asyncio
+async def test_delete_model_config_invalidates_cache_even_when_file_corrupt(monkeypatch, tmp_path):
+    from app.api import model_routes
+
+    cfg = tmp_path / "models.json"
+    cfg.write_text("{corrupt json", encoding="utf-8")
+    monkeypatch.setattr(config_mod.settings, "AI_MODELS_CONFIG_FILE", str(cfg))
+    invalidated = []
+
+    async def fake_invalidate(*ids):
+        invalidated.extend(ids)
+
+    monkeypatch.setattr(model_routes.AIAdapterFactory, "invalidate", fake_invalidate)
+    with pytest.raises(HTTPException) as exc:
+        await model_routes.delete_model_config("m1")
+    assert exc.value.status_code == 500
+    assert "m1" in invalidated

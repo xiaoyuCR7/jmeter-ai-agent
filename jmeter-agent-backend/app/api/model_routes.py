@@ -112,12 +112,22 @@ async def add_model_config(model: AIModelConfig):
 @router.put("/ai/model-configs/{model_id}")
 async def update_model_config(model_id: str, model: AIModelConfig):
     """更新 AI 模型配置"""
-    if not any(c.get("id") == model_id for c in _load_writable_model_configs()):
+    invalidated_ids = (model_id, model.id) if model.id != model_id else (model_id,)
+    try:
+        initial_configs = _load_writable_model_configs()
+    except HTTPException:
+        await AIAdapterFactory.invalidate(*invalidated_ids)
+        raise
+    if not any(c.get("id") == model_id for c in initial_configs):
         raise HTTPException(status_code=404, detail="Model config not found")
     merged = _load_and_merge_model_config(model_id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
-        configs = _load_writable_model_configs()
+        try:
+            configs = _load_writable_model_configs()
+        except HTTPException:
+            await AIAdapterFactory.invalidate(*invalidated_ids)
+            raise
         if model.id != model_id and any(c.get("id") == model.id for c in configs):
             raise HTTPException(status_code=409, detail="Model config ID already exists")
         for i, config in enumerate(configs):
@@ -141,7 +151,11 @@ async def update_model_config(model_id: str, model: AIModelConfig):
 async def delete_model_config(model_id: str):
     """删除 AI 模型配置"""
     async with _model_config_lock:
-        configs = _load_writable_model_configs()
+        try:
+            configs = _load_writable_model_configs()
+        except HTTPException:
+            await AIAdapterFactory.invalidate(model_id)
+            raise
         configs = [c for c in configs if c.get("id") != model_id]
         save_user_model_configs(configs)
     await AIAdapterFactory.invalidate(model_id)
