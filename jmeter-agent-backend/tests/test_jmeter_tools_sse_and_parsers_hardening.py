@@ -1,6 +1,8 @@
 """Regression tests for jmeter tool read_test_log, report_parser, sse_parser, run_guard, and distributed_executor."""
 
 import asyncio
+import os
+import sys
 import zlib
 
 import pytest
@@ -129,6 +131,7 @@ async def test_distributed_executor_rejects_oversized_explicit_remote_engines(mo
     assert captured['remote_engines'] == ['10.0.0.1', '10.0.0.2']
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX unlink-while-open semantics')
 @pytest.mark.asyncio
 async def test_read_test_log_reads_opened_descriptor_across_unlink_and_replace(tmp_path, monkeypatch):
     monkeypatch.setattr('app.core.config.safe_path', lambda p: p)
@@ -145,3 +148,14 @@ async def test_read_test_log_reads_opened_descriptor_across_unlink_and_replace(t
     monkeypatch.setattr(jmeter_tools.asyncio, 'to_thread', replacing_to_thread)
     res = await jmeter_tools.read_test_log(str(log_file), lines=2)
     assert res == {'log': 'original-line-1\noriginal-line-2\n', 'line_count': 2}
+
+
+@pytest.mark.skipif(sys.platform == 'win32' or not hasattr(os, 'mkfifo'), reason='POSIX FIFO required')
+@pytest.mark.asyncio
+async def test_read_test_log_rejects_fifo_without_blocking(tmp_path, monkeypatch):
+    monkeypatch.setattr('app.core.config.safe_path', lambda p: p)
+    fifo_path = tmp_path / 'pipe.log'
+    os.mkfifo(fifo_path)
+    res = await asyncio.wait_for(jmeter_tools.read_test_log(str(fifo_path), lines=5), timeout=1.0)
+    assert 'error' in res
+    assert res['log'] == ''

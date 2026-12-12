@@ -2,6 +2,7 @@
 
 import os
 import stat
+import threading
 import asyncio
 import logging
 from typing import Optional
@@ -252,19 +253,56 @@ async def read_test_log(log_path: str, lines: int = 100) -> dict:
     except ValueError as e:
         return {"error": str(e), "log": ""}
 
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        stream = open(log_path, "rb")
+        fd = os.open(log_path, open_flags)
     except OSError as e:
         return {"error": str(e), "log": ""}
 
     try:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
             return {"error": f"Log file not found: {log_path}", "log": ""}
-        content = await asyncio.to_thread(_report_parser._read_log_stream, stream, lines)
-    except (ValueError, OSError) as e:
+        stream = os.fdopen(fd, "rb")
+    except OSError as e:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         return {"error": str(e), "log": ""}
-    finally:
-        stream.close()
+
+    close_lock = threading.Lock()
+    worker_claimed = False
+
+    def _read_and_close() -> str:
+        nonlocal worker_claimed
+        with close_lock:
+            if worker_claimed:
+                return ""
+            worker_claimed = True
+        try:
+            return _report_parser._read_log_stream(stream, lines)
+        finally:
+            stream.close()
+
+    def _close_if_unclaimed() -> None:
+        nonlocal worker_claimed
+        should_close = False
+        with close_lock:
+            if not worker_claimed:
+                worker_claimed = True
+                should_close = True
+        if should_close:
+            stream.close()
+
+    try:
+        content = await asyncio.to_thread(_read_and_close)
+    except (ValueError, OSError) as e:
+        _close_if_unclaimed()
+        return {"error": str(e), "log": ""}
+    except BaseException:
+        _close_if_unclaimed()
+        raise
     return {"log": content, "line_count": len(content.splitlines())}
 
 
