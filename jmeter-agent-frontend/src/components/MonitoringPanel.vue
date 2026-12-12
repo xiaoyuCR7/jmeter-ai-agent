@@ -218,7 +218,11 @@ async function remove() {
     } catch { return }
     if (!isCurrent()) return
     const prev = saveChains.get(id) || Promise.resolve()
-    const run = prev.then(() => api.deleteMonitoring(id))
+    const run = prev.then(async () => {
+      await api.deleteMonitoring(id)
+      if (!isCurrent()) return
+      await load()
+    })
     const settled = run.then(() => {}, () => {})
     saveChains.set(id, settled)
     settled.finally(() => {
@@ -226,8 +230,6 @@ async function remove() {
     })
     try {
       await run
-      if (!isCurrent()) return
-      await load()
     } catch (e: any) {
       if (!isCurrent()) return
       ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
