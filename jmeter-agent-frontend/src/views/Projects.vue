@@ -199,6 +199,7 @@ function openCreate() {
 }
 
 async function create() {
+  if (creating.value) return
   if (!form.value.name.trim()) {
     ElMessage.warning(L('请填写项目名称', 'Enter a project name'))
     return
@@ -210,18 +211,25 @@ async function create() {
       description: form.value.description.trim() || null,
       environment: { base_url: form.value.base_url.trim(), variables: {}, headers: {} },
     })
+    if (disposed) return
     createVisible.value = false
     await loadProjects()
+    if (disposed) return
     router.push(`/projects/${res.data?.id || res.data}/requirements`)
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || L('创建失败', 'Create failed'))
+    if (!disposed) {
+      ElMessage.error(e.response?.data?.detail || L('创建失败', 'Create failed'))
+    }
   } finally {
-    creating.value = false
+    if (!disposed) {
+      creating.value = false
+    }
   }
 }
 
 async function onDeleted() {
   await loadProjects()
+  if (disposed) return
   router.replace('/projects')
 }
 

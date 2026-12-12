@@ -113,6 +113,8 @@ async function load() {
 const router = useRouter()
 
 async function verify(hyp: any) {
+  if (busy.value) return
+  const executionId = props.executionId
   try {
     await ElMessageBox.confirm(
       L(`将按预测的负载重新运行这条假设的测试计划：${hyp.prediction}。运行结束后程序自动判定。`,
@@ -121,20 +123,25 @@ async function verify(hyp: any) {
   } catch {
     return
   }
+  if (disposed || props.executionId !== executionId || busy.value) return
   busy.value = hyp.id
   try {
     const run = (await api.startVerificationRun(hyp.id)).data
+    if (disposed || props.executionId !== executionId) return
     ElMessage.success(L('验证运行已开始', 'The check run has started'))
     router.push(`/executions/${run.id}`)
   } catch (e: any) {
+    if (disposed || props.executionId !== executionId) return
     const detail = e.response?.data?.detail
     ElMessage.error((typeof detail === 'string' ? detail : detail?.message) || L('无法开始验证运行', 'Could not start the check run'))
   } finally {
-    busy.value = ''
+    if (!disposed && busy.value === hyp.id) busy.value = ''
   }
 }
 
 async function decide(hyp: any, status: 'confirmed' | 'refuted' | 'deprecated') {
+  if (busy.value) return
+  const executionId = props.executionId
   let note = ''
   try {
     note = (await ElMessageBox.prompt(L('写一句依据，之后的报告会看到它（可留空）', 'Say why; later reports will see it (optional)'),
@@ -142,17 +149,23 @@ async function decide(hyp: any, status: 'confirmed' | 'refuted' | 'deprecated') 
   } catch {
     return
   }
+  if (disposed || props.executionId !== executionId || busy.value) return
   busy.value = hyp.id
   try {
-    Object.assign(hyp, (await api.decideHypothesis(hyp.id, status, note)).data)
+    const updated = (await api.decideHypothesis(hyp.id, status, note)).data
+    if (disposed || props.executionId !== executionId) return
+    Object.assign(hyp, updated)
   } catch (e: any) {
+    if (disposed || props.executionId !== executionId) return
     ElMessage.error(e.response?.data?.detail || L('保存判定失败', 'Could not save the decision'))
   } finally {
-    busy.value = ''
+    if (!disposed && busy.value === hyp.id) busy.value = ''
   }
 }
 
 async function retire(lesson: any) {
+  if (busy.value) return
+  const executionId = props.executionId
   let reason = ''
   try {
     reason = (await ElMessageBox.prompt(L('停用后它不再进入报告，可以在设置的“记忆”里恢复。原因（可留空）：',
@@ -161,14 +174,17 @@ async function retire(lesson: any) {
   } catch {
     return
   }
+  if (disposed || props.executionId !== executionId || busy.value) return
   busy.value = lesson.id
   try {
     await api.setLessonStatus(lesson.id, 'retired', reason)
+    if (disposed || props.executionId !== executionId) return
     lessons.value = lessons.value.filter(item => item.id !== lesson.id)
   } catch (e: any) {
+    if (disposed || props.executionId !== executionId) return
     ElMessage.error(e.response?.data?.detail || L('停用失败', 'Could not retire it'))
   } finally {
-    busy.value = ''
+    if (!disposed && busy.value === lesson.id) busy.value = ''
   }
 }
 
