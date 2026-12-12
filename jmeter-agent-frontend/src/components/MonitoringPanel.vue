@@ -71,6 +71,10 @@
   </el-card>
 </template>
 
+<script lang="ts">
+const saveChains = new Map<string, Promise<void>>()
+</script>
+
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -105,7 +109,6 @@ let saveToken = 0
 let removeToken = 0
 let removing = false
 let loadedProjectId: string | null = null
-const saveChains = new Map<string, Promise<void>>()
 onUnmounted(() => { disposed = true; loadSeq++; projectGen++; testSeq++; saveToken++; removeToken++ })
 
 async function load() {
@@ -146,8 +149,8 @@ function addPreset(key: string) {
 }
 
 async function test() {
-  if (testing.value) return
   const id = props.projectId
+  if (testing.value || loadedProjectId !== id) return
   const seq = ++testSeq
   testing.value = true
   try {
@@ -170,6 +173,7 @@ async function save() {
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
   const payload: MonitoringConfig = {
     ...draft.value,
+    prometheus_url: draft.value.prometheus_url,
     queries: draft.value.queries.map(q => ({ ...q })),
   }
   saving.value = true
@@ -214,25 +218,20 @@ async function remove() {
     } catch { return }
     if (!isCurrent()) return
     const prev = saveChains.get(id) || Promise.resolve()
-    const run = prev.then(async () => {
-      try {
-        await api.deleteMonitoring(id)
-        if (isCurrent()) {
-          await load()
-        } else if (!disposed && id === props.projectId && !dirty.value) {
-          load()
-        }
-      } catch (e: any) {
-        if (!isCurrent()) return
-        ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
-      }
-    })
-    const settled = run.catch(() => {})
+    const run = prev.then(() => api.deleteMonitoring(id))
+    const settled = run.then(() => {}, () => {})
     saveChains.set(id, settled)
     settled.finally(() => {
       if (saveChains.get(id) === settled) saveChains.delete(id)
     })
-    await run
+    try {
+      await run
+      if (!isCurrent()) return
+      await load()
+    } catch (e: any) {
+      if (!isCurrent()) return
+      ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
+    }
   } finally {
     if (isCurrent()) removing = false
   }
