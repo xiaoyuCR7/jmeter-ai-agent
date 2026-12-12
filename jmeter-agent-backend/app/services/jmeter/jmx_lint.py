@@ -22,7 +22,7 @@ _PLACEHOLDER = re.compile(r'(?<!\$)\{[^{}/]+\}')
 _SCRIPTED = ('JSR223', 'BeanShell', 'BSF')
 _LOGIN = re.compile(r'login|signin|sign-in|token|auth', re.IGNORECASE)
 _DEFINING_PROPS = {'JSONPostProcessor': 'JSONPostProcessor.referenceNames', 'RegexExtractor': 'RegexExtractor.refname',
-                   'BoundaryExtractor': 'BoundaryExtractor.refname', 'XPath2Extractor': 'XPath2Extractor.refname',
+                   'BoundaryExtractor': 'BoundaryExtractor.refname', 'XPath2Extractor': ('XPathExtractor2.refname', 'XPath2Extractor.refname'),
                    'XPathExtractor': 'XPathExtractor.refname', 'CSVDataSet': 'variableNames',
                    'RandomVariableConfig': 'variableName', 'CounterConfig': 'CounterConfig.name'}
 
@@ -49,7 +49,14 @@ def _names_in(element) -> set[str]:
     """Variable names an element defines."""
     tag = element.tag
     if tag in _DEFINING_PROPS:
-        return {name.strip() for name in re.split(r'[,;]', _prop(element, _DEFINING_PROPS[tag])) if name.strip()}
+        props = _DEFINING_PROPS[tag]
+        prop_names = props if isinstance(props, tuple) else (props,)
+        return {
+            name.strip()
+            for prop_name in prop_names
+            for name in re.split(r'[,;]', _prop(element, prop_name))
+            if name.strip()
+        }
     if tag == 'Arguments' or element.get('testclass') == 'Arguments':
         return {item.get('name') for item in element.iter('elementProp') if item.get('name')}
     if tag == 'TestPlan':
@@ -209,13 +216,14 @@ def lint(content) -> list[dict]:
 
 def _number(element, name: str) -> int:
     text = _prop(element, name)
-    return int(text) if text.lstrip('-').isdigit() else 0
+    body = text[1:] if text.startswith('-') else text
+    return int(text) if body.isascii() and body.isdigit() else 0
 
 
 def _literal_int(element, name: str) -> Optional[int]:
     """A plain integer property, or ``None`` when it is missing or not a literal (``${users}``)."""
     text = _prop(element, name)
-    return int(text) if text.isdigit() else None
+    return int(text) if text.isdecimal() else None
 
 
 def _loop_count(group) -> Optional[int]:
@@ -237,7 +245,7 @@ def _loop_state(group) -> tuple[str, Optional[int]]:
     loops = _prop(controller, 'LoopController.loops')
     if _prop(controller, 'LoopController.continue_forever').lower() == 'true' or loops == '-1':
         return 'infinite', None
-    if loops.isdigit() and int(loops) > 0:
+    if loops.isdecimal() and int(loops) > 0:
         return 'count', int(loops)
     if loops:
         return 'unknown', None
@@ -401,6 +409,8 @@ def executed_load(content) -> dict:
     ramp = _literal_int(group, 'ThreadGroup.ramp_time')
     if ramp is not None:
         result['ramp_up_seconds'] = ramp
+    elif _prop(group, 'ThreadGroup.ramp_time'):
+        unresolved.append('ramp_up_seconds')
     scheduled = _prop(group, 'ThreadGroup.scheduler').lower() == 'true'
     if not scheduled:
         result['duration_seconds'] = 0
@@ -408,6 +418,8 @@ def executed_load(content) -> dict:
         duration = _literal_int(group, 'ThreadGroup.duration')
         if duration is not None:
             result['duration_seconds'] = duration
+        elif _prop(group, 'ThreadGroup.duration'):
+            unresolved.append('duration_seconds')
     state, count = _loop_state(group)
     if state == 'count':
         result['iterations'] = count
@@ -432,7 +444,7 @@ def planned_load(content) -> list[dict]:
         for group in root.iter(tag):
             if group.get('enabled') == 'false':
                 continue
-            number = lambda name: int(_prop(group, name)) if _prop(group, name).isdigit() else 0
+            number = lambda name: int(_prop(group, name)) if _prop(group, name).isdecimal() else 0
             groups.append({'name': group.get('testname', ''), 'kind': tag, 'threads': number('ThreadGroup.num_threads'),
                            'ramp_seconds': number('ThreadGroup.ramp_time'), 'delay_seconds': number('ThreadGroup.delay'),
                            'duration_seconds': number('ThreadGroup.duration')})
@@ -455,7 +467,7 @@ def _without_threads(content: str) -> str:
     return ET.tostring(root, encoding='unicode')
 
 
-def load_check(content: str) -> dict:
+def load_check(content: str, *, allow_risky: bool = False) -> dict:
     """Have JMeter load the plan with no threads, so nothing is sent anywhere.
 
     ``checked`` is False where JMeter is not installed locally, as in container mode:
@@ -470,6 +482,15 @@ def load_check(content: str) -> dict:
         zeroed = _without_threads(content)
     except ET.ParseError as error:
         return {'checked': True, 'ok': False, 'error': str(error)[:300]}
+    if not allow_risky:
+        from app.services.jmeter import script_risk
+        if script_risk.scan(zeroed.encode('utf-8')):
+            return {
+                'checked': False,
+                'ok': None,
+                'risk_skipped': True,
+                'error': 'Skipped local JMeter load check: plan contains risky scripts, functions, or file references',
+            }
     with tempfile.TemporaryDirectory(prefix='jmx-check-') as folder:
         plan, log = os.path.join(folder, 'plan.jmx'), os.path.join(folder, 'jmeter.log')
         with open(plan, 'w', encoding='utf-8') as stream:
@@ -513,4 +534,16 @@ def check(content: str, expected: tuple[str, ...] = ()) -> tuple[list[dict], lis
         if loaded['checked'] and not loaded['ok']:
             failures = [_issue('error', 'jmeter_load', tr(f"JMeter 无法加载：{loaded['error']}",
                                                                f"JMeter cannot load the plan: {loaded['error']}"))]
+        elif loaded.get('risk_skipped'):
+            issue = _issue(
+                'warning' if 'jmeter_load_risk_skipped' in expected else 'error',
+                'jmeter_load_risk_skipped',
+                tr(
+                    f"已跳过本地 JMeter 加载校验（计划包含高风险脚本、函数或文件引用，未验证可加载性）：{loaded['error']}",
+                    f"Skipped local JMeter load check (plan contains risky scripts, functions, or file references; loadability unverified): {loaded['error']}",
+                ),
+            )
+            issues.append(issue)
+            if issue['severity'] == 'error':
+                failures = [issue]
     return failures, issues

@@ -698,7 +698,7 @@ class JMXGenerator:
 
         sp3 = ET.SubElement(elem, "stringProp")
         sp3.set("name", "JSONPostProcessor.match_numbers")
-        sp3.text = str(extraction.match_number or 1)
+        sp3.text = str(1 if extraction.match_number is None else extraction.match_number)
 
         sp4 = ET.SubElement(elem, "stringProp")
         sp4.set("name", "JSONPostProcessor.defaultValues")
@@ -730,7 +730,7 @@ class JMXGenerator:
 
         sp5 = ET.SubElement(elem, "stringProp")
         sp5.set("name", "RegexExtractor.match_number")
-        sp5.text = str(extraction.match_number or 1)
+        sp5.text = str(1 if extraction.match_number is None else extraction.match_number)
 
         sp6 = ET.SubElement(elem, "stringProp")
         sp6.set("name", "RegexExtractor.default")
@@ -765,7 +765,7 @@ class JMXGenerator:
 
         sp4 = ET.SubElement(elem, "stringProp")
         sp4.set("name", "BoundaryExtractor.match_number")
-        sp4.text = str(extraction.match_number or 1)
+        sp4.text = str(1 if extraction.match_number is None else extraction.match_number)
 
         sp5 = ET.SubElement(elem, "stringProp")
         sp5.set("name", "BoundaryExtractor.default")
@@ -780,20 +780,20 @@ class JMXGenerator:
         elem.set("enabled", "true")
 
         sp = ET.SubElement(elem, "stringProp")
-        sp.set("name", "XPath2Extractor.refname")
+        sp.set("name", "XPathExtractor2.refname")
         sp.text = extraction.ref_name
 
         sp2 = ET.SubElement(elem, "stringProp")
-        sp2.set("name", "XPath2Extractor.xpathQuery")
+        sp2.set("name", "XPathExtractor2.xpathQuery")
         sp2.text = extraction.expression
 
         sp3 = ET.SubElement(elem, "stringProp")
-        sp3.set("name", "XPath2Extractor.default")
+        sp3.set("name", "XPathExtractor2.default")
         sp3.text = extraction.default_value or "NOT_FOUND"
 
         sp4 = ET.SubElement(elem, "stringProp")
-        sp4.set("name", "XPath2Extractor.matchNumber")
-        sp4.text = str(extraction.match_number or 1)
+        sp4.set("name", "XPathExtractor2.matchNumber")
+        sp4.text = str(1 if extraction.match_number is None else extraction.match_number)
 
     def _create_header_extractor(self, parent: ET.Element, extraction):
         """Extract a value from a response header (uses Regex Extractor in header mode)."""
@@ -1074,7 +1074,8 @@ class JMXGenerator:
         ET.SubElement(parent, "hashTree")
     
     def save_jmx(self, content: str, name: Optional[str] = None,
-                 project_id: Optional[str] = None, plan_id: Optional[str] = None) -> str:
+                 project_id: Optional[str] = None, plan_id: Optional[str] = None,
+                 exclusive: bool = False) -> str:
         """保存JMX文件，返回文件路径。
 
         Args:
@@ -1099,6 +1100,21 @@ class JMXGenerator:
         if os.path.dirname(os.path.realpath(filepath)) != os.path.realpath(project_dir):
             raise ValueError('JMX filename must remain within its project')
         os.makedirs(project_dir, exist_ok=True)
+
+        if exclusive:
+            # Fail if the name already exists, including a symlink, so a generated id cannot replace
+            # another plan's file. A partial write is removed because this request created it.
+            fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            except Exception:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                raise
+            return filepath
 
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(content)

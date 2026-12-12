@@ -7,7 +7,6 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional
 
-from app.core.config import settings
 from app.core.errors import ServiceError
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -25,7 +24,10 @@ from app.services.jmeter.environment import ProductionRunNeedsConfirmation
 from app.services.storage import store
 from app.services.execution_lifecycle import active_environment
 from app.services import trial_run
-from app.api.shared import DEFAULT_PROJECT_ID, _approval_needed, _delete_test_plan_from_db, _persist_test_plan, ensure_default_project
+from app.api.shared import (
+    DEFAULT_PROJECT_ID, _approval_needed, _delete_test_plan_from_db, _persist_test_plan,
+    dispose_contained_jmx, ensure_default_project,
+)
 from app.core.text import tr
 
 logger = logging.getLogger(__name__)
@@ -169,10 +171,25 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
         if failures or (loaded and loaded['checked'] and not loaded['ok']):
             raise HTTPException(status_code=422, detail=jmx_lint.describe(failures) or tr(f"JMeter 无法加载：{loaded['error']}", f"JMeter cannot load the plan: {loaded['error']}"))
 
-        # Save JMX under project directory
-        plan_id = str(uuid.uuid4())[:8]
-        plan_name = f"{request.test_config.test_type.value}_test_{plan_id}"
-        jmx_path = generator.save_jmx(jmx_content, name=plan_name, project_id=project_id, plan_id=plan_id)
+        # Save JMX under project directory. The id is only 8 hex characters and the file is created
+        # exclusively, so a collision with a plan already on disk cannot overwrite or delete that file.
+        plan_id = None
+        jmx_path = None
+        for _attempt in range(8):
+            candidate = uuid.uuid4().hex[:8]
+            if candidate in store.test_plans:
+                continue
+            plan_name = f"{request.test_config.test_type.value}_test_{candidate}"
+            try:
+                jmx_path = generator.save_jmx(
+                    jmx_content, name=plan_name, project_id=project_id, plan_id=candidate, exclusive=True,
+                )
+            except FileExistsError:
+                continue
+            plan_id = candidate
+            break
+        else:
+            raise HTTPException(status_code=409, detail="Could not reserve a new test plan file")
 
         info = TestPlanInfo(
             id=plan_id,
@@ -189,11 +206,7 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
         try:
             await _persist_test_plan(info)
         except Exception:
-            try:
-                if os.path.isfile(jmx_path):
-                    os.remove(jmx_path)
-            except OSError:
-                pass
+            _release_unregistered_jmx(jmx_path)
             raise
         return info
     except (HTTPException, ServiceError):
@@ -242,25 +255,39 @@ async def delete_test_plan(plan_id: str):
         if plan is None:
             raise HTTPException(status_code=404, detail="Test plan not found")
         await _delete_test_plan_from_db(plan_id)
-        if plan.jmx_path and (os.path.islink(plan.jmx_path) or os.path.isfile(plan.jmx_path)):
-            plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
-            if os.path.islink(plan.jmx_path):
-                link_parent = os.path.realpath(os.path.dirname(os.path.abspath(plan.jmx_path)))
-                try:
-                    parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
-                except ValueError:
-                    parent_inside = False
-                if parent_inside:
-                    os.unlink(plan.jmx_path)
-            else:
-                real_jmx = os.path.realpath(plan.jmx_path)
-                try:
-                    inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
-                except ValueError:
-                    inside = False
-                if inside:
-                    os.remove(real_jmx)
-    return {"success": True}
+        retained = dispose_contained_jmx(plan.jmx_path)
+    result = {"success": True}
+    if retained:
+        result["retained_paths"] = [retained]
+    return result
+
+
+def _release_unregistered_jmx(path: str | None) -> None:
+    """Remove a file this request created when registration did not keep it.
+
+    A path that still belongs to a registered plan is left alone. Generation opens the destination
+    with O_EXCL, so this never deletes a file that already existed when the request started.
+    """
+    if not path or os.path.islink(path) or not os.path.isfile(path):
+        return
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return
+    for existing in store.test_plans.values():
+        other = getattr(existing, "jmx_path", None)
+        if not other:
+            continue
+        try:
+            if os.path.realpath(other) == real:
+                logger.warning("Kept %s because plan %s is still registered there", path, existing.id)
+                return
+        except OSError:
+            continue
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 @router.put("/test-plans/{plan_id}/tree")

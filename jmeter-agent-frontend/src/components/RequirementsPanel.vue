@@ -202,6 +202,7 @@ async function loadModels() {
 }
 
 let removing = false
+let confirming = false
 watch(() => props.projectId, () => {
   projectGen++
   extractToken++
@@ -224,26 +225,34 @@ async function onFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
-  if (file.size > 2 * 1024 * 1024) {
-    ElMessage.error(L('文件超过 2MB，请只粘贴性能相关段落', 'File exceeds 2 MB; paste only the performance section'))
-  } else {
-    const text = await file.text()
-    if (disposed) return
-    docText.value = text
-    sourceName.value = file.name
+  try {
+    if (file.size > 2 * 1024 * 1024) {
+      ElMessage.error(L('文件超过 2MB，请只粘贴性能相关段落', 'File exceeds 2 MB; paste only the performance section'))
+    } else {
+      const text = await file.text()
+      if (disposed) return
+      docText.value = text
+      sourceName.value = file.name
+    }
+  } catch {
+    if (!disposed) ElMessage.error(L('读取文件失败', 'Failed to read file'))
+  } finally {
+    input.value = ''
   }
-  input.value = ''
 }
 
 async function extract() {
-  if (extracting.value) return
+  if (extracting.value || confirming) return
   const id = props.projectId
   const gen = projectGen
   if (dirty.value && draft.value.items.length) {
+    confirming = true
     try {
       await ElMessageBox.confirm(L('提取结果会替换当前未保存的编辑，继续吗？', 'The draft will replace your unsaved edits. Continue?'),
         L('替换草稿', 'Replace draft'), { type: 'warning' })
-    } catch { return }
+    } catch { return } finally {
+      confirming = false
+    }
   }
   if (disposed || gen !== projectGen || id !== props.projectId || extracting.value) return
   const token = ++extractToken
@@ -308,13 +317,16 @@ async function save() {
 }
 
 async function remove() {
-  if (removing) return
+  if (removing || confirming) return
   const id = props.projectId
   const gen = projectGen
+  confirming = true
   try {
     await ElMessageBox.confirm(L('清空后报告将改用默认阈值，确定吗？', 'Reports will fall back to default thresholds. Clear?'),
       L('清空性能需求', 'Clear requirements'), { type: 'warning' })
-  } catch { return }
+  } catch { return } finally {
+    confirming = false
+  }
   if (disposed || gen !== projectGen || id !== props.projectId || removing) return
   const token = ++removeToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === removeToken

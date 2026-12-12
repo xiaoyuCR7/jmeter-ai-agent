@@ -1244,7 +1244,7 @@ def _response_shape(importer: 'OpenAPIImporter', ep: ParsedEndpoint, spec: dict)
     """
     if not isinstance(ep.responses, dict):
         return None
-    codes = sorted(code for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300)
+    codes = sorted((code for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300), key=int)
     if not codes:
         return None
     try:

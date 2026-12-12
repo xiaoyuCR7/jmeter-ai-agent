@@ -230,7 +230,9 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
     raw_base_url = environment.get('base_url') or ''
     stripped_base_url = raw_base_url.strip()
     target = _origin(stripped_base_url)
-    if raw_base_url and target is None:
+    if (isinstance(raw_base_url, str) and raw_base_url != '' and not stripped_base_url) or (
+        stripped_base_url and target is None
+    ):
         raise ValueError(tr(
             f'环境地址「{raw_base_url}」不合法，已中止应用环境配置',
             f'Environment base_url "{raw_base_url}" is invalid; aborting environment application'))
@@ -251,9 +253,10 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
     if target is not None:
         known = [target]
         for other_url in other_base_urls:
-            if not other_url:
+            stripped_other = other_url.strip() if isinstance(other_url, str) else ''
+            if not stripped_other:
                 continue
-            other_origin = _origin(other_url.strip())
+            other_origin = _origin(stripped_other)
             if other_origin is None:
                 raise ValueError(tr(
                     f'其他环境地址「{other_url}」不合法，已中止应用环境配置',
@@ -262,7 +265,7 @@ def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tupl
         applied['hosts_replaced'], applied['note'] = _retarget_hosts(root, target, known)
         if applied['hosts_replaced']:
             _sync_pinned_dns_for_retargeted_plan(
-                root, tree, target, environment.get('base_url') or '', applied['hosts_replaced']
+                root, tree, target, stripped_base_url, applied['hosts_replaced']
             )
     if headers:
         applied['plan_headers_overridden'] = _override_plan_headers(root, {name.lower() for name in headers})

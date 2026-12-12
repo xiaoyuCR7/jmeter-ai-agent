@@ -267,11 +267,24 @@ class AsyncStreamEngine:
         )
 
         stop_event = asyncio.Event()
-        raw_request_timeout = float(spec.get("request_timeout_seconds") or 60.0)
+        raw_req_val = spec.get("request_timeout_seconds")
+        if isinstance(raw_req_val, bool):
+            raise ValueError("request_timeout_seconds must be a finite number")
+        raw_request_timeout = float(raw_req_val if raw_req_val is not None else 60.0)
         if not math.isfinite(raw_request_timeout):
             raise ValueError("request_timeout_seconds must be a finite number")
         request_timeout = max(1.0, raw_request_timeout)
-        max_connections = int(spec.get("max_connections") or max(concurrency * 2, 20))
+        raw_ft_val = spec.get("first_token_timeout_seconds")
+        if raw_ft_val is not None:
+            if isinstance(raw_ft_val, bool) or not math.isfinite(float(raw_ft_val)):
+                raise ValueError("first_token_timeout_seconds must be a finite number")
+        raw_max_conn = spec.get("max_connections")
+        if isinstance(raw_max_conn, bool):
+            raise ValueError("max_connections must be a positive integer")
+        max_connections = max(
+            1,
+            min(int(raw_max_conn or max(concurrency * 2, 20)), MAX_WORKLOAD_CONCURRENCY * 4),
+        )
         limits = httpx.Limits(
             max_connections=max_connections,
             max_keepalive_connections=max_connections,

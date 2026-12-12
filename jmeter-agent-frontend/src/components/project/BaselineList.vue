@@ -89,6 +89,7 @@ async function load() {
   }
 }
 let mutating = false
+let confirming = false
 watch(() => props.projectId, () => {
   mutating = false
   load()
@@ -113,11 +114,14 @@ async function activate(row: any) {
 }
 
 async function remove(row: any) {
-  if (mutating) return
+  if (mutating || confirming) return
   const id = props.projectId
+  confirming = true
   try {
     await ElMessageBox.confirm(L(`确定删除基线「${row.name}」吗？`, `Delete baseline "${row.name}"?`), L('删除基线', 'Delete baseline'), { type: 'warning' })
-  } catch { return }
+  } catch { return } finally {
+    confirming = false
+  }
   if (disposed || id !== props.projectId || mutating) return
   mutating = true
   try {

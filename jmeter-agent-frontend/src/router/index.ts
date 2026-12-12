@@ -63,7 +63,10 @@ const router = createRouter({
         // Old addresses, kept so bookmarks still land somewhere sensible.
         {
           path: 'test-plans',
-          redirect: to => to.query.projectId ? `/projects/${to.query.projectId}/plans` : '/projects'
+          redirect: to => {
+            const raw = Array.isArray(to.query.projectId) ? to.query.projectId[0] : to.query.projectId
+            return typeof raw === 'string' && raw ? `/projects/${encodeURIComponent(raw)}/plans` : '/projects'
+          }
         },
         { path: 'baselines', redirect: '/projects' },
         { path: 'ai-chat', redirect: '/start' },

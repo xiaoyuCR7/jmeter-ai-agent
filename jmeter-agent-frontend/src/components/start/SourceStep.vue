@@ -94,6 +94,7 @@ const abortActiveReader = () => {
 }
 
 const handleFileChange = (file: UploadFile) => {
+  uploadRef.value?.clearFiles()
   const raw = file.raw
   if (!raw) return
   if (raw.size > 10 * 1024 * 1024) {

@@ -12,7 +12,7 @@
     <div class="section-header">
       <h4>{{ L('性能需求达标', 'Requirements') }}</h4>
       <div class="header-actions">
-        <el-button text size="small" @click="$router.push(`/projects/${projectId}/requirements`)">{{ L('编辑需求', 'Edit requirements') }}</el-button>
+        <el-button text size="small" @click="$router.push(`/projects/${encodeURIComponent(projectId)}/requirements`)">{{ L('编辑需求', 'Edit requirements') }}</el-button>
         <el-button text size="small" :loading="rejudging" @click="rejudge">{{ L('按当前需求重新判定', 'Re-check against current requirements') }}</el-button>
       </div>
     </div>
@@ -60,7 +60,7 @@
         <li v-for="(v, i) in slaResult.violations" :key="i" class="bad">{{ v }}</li>
         <li v-if="!slaResult.violations?.length" class="ok">{{ L('默认阈值全部通过', 'All default thresholds passed') }}</li>
       </ul>
-      <el-button type="primary" text @click="$router.push(`/projects/${projectId}/requirements`)">
+      <el-button type="primary" text @click="$router.push(`/projects/${encodeURIComponent(projectId)}/requirements`)">
         {{ L('从测试文档录入需求 →', 'Add requirements from a test document →') }}
       </el-button>
     </div>
@@ -115,7 +115,7 @@
       </div>
       <div v-if="!server || server.status === 'not_configured'" class="empty">
         <p>{{ L('未配置 Prometheus，AI 只能根据客户端数据推测根因。', 'Prometheus is not configured, so AI can only guess root causes from client-side data.') }}</p>
-        <el-button type="primary" text @click="$router.push(`/projects/${projectId}/settings?section=monitoring`)">
+        <el-button type="primary" text @click="$router.push(`/projects/${encodeURIComponent(projectId)}/settings?section=monitoring`)">
           {{ L('配置服务端监控 →', 'Configure server monitoring →') }}
         </el-button>
       </div>
@@ -250,8 +250,19 @@ const promoting = ref(false)
 const rejudging = ref(false)
 const refreshing = ref(false)
 let disposed = false
-onUnmounted(() => { disposed = true })
+let rejudgeSeq = 0
+let promoteSeq = 0
+let refreshSeq = 0
+onUnmounted(() => {
+  disposed = true
+  rejudgeSeq += 1
+  promoteSeq += 1
+  refreshSeq += 1
+})
 watch(() => props.evidence?.execution_id, () => {
+  rejudgeSeq += 1
+  promoteSeq += 1
+  refreshSeq += 1
   rejudging.value = false
   promoting.value = false
   refreshing.value = false
@@ -261,38 +272,40 @@ watch(() => props.evidence?.execution_id, () => {
 async function rejudge() {
   const executionId = props.evidence?.execution_id
   if (!executionId || rejudging.value) return
+  const seq = ++rejudgeSeq
   rejudging.value = true
   try {
     const res = await api.getExecutionEvidence(executionId)
-    if (disposed || props.evidence?.execution_id !== executionId) return
+    if (disposed || seq !== rejudgeSeq || props.evidence?.execution_id !== executionId) return
     emit('updated', res.data)
     ElMessage.success(L('已按当前需求重新判定', 'Re-checked against the current requirements'))
   } catch (e: any) {
-    if (!disposed && props.evidence?.execution_id === executionId) {
+    if (!disposed && seq === rejudgeSeq && props.evidence?.execution_id === executionId) {
       ElMessage.error(e.response?.data?.detail || L('重新判定失败', 'Re-check failed'))
     }
   } finally {
-    if (!disposed && props.evidence?.execution_id === executionId) rejudging.value = false
+    if (!disposed && seq === rejudgeSeq && props.evidence?.execution_id === executionId) rejudging.value = false
   }
 }
 
 async function promote() {
   const executionId = props.evidence?.execution_id
   if (!executionId || promoting.value) return
+  const seq = ++promoteSeq
   promoting.value = true
   try {
     await api.promoteBaseline(executionId)
-    if (disposed || props.evidence?.execution_id !== executionId) return
+    if (disposed || seq !== promoteSeq || props.evidence?.execution_id !== executionId) return
     const res = await api.getExecutionEvidence(executionId)
-    if (disposed || props.evidence?.execution_id !== executionId) return
+    if (disposed || seq !== promoteSeq || props.evidence?.execution_id !== executionId) return
     emit('updated', res.data)
     ElMessage.success(L('已设为该测试计划的基线', 'Set as the baseline for this test plan'))
   } catch (e: any) {
-    if (!disposed && props.evidence?.execution_id === executionId) {
+    if (!disposed && seq === promoteSeq && props.evidence?.execution_id === executionId) {
       ElMessage.error(e.response?.data?.detail || L('设置基线失败', 'Could not set baseline'))
     }
   } finally {
-    if (!disposed && props.evidence?.execution_id === executionId) promoting.value = false
+    if (!disposed && seq === promoteSeq && props.evidence?.execution_id === executionId) promoting.value = false
   }
 }
 
@@ -303,17 +316,18 @@ watch(server, () => { chartIndex.value = 0 })
 async function refresh() {
   const executionId = props.evidence?.execution_id
   if (!executionId || refreshing.value) return
+  const seq = ++refreshSeq
   refreshing.value = true
   try {
     const res = await api.refreshServerMetrics(executionId)
-    if (disposed || props.evidence?.execution_id !== executionId) return
+    if (disposed || seq !== refreshSeq || props.evidence?.execution_id !== executionId) return
     emit('updated', res.data)
   } catch (e: any) {
-    if (!disposed && props.evidence?.execution_id === executionId) {
+    if (!disposed && seq === refreshSeq && props.evidence?.execution_id === executionId) {
       ElMessage.error(e.response?.data?.detail || L('重新采集失败', 'Re-collection failed'))
     }
   } finally {
-    if (!disposed && props.evidence?.execution_id === executionId) refreshing.value = false
+    if (!disposed && seq === refreshSeq && props.evidence?.execution_id === executionId) refreshing.value = false
   }
 }
 

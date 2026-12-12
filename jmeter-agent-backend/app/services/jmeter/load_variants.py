@@ -49,7 +49,7 @@ def planned_seconds(content: bytes):
     longest = 0
     for group in groups:
         duration, delay = _prop(group, 'ThreadGroup.duration'), _prop(group, 'ThreadGroup.delay') or '0'
-        if _prop(group, 'ThreadGroup.scheduler').lower() != 'true' or not duration.isdigit() or not delay.isdigit():
+        if _prop(group, 'ThreadGroup.scheduler').lower() != 'true' or not duration.isdecimal() or not delay.isdecimal():
             return None
         longest = max(longest, int(delay) + int(duration))
     return longest or None
@@ -76,7 +76,7 @@ def scale_threads(content: bytes, total: int) -> bytes:
     for group in groups:
         prop = _threads_prop(group)
         text = (prop.text or '').strip() if prop is not None else ''
-        if not text.isdigit():
+        if not (text.isascii() and text.isdigit()):
             raise ValueError(tr(
                 f'线程组「{group.get("testname", "")}」的线程数不是固定数字（{text or "空"}），无法按比例调整',
                 f'Thread group "{group.get("testname", "")}" has no fixed thread count ({text or "empty"}), '

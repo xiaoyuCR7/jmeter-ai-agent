@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import os
 import socket
 import ssl
@@ -60,6 +61,8 @@ def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, all
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         candidates.append(ip_obj.ipv4_mapped)
     for candidate in candidates:
+        if isinstance(candidate, ipaddress.IPv6Address) and candidate.scope_id:
+            candidate = ipaddress.IPv6Address(candidate.packed)
         if candidate in CLOUD_METADATA_IPS:
             return True
         if not allow_private and (
@@ -246,7 +249,11 @@ class _PinnedNetworkBackend:
         last_error: Exception | None = None
         total_ips = len(self._pinned_ips)
         start_mono = time.monotonic()
-        total_budget = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None
+        total_budget = (
+            float(timeout)
+            if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0
+            else None
+        )
 
         for idx, ip_str in enumerate(self._pinned_ips):
             attempt_timeout = timeout
@@ -286,6 +293,7 @@ def _build_pinned_transport(
     fail_closed: bool = True,
     verify: ssl.SSLContext | bool = True,
     proxy: Optional[str] = None,
+    trust_env: Optional[bool] = None,
 ) -> httpx.AsyncHTTPTransport:
     """Build an ``httpx.AsyncHTTPTransport`` pinned to pre-validated IPs (or validated explicit proxy).
 
@@ -293,6 +301,8 @@ def _build_pinned_transport(
     do not expose ``_pool._network_backend`` rather than silently falling back to unpinned DNS.
     """
     transport_kwargs: dict = {"verify": verify}
+    if trust_env is not None:
+        transport_kwargs["trust_env"] = trust_env
     if limits is not None:
         transport_kwargs["limits"] = limits
     if proxy:

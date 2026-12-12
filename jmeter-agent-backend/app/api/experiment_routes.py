@@ -16,10 +16,10 @@ router = APIRouter(tags=['experiments'])
 class CapacitySearchRequest(BaseModel):
     start_threads: int = Field(..., ge=1, le=100_000)
     max_threads: int = Field(..., ge=1, le=100_000)
-    factor: float = Field(1.5, ge=1.1, le=4)
-    max_error_rate: float = Field(1.0, ge=0, le=100, description='错误率超过这个百分比就停止')
+    factor: float = Field(1.5, ge=1.1, le=4, allow_inf_nan=False)
+    max_error_rate: float = Field(1.0, ge=0, le=100, allow_inf_nan=False, description='错误率超过这个百分比就停止')
     step_duration_seconds: Optional[int] = Field(None, ge=1, le=3600, description='原生负载每步持续时长（秒）')
-    max_ttft_p95_ms: Optional[float] = Field(None, gt=0, description='流式首字延迟 TTFT P95 上限（毫秒）')
+    max_ttft_p95_ms: Optional[float] = Field(None, gt=0, allow_inf_nan=False, description='流式首字延迟 TTFT P95 上限（毫秒）')
     confirm_stop: bool = Field(True, description='在停止的负载上复测一次，排除偶然波动')
     refine_steps: int = Field(2, ge=0, le=experiments.MAX_REFINE_STEPS,
                               description='在最后通过和首次不通过的负载之间再试几步')

@@ -79,7 +79,10 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             b["ttft_min"] = ttft if b["ttft_min"] is None else min(b["ttft_min"], ttft)
             b["ttft_max"] = ttft if b["ttft_max"] is None else max(b["ttft_max"], ttft)
 
-        out_tokens = parser._safe_int(rec.get("output_tokens"), 0)
+        try:
+            out_tokens = parser._safe_int(rec.get("output_tokens"), 0)
+        except ValueError:
+            out_tokens = 0
         if out_tokens < 0:
             out_tokens = 0
         b["tokens"] += out_tokens

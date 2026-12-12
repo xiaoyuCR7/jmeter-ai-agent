@@ -415,6 +415,7 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
             if (
                 duration_text.isascii()
                 and duration_text.isdigit()
+                and int(duration_text) > 0
                 and delay_text.isascii()
                 and delay_text.isdigit()
             ):
@@ -492,6 +493,19 @@ def resolve_jmx_path(
 
 
 
+_EXECUTION_ENV_TOOLS = frozenset(
+    {
+        "execute_test",
+        "execute_distributed",
+        "trial_run_plan",
+        "start_capacity_search",
+        "start_verification_run",
+        "run_llm_benchmark",
+        "run_mcp_benchmark",
+    }
+)
+
+
 def resolve_active_environment_fingerprint(
     arguments: dict[str, Any],
     details: dict[str, Any] | None = None,
@@ -517,12 +531,14 @@ def resolve_active_environment_fingerprint(
         except ValueError:
             pass
     is_benchmark = tool_name in ("run_llm_benchmark", "run_mcp_benchmark")
-    if (not isinstance(project_id, str) or not project_id.strip()) and is_benchmark:
+    if (not isinstance(project_id, str) or not project_id.strip()) and (
+        is_benchmark or tool_name in ("execute_test", "execute_distributed")
+    ):
         project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     env_id, active_env = active_environment(project)
     if active_env is None:
-        if is_benchmark:
+        if is_benchmark or tool_name in _EXECUTION_ENV_TOOLS:
             return {"id": None, "kind": "none", "base_url": ""}
         return None
     return {
@@ -572,7 +588,7 @@ def _inspect_plan_context(
         except ValueError:
             pass
 
-    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark"):
+    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in ("run_llm_benchmark", "run_mcp_benchmark", "execute_test", "execute_distributed"):
         project_id = "default"
     project = store.get_project(project_id) if isinstance(project_id, str) and project_id else None
     _, active_env = active_environment(project)
@@ -800,7 +816,7 @@ def _inspect_plan_context(
             executed_runs = _extract_int(arguments, ("executed_runs",)) or 0
             planned_total_runs = max(int(num_steps) + confirm_runs + refine_runs, executed_runs + 1)
             cumulative_duration = int(planned_total_runs) * int(per_step_dur)
-            if is_native_cap and native_step_override is not None:
+            if is_native_cap and native_step_override is not None and native_step_override > 0:
                 ctx.duration_seconds = cumulative_duration
                 ctx.has_unbounded_duration = False
             else:

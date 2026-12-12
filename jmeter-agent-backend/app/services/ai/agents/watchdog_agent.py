@@ -12,6 +12,7 @@ Architectural invariants:
 """
 import asyncio
 import logging
+import math
 import os
 from typing import Any, Optional
 
@@ -455,8 +456,8 @@ class WatchdogAgent:
 
         # Build structured comparison extra_values for FactValidator
         canonical_map = {
-            'p50': 'p50_response_time', 'p90': 'p90_response_time',
-            'p95': 'p95_response_time', 'p99': 'p99_response_time',
+            'p50_response_time': 'p50', 'p90_response_time': 'p90',
+            'p95_response_time': 'p95', 'p99_response_time': 'p99',
             'avg': 'avg_response_time', 'tps': 'throughput',
         }
         extra_values: dict[str, dict[str, Any]] = {
@@ -465,9 +466,11 @@ class WatchdogAgent:
             'requirement': {'overall': {}, 'labels': {}},
         }
         def _add_extra(bucket: dict[str, list[float]], m_key: str, val: Any) -> None:
-            if isinstance(val, (int, float)):
-                vals = bucket.setdefault(canonical_map.get(m_key, m_key), [])
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
                 fv = float(val)
+                if not math.isfinite(fv):
+                    return
+                vals = bucket.setdefault(canonical_map.get(m_key, m_key), [])
                 if fv not in vals:
                     vals.append(fv)
 

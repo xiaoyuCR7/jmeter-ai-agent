@@ -1,4 +1,6 @@
 """Helpers the API modules share: persistence, the default project and the answer to a run that needs approval."""
+import logging
+import os
 from datetime import datetime
 
 from fastapi import HTTPException
@@ -19,6 +21,44 @@ _report_parser = ReportParser()
 
 
 DEFAULT_PROJECT_ID = "default"
+logger = logging.getLogger(__name__)
+
+
+def dispose_contained_jmx(path: str | None) -> str | None:
+    """Remove one plan file that stays inside TEST_PLANS_DIR.
+
+    A symlink is unlinked as itself, never by its target. A regular file is removed only when its
+    resolved path is strictly inside the plans root. Returns the original path when that entry still
+    exists (outside the root, or removal failed) so the caller can say the record is gone and the file is not.
+    """
+    if not path or not (os.path.islink(path) or os.path.isfile(path)):
+        return None
+    plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
+    try:
+        if os.path.islink(path):
+            link_parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+            try:
+                parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
+            except ValueError:
+                parent_inside = False
+            if not parent_inside:
+                return path
+            os.unlink(path)
+        else:
+            real_jmx = os.path.realpath(path)
+            try:
+                inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
+            except ValueError:
+                inside = False
+            if not inside:
+                return path
+            os.remove(real_jmx)
+    except OSError as error:
+        logger.warning('Could not remove plan file %s: %s', path, error)
+        if os.path.lexists(path):
+            return path
+        return None
+    return None
 
 
 # ═══════════════════════════════════════════════════════════

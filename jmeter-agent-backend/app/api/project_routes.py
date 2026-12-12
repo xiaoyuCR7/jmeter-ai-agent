@@ -17,7 +17,7 @@ from app.models.schemas import (
 )
 from app.services.storage import store
 from app.services.execution_lifecycle import default_environments, persist_project
-from app.api.shared import DEFAULT_PROJECT_ID, _persist_project, ensure_default_project
+from app.api.shared import DEFAULT_PROJECT_ID, _persist_project, dispose_contained_jmx, ensure_default_project
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -155,37 +155,14 @@ async def delete_project(project_id: str):
         store.executions.pop(execution.id, None)
     store.projects.pop(project_id, None)
     plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
+    retained: list[str] = []
     for plan in plans:
-        if plan.jmx_path and (os.path.islink(plan.jmx_path) or os.path.isfile(plan.jmx_path)):
-            if os.path.islink(plan.jmx_path):
-                link_parent = os.path.realpath(os.path.dirname(os.path.abspath(plan.jmx_path)))
-                try:
-                    parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
-                except ValueError:
-                    parent_inside = False
-                if parent_inside:
-                    os.unlink(plan.jmx_path)
-            else:
-                real_jmx = os.path.realpath(plan.jmx_path)
-                try:
-                    inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
-                except ValueError:
-                    inside = False
-                if inside:
-                    os.remove(real_jmx)
-    is_junction = getattr(os.path, "isjunction", None)
-    project_is_link = os.path.islink(project_dir)
-    if callable(is_junction):
-        project_is_junction = is_junction(project_dir)
-    else:
-        try:
-            st = os.lstat(project_dir)
-            reparse_tag = getattr(st, "st_reparse_tag", 0)
-            mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-            project_is_junction = bool(reparse_tag == mount_point_tag)
-        except OSError:
-            project_is_junction = False
-    if project_is_link or project_is_junction:
+        # Unlink failures must not skip report, memory, and WatchGoal cleanup below.
+        left = dispose_contained_jmx(plan.jmx_path)
+        if left:
+            retained.append(left)
+    alias = _directory_alias_kind(project_dir)
+    if alias:
         link_parent = os.path.realpath(os.path.dirname(os.path.abspath(project_dir)))
         try:
             parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
@@ -193,12 +170,16 @@ async def delete_project(project_id: str):
             parent_inside = False
         if parent_inside:
             try:
-                if project_is_link:
+                if alias == "symlink":
                     os.unlink(project_dir)
                 else:
                     os.rmdir(project_dir)
-            except OSError:
-                pass
+            except OSError as error:
+                logger.warning('Could not remove project directory alias %s: %s', project_dir, error)
+                if os.path.lexists(project_dir):
+                    retained.append(project_dir)
+        elif os.path.lexists(project_dir):
+            retained.append(project_dir)
     elif os.path.exists(project_dir):
         real_proj = os.path.realpath(project_dir)
         try:
@@ -207,8 +188,43 @@ async def delete_project(project_id: str):
             inside_proj = False
         if inside_proj:
             shutil.rmtree(real_proj, ignore_errors=True)
+            if os.path.lexists(project_dir):
+                retained.append(project_dir)
+        else:
+            retained.append(project_dir)
     await _forget_project(project_id, executions)
-    return {"success": True}
+    still_there = [path for path in retained if os.path.lexists(path)]
+    result = {"success": True}
+    if still_there:
+        result["retained_paths"] = still_there
+    return result
+
+
+def _directory_alias_kind(path: str) -> str | None:
+    """'symlink' or 'junction' when the project directory must be removed without following it.
+
+    Python 3.12 has os.path.isjunction. Python 3.11 on Windows does not, and os.path.islink is false
+    for a directory junction, so the reparse tag is checked before any recursive delete.
+    """
+    if os.path.islink(path):
+        return "symlink"
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            return "junction" if is_junction(path) else None
+        except OSError:
+            return None
+    return "junction" if _reparse_junction(path) else None
+
+
+def _reparse_junction(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return bool(reparse_tag == mount_point_tag)
 
 
 async def _forget_project(project_id: str, executions: list):

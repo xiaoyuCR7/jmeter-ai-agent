@@ -154,13 +154,27 @@ def compute_request_hash(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _project_of(arguments: dict) -> str | None:
+def _project_of(arguments: dict, tool_name: str | None = None) -> str | None:
     """The project a call acts on, so the user can tell which one is being asked about."""
     from app.services.storage import store
     project_id = arguments.get('project_id')
-    _, plan = resolve_jmx_path(arguments)
-    if not project_id and plan is not None:
+    resolved_path, plan = resolve_jmx_path(arguments)
+    if (not isinstance(project_id, str) or not project_id.strip()) and plan is not None:
         project_id = plan.project_id
+    if (not isinstance(project_id, str) or not project_id.strip()) and resolved_path:
+        try:
+            rel = Path(resolved_path).resolve().relative_to(Path(settings.TEST_PLANS_DIR).resolve())
+            if len(rel.parts) >= 2 and rel.parts[0] in store.projects:
+                project_id = rel.parts[0]
+        except ValueError:
+            pass
+    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in (
+        'run_llm_benchmark',
+        'run_mcp_benchmark',
+        'execute_test',
+        'execute_distributed',
+    ):
+        project_id = 'default'
     project = store.get_project(project_id) if isinstance(project_id, str) else None
     return project.name if project else project_id
 
@@ -267,6 +281,91 @@ def _redact_arguments_for_storage(arguments: dict) -> dict:
     return _redact_dict(arguments)
 
 
+def _header_is_sensitive(name: str) -> bool:
+    """Header names that carry credentials, including hyphenated forms such as Api-Key."""
+    if _is_sensitive_key(name):
+        return True
+    normalized = str(name).replace('-', '_')
+    return normalized != str(name) and _is_sensitive_key(normalized)
+
+
+def _header_value_is_credential(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    lowered = value.lstrip().lower()
+    return lowered.startswith('bearer ') or lowered.startswith('basic ')
+
+
+def _preview_query(query: str) -> str:
+    """Keep selectors; replace values whose names match the storage secret list."""
+    from urllib.parse import parse_qsl, quote
+    pieces = []
+    for key, val in parse_qsl(query, keep_blank_values=True):
+        if val not in (None, '') and _is_sensitive_key(str(key)):
+            shown = '<redacted>'
+        else:
+            shown = quote(val, safe='')
+        pieces.append(f"{quote(str(key), safe='')}={shown}")
+    return '&'.join(pieces)
+
+
+def _preview_url(url: str) -> str:
+    """scheme://host[:port]/path plus non-secret query. Userinfo and fragments stay hidden."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit((url or '').strip())
+    except ValueError:
+        return '<redacted>'
+    if not parts.scheme or not parts.hostname:
+        return '<redacted>'
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        return '<redacted>'
+    netloc = f'{host}:{port}' if port is not None else host
+    preview = f'{parts.scheme}://{netloc}{parts.path}'
+    if parts.query:
+        preview = f'{preview}?{_preview_query(parts.query)}'
+    return preview
+
+
+def _redact_for_preview(value):
+    """What the local approval dialog may show.
+
+    Persisted tickets keep ``_redact_arguments_for_storage`` (callback origin only, every header
+    value, no query). The dialog still has to tell two requests apart, so non-secret selectors stay:
+    URL paths and query keys, callback paths, and header values that are not credentials.
+    """
+    if isinstance(value, dict):
+        return _redact_dict_for_preview(value)
+    if isinstance(value, list):
+        return [_redact_for_preview(item) for item in value]
+    return value
+
+
+def _redact_dict_for_preview(mapping: dict) -> dict:
+    sanitized = {}
+    for key, val in mapping.items():
+        key_str = str(key)
+        low = key_str.lower()
+        if low in ('callback_url', 'target_url', 'base_url', 'url') and isinstance(val, str) and val.strip():
+            sanitized[key] = _preview_url(val)
+        elif _is_sensitive_key(key_str):
+            sanitized[key] = '<redacted>' if val not in (None, '') else val
+        elif low in ('headers', 'custom_headers') and isinstance(val, dict):
+            shown = {}
+            for h_key, h_val in val.items():
+                if h_val not in (None, '') and (_header_is_sensitive(str(h_key)) or _header_value_is_credential(h_val)):
+                    shown[h_key] = '<redacted>'
+                else:
+                    shown[h_key] = h_val
+            sanitized[key] = shown
+        else:
+            sanitized[key] = _redact_for_preview(val)
+    return sanitized
+
+
 class ConfirmationManager:
     def __init__(self, timeout_seconds=120.0, max_pending=128):
         self.timeout_seconds = timeout_seconds
@@ -286,9 +385,9 @@ class ConfirmationManager:
         request_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = {
-            'id': request_id, 'tool': tool_name, 'arguments': _redact_arguments_for_storage(arguments),
-            'details': _redact_value(details) if details else None,
-            'source': confirmation_source.get(), 'project': _project_of(arguments),
+            'id': request_id, 'tool': tool_name, 'arguments': _redact_for_preview(arguments),
+            'details': _redact_for_preview(details) if details else None,
+            'source': confirmation_source.get(), 'project': _project_of(arguments, tool_name),
             'expires_at': time.time() + self.timeout_seconds, 'future': future,
         }
         try:
@@ -387,7 +486,7 @@ class ConfirmationManager:
             details_json=json.dumps(redacted_details, ensure_ascii=False, default=str) if redacted_details is not None else None,
             request_hash=compute_request_hash(tool_name, arguments, details),
             source=confirmation_source.get(),
-            project=_project_of(arguments),
+            project=_project_of(arguments, tool_name),
             status='pending',
             reason=reason,
             created_at=now,
