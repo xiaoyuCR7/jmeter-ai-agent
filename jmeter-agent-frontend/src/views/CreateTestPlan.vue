@@ -436,9 +436,27 @@ const prevStep = () => {
   }
 }
 
+let generateSeq = 0
+let projectBaseUrlSeq = 0
+
+async function loadProjectBaseUrl() {
+  const targetProjectId = projectId.value || ''
+  const seq = ++projectBaseUrlSeq
+  if (!targetProjectId) return
+  try {
+    const projectRes = await api.getProject(targetProjectId)
+    if (disposed || seq !== projectBaseUrlSeq || (projectId.value || '') !== targetProjectId) return
+    const project = projectRes.data
+    if (project?.environment?.base_url) {
+      form.value.base_url = project.environment.base_url
+    }
+  } catch { /* project may not exist yet */ }
+}
+
 const generatePlan = async () => {
   if (generating.value) return
   const targetProjectId = projectId.value || ''
+  const seq = ++generateSeq
   generating.value = true
   try {
     const payload = {
@@ -456,15 +474,15 @@ const generatePlan = async () => {
     } else {
       res = await api.generateTestPlan(payload)
     }
-    if (disposed || (projectId.value || '') !== targetProjectId) return
+    if (disposed || seq !== generateSeq || (projectId.value || '') !== targetProjectId) return
     generatedPlan.value = res.data
     ElMessage.success(t('createPlan.message.success'))
   } catch (e: any) {
-    if (!disposed && (projectId.value || '') === targetProjectId) {
+    if (!disposed && seq === generateSeq && (projectId.value || '') === targetProjectId) {
       ElMessage.error(e.response?.data?.detail || t('createPlan.message.failed'))
     }
   } finally {
-    if (!disposed) generating.value = false
+    if (!disposed && seq === generateSeq) generating.value = false
   }
 }
 
@@ -475,7 +493,7 @@ const executePlan = async () => {
     await api.executeTest(generatedPlan.value.id, form.value.ai_model || undefined)
     if (disposed) return
     ElMessage.success(t('createPlan.message.runStarted'))
-    router.push(projectId.value ? `/executions?projectId=${projectId.value}` : '/executions')
+    router.push(projectId.value ? { path: '/executions', query: { projectId: projectId.value } } : '/executions')
   } catch (e: any) {
     if (!disposed) ElMessage.error(e.response?.data?.detail || t('createPlan.message.runFailed'))
   } finally {
@@ -489,17 +507,7 @@ onMounted(async () => {
   loadModels()
 
   // Load project data if projectId is in route params
-  const targetProjectId = projectId.value || ''
-  if (targetProjectId) {
-    try {
-      const projectRes = await api.getProject(targetProjectId)
-      if (disposed || (projectId.value || '') !== targetProjectId) return
-      const project = projectRes.data
-      if (project?.environment?.base_url) {
-        form.value.base_url = project.environment.base_url
-      }
-    } catch { /* project may not exist yet */ }
-  }
+  await loadProjectBaseUrl()
 
   const templateId = route.query.template as string
   if (templateId) {
@@ -547,12 +555,18 @@ async function applyRequirementLoadProfile() {
 
 watch(projectId, (nextProjectId, prevProjectId) => {
   if (nextProjectId !== prevProjectId) {
+    generateSeq++
+    generatedPlan.value = null
+    generating.value = false
+    loadProjectBaseUrl()
     applyRequirementLoadProfile()
   }
 })
 
 onUnmounted(() => {
   disposed = true
+  generateSeq++
+  projectBaseUrlSeq++
   requirementProfileSeq++
 })
 </script>
