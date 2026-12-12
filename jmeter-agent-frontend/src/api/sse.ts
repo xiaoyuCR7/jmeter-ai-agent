@@ -28,9 +28,15 @@ export async function readEvents(response: Response, onEvent: (data: any) => voi
       }
     }
   } finally {
-    if (!completed) {
-      await reader.cancel().catch(() => undefined)
+    if (!completed && typeof reader.cancel === 'function') {
+      try {
+        await reader.cancel()
+      } catch {
+        // Ignore cancellation errors during stream cleanup
+      }
     }
-    reader.releaseLock()
+    if (typeof reader.releaseLock === 'function') {
+      reader.releaseLock()
+    }
   }
 }
