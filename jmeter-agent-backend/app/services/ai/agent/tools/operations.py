@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from typing import Optional
 
 from app.services import experiments
@@ -56,6 +57,21 @@ async def get_approval_ticket_status(ticket_id: str) -> dict:
     return {"ticket": ticket}
 
 
+def _parse_iso_utc(value) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 async def list_executions(
     project_id: Optional[str] = None,
     test_plan_id: Optional[str] = None,
@@ -71,6 +87,8 @@ async def list_executions(
         limit=limit,
         offset=offset,
     )
+    from app.services.storage import store
+
     items = []
     for exe in raw.get("executions", []):
         raw_summary = exe.get("summary_data") if isinstance(exe.get("summary_data"), dict) else exe.get("summary")
@@ -86,15 +104,27 @@ async def list_executions(
                 for k in ("kind", "ttft_avg_ms", "tpot_avg_ms", "tokens_per_sec", "stream_interruption_rate")
                 if sm.get(k) is not None
             }
+        plan_id = exe.get("test_plan_id")
+        plan_name = exe.get("test_plan_name")
+        if plan_name is None and isinstance(plan_id, str) and plan_id:
+            plan = store.get_test_plan(plan_id)
+            if plan is not None:
+                plan_name = plan.name
+        duration_seconds = exe.get("duration_seconds")
+        if duration_seconds is None:
+            start_dt = _parse_iso_utc(exe.get("start_time"))
+            end_dt = _parse_iso_utc(exe.get("end_time"))
+            if start_dt is not None and end_dt is not None:
+                duration_seconds = max(0.0, round((end_dt - start_dt).total_seconds(), 3))
         items.append({
             "id": exe.get("id"),
             "project_id": exe.get("project_id"),
-            "test_plan_id": exe.get("test_plan_id"),
-            "test_plan_name": exe.get("test_plan_name"),
+            "test_plan_id": plan_id,
+            "test_plan_name": plan_name,
             "status": exe.get("status"),
             "start_time": exe.get("start_time"),
             "end_time": exe.get("end_time"),
-            "duration_seconds": exe.get("duration_seconds"),
+            "duration_seconds": duration_seconds,
             "report_status": exe.get("report_status"),
             "summary": slim_summary or None,
         })
@@ -124,7 +154,10 @@ async def list_capacity_searches(
                 if not fname.endswith(".json"):
                     continue
                 sid = fname[:-5]
-                s = experiments.load_search(sid)
+                try:
+                    s = experiments.load_search(sid)
+                except ValueError:
+                    continue
                 if s is not None:
                     searches.append(s)
         searches.sort(

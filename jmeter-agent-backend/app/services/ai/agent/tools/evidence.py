@@ -77,7 +77,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
     from app.services.storage import store
 
     validate_id(execution_id)
-    execution = store.executions.get(execution_id)
+    execution = await store.get_execution_full(execution_id)
     fact = await fact_ledger.load(execution_id)
     if fact is None:
         if execution is None:
@@ -274,7 +274,7 @@ async def get_execution_evidence(execution_id: str) -> dict:
     from app.services.evidence import build_evidence, format_for_prompt
     from app.services.storage import store
     validate_id(execution_id)
-    execution = store.executions.get(execution_id)
+    execution = await store.get_execution_full(execution_id)
     if execution is None:
         return {'error': f'Execution not found: {execution_id}'}
     if not execution.summary or not execution.summary.total_requests:

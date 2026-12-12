@@ -182,7 +182,6 @@ async def run_llm_benchmark(
     """Run a zero-Java native async LLM SSE streaming load test measuring TTFT, TPOT, Tokens/s, and interruption rate."""
     from app.services.confirmations import approved_details
     from app.services.engines.async_stream_engine import resolve_and_validate_stream_target_url
-    from app.services.execution_lifecycle import execution_lifecycle
 
     proto = (protocol or "openai_sse").strip().lower()
     if proto not in ("openai_sse", "anthropic_sse"):
@@ -216,6 +215,14 @@ async def run_llm_benchmark(
 
     if extra_body is not None and not isinstance(extra_body, dict):
         raise ValueError("extra_body must be a JSON object")
+    for param_name, param_val in (
+        ("ramp_up_seconds", ramp_up_seconds),
+        ("max_tokens", max_tokens),
+        ("first_token_timeout_seconds", first_token_timeout_seconds),
+        ("request_timeout_seconds", request_timeout_seconds),
+    ):
+        if param_val is not None and not _is_finite_number(param_val):
+            raise ValueError(f"{param_name} must be a finite number")
 
     workload_spec: dict[str, Any] = {
         "workload_kind": "llm_sse",
@@ -301,6 +308,8 @@ async def inspect_mcp_server(
     )
     if timeout_seconds is not None and not _is_finite_number(timeout_seconds):
         raise ValueError("timeout_seconds must be a finite number")
+    if max_tools is not None and not _is_finite_number(max_tools):
+        raise ValueError("max_tools must be a finite number")
     result = await discover_mcp_server(
         target_url,
         headers=runtime_headers,
@@ -360,6 +369,8 @@ async def generate_mcp_test_plan(
         raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
     if not _is_finite_number(duration_seconds) or int(duration_seconds) < 1:
         raise ValueError("duration_seconds must be >= 1")
+    if ramp_up_seconds is not None and not _is_finite_number(ramp_up_seconds):
+        raise ValueError("ramp_up_seconds must be a finite number")
     clean_calls = _validate_mcp_tool_calls(tool_calls)
     validated_url, resolved_ips = await asyncio.to_thread(
         resolve_and_validate_mcp_target_url, target_url, skip_host_allowlist=_skip_host_allowlist
@@ -452,6 +463,10 @@ async def run_mcp_benchmark(
         raise ValueError(f"concurrency must be between 1 and {MAX_WORKLOAD_CONCURRENCY}")
     if not _is_finite_number(duration_seconds) or float(duration_seconds) <= 0:
         raise ValueError("duration_seconds must be > 0")
+    if ramp_up_seconds is not None and not _is_finite_number(ramp_up_seconds):
+        raise ValueError("ramp_up_seconds must be a finite number")
+    if request_timeout_seconds is not None and not _is_finite_number(request_timeout_seconds):
+        raise ValueError("request_timeout_seconds must be a finite number")
 
     shown = approved_details.get() or {}
     via_ticket = bool(shown.get("via_ticket"))
@@ -517,17 +532,32 @@ async def run_mcp_benchmark(
             project_id=pid,
             _skip_host_allowlist=via_ticket,
         )
-        execution = await execution_lifecycle.submit(
-            plan_info["jmx_path"],
-            test_plan_id=plan_info["test_plan_id"],
-            project_id=pid,
-            confirm_production=bool(shown.get("production_approved")),
-            expected_env_fingerprint=shown.get("env_fingerprint"),
-            callback_url=callback_url,
-            callback_tag=callback_tag,
-            git_context=git_context,
-            forbid_environment_credentials=off_allowlist,
-        )
+        try:
+            execution = await execution_lifecycle.submit(
+                plan_info["jmx_path"],
+                test_plan_id=plan_info["test_plan_id"],
+                project_id=pid,
+                confirm_production=bool(shown.get("production_approved")),
+                expected_env_fingerprint=shown.get("env_fingerprint"),
+                callback_url=callback_url,
+                callback_tag=callback_tag,
+                git_context=git_context,
+                forbid_environment_credentials=off_allowlist,
+            )
+        except Exception:
+            from app.services.db_store import db_store
+            from app.services.storage import store
+
+            store.delete_test_plan(plan_info["test_plan_id"])
+            try:
+                await db_store.delete_test_plan(plan_info["test_plan_id"])
+            except Exception:
+                pass
+            try:
+                Path(plan_info["jmx_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return {
             "execution_id": execution.id,
             "test_plan_id": plan_info["test_plan_id"],
