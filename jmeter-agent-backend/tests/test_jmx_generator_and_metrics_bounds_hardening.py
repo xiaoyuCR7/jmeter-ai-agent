@@ -163,3 +163,50 @@ def test_compare_transactions_handles_oversized_int():
     rows = compare_transactions(base, target)
     assert len(rows) == 1
     assert rows[0]["delta_pct"] == 100.0
+
+
+def test_metric_query_rejects_boolean_saturation():
+    from pydantic import ValidationError
+    from app.services.server_metrics import MetricQuery
+
+    with pytest.raises(ValidationError):
+        MetricQuery(name='cpu', promql='up', saturation=True)
+    with pytest.raises(ValidationError):
+        MetricQuery(name='cpu', promql='up', saturation=False)
+    assert MetricQuery(name='cpu', promql='up', saturation=80.5).saturation == 80.5
+    assert MetricQuery(name='cpu', promql='up', saturation=None).saturation is None
+
+
+def test_jmx_lint_recognizes_xpath_extractor2_and_legacy_refname():
+    from app.services.jmeter import jmx_lint
+
+    for prop_name in ('XPathExtractor2.refname', 'XPath2Extractor.refname'):
+        jmx = f'''<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan testname="Plan" enabled="true"/>
+    <hashTree>
+      <ThreadGroup testname="TG" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">1</stringProp>
+      </ThreadGroup>
+      <hashTree>
+        <HTTPSamplerProxy testname="Step1" enabled="true">
+          <stringProp name="HTTPSampler.path">/step1</stringProp>
+        </HTTPSamplerProxy>
+        <hashTree>
+          <XPath2Extractor testname="Extract" enabled="true">
+            <stringProp name="{prop_name}">item_id</stringProp>
+          </XPath2Extractor>
+          <hashTree/>
+        </hashTree>
+        <HTTPSamplerProxy testname="Step2" enabled="true">
+          <stringProp name="HTTPSampler.path">/items/${{item_id}}</stringProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>'''
+        issues = jmx_lint.lint(jmx)
+        undef = [i for i in issues if i.get('code') == 'undefined_variable']
+        assert undef == [], f"Unexpected undefined_variable for {prop_name}: {undef}"

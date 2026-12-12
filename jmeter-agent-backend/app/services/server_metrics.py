@@ -50,6 +50,13 @@ class MetricQuery(BaseModel):
     unit: str = Field('', max_length=20)
     saturation: Optional[float] = Field(None, allow_inf_nan=False, description='Values at or above this count as saturated')
 
+    @field_validator('saturation', mode='before')
+    @classmethod
+    def _reject_bool_saturation(cls, value):
+        if isinstance(value, bool):
+            raise ValueError('saturation must be a finite number')
+        return value
+
 
 class MonitoringConfig(BaseModel):
     prometheus_url: str = Field(..., max_length=500)
