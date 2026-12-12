@@ -309,6 +309,8 @@ async def _load_execution_hypotheses(execution_id: str) -> list[dict[str, Any]]:
 
 def _extract_stored_req_verdict(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
     ai_analysis = raw.get("ai_analysis")
+    if ai_analysis is None:
+        ai_analysis = raw.get("ai_analysis_data")
     if isinstance(ai_analysis, dict):
         rv = ai_analysis.get("requirements_verdict")
         return rv if isinstance(rv, dict) else None
@@ -401,9 +403,12 @@ async def get_console_overview(
     for idx, row in enumerate(sorted_execs):
         eid = row.get("id")
         if eid and eid in cold_ids:
-            full_exe = await store.get_execution_full(eid)
-            if full_exe is not None and getattr(full_exe, "detail_loaded", True):
-                sorted_execs[idx] = full_exe.model_dump()
+            try:
+                db_row = await db_store.get_execution(eid)
+                if isinstance(db_row, dict):
+                    sorted_execs[idx] = db_row
+            except Exception as exc:
+                logger.warning("Console overview failed to hydrate cold execution %s: %s", eid, exc)
     executions_out = [_format_execution_row(r, plan_names) for r in sorted_execs]
 
     pending_tickets = await confirmations.list_tickets(status="pending", limit=None)

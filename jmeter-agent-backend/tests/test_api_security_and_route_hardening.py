@@ -195,3 +195,59 @@ async def test_console_execution_detail_syncs_gate_status_on_fallback_reeval(mon
         assert detail["execution"]["gate_status"] == "fail"
     finally:
         store.executions.pop(eid, None)
+
+
+@pytest.mark.asyncio
+async def test_console_overview_preserves_db_ai_analysis_data_verdict(monkeypatch):
+    eid = "exec_db_verdict_79"
+    db_row = {
+        "id": eid,
+        "project_id": "default",
+        "test_plan_id": "plan_1",
+        "status": "completed",
+        "start_time": datetime.now().isoformat(),
+        "ai_analysis_data": {"requirements_verdict": {"verdict": "pass"}},
+        "summary_data": {"total_requests": 10},
+    }
+    monkeypatch.setattr(console_routes.db_store, "list_executions", AsyncMock(return_value=[db_row]))
+    monkeypatch.setattr(console_routes.confirmations, "list_tickets", AsyncMock(return_value=[]))
+    monkeypatch.setattr(console_routes.goal_runtime, "list_goals", AsyncMock(return_value=[]))
+    monkeypatch.setattr(console_routes, "_load_recent_hypotheses", AsyncMock(return_value=[]))
+    monkeypatch.setattr(console_routes, "_load_console_experiences", AsyncMock(return_value=[]))
+
+    overview = await console_routes.get_console_overview(project_id="default", limit=20)
+    matched = [r for r in overview["executions"] if r["id"] == eid]
+    assert len(matched) == 1
+    assert matched[0]["gate_status"] == "pass"
+
+
+@pytest.mark.asyncio
+async def test_console_overview_isolates_cold_hydration_failure(monkeypatch):
+    eid = "exec_cold_err_79"
+    cold_exe = RunInfo(
+        id=eid,
+        test_plan_id="plan_1",
+        project_id="default",
+        jmx_path="plan.jmx",
+        status=RunStatus.COMPLETED,
+        start_time=datetime.now(),
+        detail_loaded=False,
+    )
+    store.executions[eid] = cold_exe
+    monkeypatch.setattr(console_routes.db_store, "list_executions", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        console_routes.db_store,
+        "get_execution",
+        AsyncMock(side_effect=RuntimeError("db busy")),
+    )
+    monkeypatch.setattr(console_routes.confirmations, "list_tickets", AsyncMock(return_value=[]))
+    monkeypatch.setattr(console_routes.goal_runtime, "list_goals", AsyncMock(return_value=[]))
+    monkeypatch.setattr(console_routes, "_load_recent_hypotheses", AsyncMock(return_value=[]))
+    monkeypatch.setattr(console_routes, "_load_console_experiences", AsyncMock(return_value=[]))
+    try:
+        overview = await console_routes.get_console_overview(project_id="default", limit=20)
+        matched = [r for r in overview["executions"] if r["id"] == eid]
+        assert len(matched) == 1
+        assert matched[0]["gate_status"] == "unevaluated"
+    finally:
+        store.executions.pop(eid, None)
