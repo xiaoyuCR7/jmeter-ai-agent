@@ -152,7 +152,8 @@ async def start_verification(
     if threads is None:
         source = await fact_ledger.load(hyp.source_execution_id)
         threads = (source.load or {}).get('threads') if source else None
-        if threads is None and expected_env_fingerprint is not None:
+        has_active_env = isinstance(expected_env_fingerprint, dict) and expected_env_fingerprint.get('kind') != 'none'
+        if threads is None and has_active_env:
             raise ValueError('Could not determine verification thread load from prediction or source execution')
     purpose = {'kind': 'verification', 'hypothesis_id': hypothesis_id, 'prediction': prediction.describe(expected)}
     if _is_native_plan(plan):

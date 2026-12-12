@@ -120,3 +120,84 @@ async def test_trial_run_rejects_env_removed_after_approval(tmp_path):
             await trial_run.run(plan, expected_env_fingerprint=approved_fp)
     finally:
         store.projects.pop(project_id, None)
+
+
+@pytest.mark.parametrize("tool_name", ["execute_test", "execute_distributed"])
+def test_execute_tools_use_default_project_fallback_for_unregistered_jmx(tool_name):
+    from pathlib import Path
+    from app.core.config import settings
+
+    plans_dir = Path(settings.TEST_PLANS_DIR)
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    loose = plans_dir / f"loose_{tool_name}_unreg.jmx"
+    loose.write_text("<jmeterTestPlan/>", encoding="utf-8")
+
+    staging_env = EnvironmentConfig(
+        id="env_default_staging",
+        name="Default Staging",
+        kind="staging",
+        base_url="https://default-staging.example.com",
+    )
+    prev_default = store.projects.get("default")
+    store.projects["default"] = ProjectInfo(
+        id="default",
+        name="Default",
+        environments=ProjectEnvironments(active_id=staging_env.id, environments=[staging_env]),
+    )
+    try:
+        fp = resolve_active_environment_fingerprint({"jmx_path": str(loose)}, tool_name=tool_name)
+        assert fp == {
+            "id": "env_default_staging",
+            "kind": "staging",
+            "base_url": "https://default-staging.example.com",
+        }
+    finally:
+        loose.unlink(missing_ok=True)
+        if prev_default is not None:
+            store.projects["default"] = prev_default
+        else:
+            store.projects.pop("default", None)
+
+
+@pytest.mark.asyncio
+async def test_start_verification_allows_legacy_no_threads_with_none_env_sentinel(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.models.schemas import Hypothesis, HypothesisStatus
+    from app.services import experiments
+    from app.services.ai.memory import fact_ledger, hypothesis_ledger
+
+    jmx = tmp_path / "verify.jmx"
+    jmx.write_text("<jmeterTestPlan/>", encoding="utf-8")
+    plan = TestPlanInfo(
+        id="plan_legacy_verify",
+        project_id="proj_no_env_verify",
+        name="Legacy Plan",
+        jmx_path=str(jmx),
+        created_at="2026-01-01T00:00:00",
+        test_config={"test_type": "baseline"},
+        endpoints_count=1,
+    )
+    store.test_plans[plan.id] = plan
+    hyp = Hypothesis(
+        hypothesis_id="hyp_legacy_no_threads",
+        project_id="proj_no_env_verify",
+        module=plan.id,
+        statement="p99 improves",
+        testable_prediction="p99 decrease",
+        source_execution_id="exec_missing_load",
+        status=HypothesisStatus.UNTESTED,
+    )
+    monkeypatch.setattr(hypothesis_ledger, "get", AsyncMock(return_value=hyp))
+    monkeypatch.setattr(fact_ledger, "load", AsyncMock(return_value=None))
+    submit_mock = AsyncMock(return_value=MagicMock(id="exec_ver_1"))
+    monkeypatch.setattr(experiments.execution_lifecycle, "submit", submit_mock)
+
+    none_fp = {"id": None, "kind": "none", "base_url": ""}
+    try:
+        await experiments.start_verification(hyp.hypothesis_id, expected_env_fingerprint=none_fp)
+        submit_mock.assert_awaited_once()
+        _, kwargs = submit_mock.call_args
+        assert kwargs["threads"] is None
+        assert kwargs["expected_env_fingerprint"] == none_fp
+    finally:
+        store.test_plans.pop(plan.id, None)
