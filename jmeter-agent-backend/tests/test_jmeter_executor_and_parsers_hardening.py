@@ -101,3 +101,21 @@ def test_stream_metrics_parser_tolerates_corrupt_utf8_output_tokens(tmp_path):
     assert summary is not None
     assert summary.total_streams == 2
     assert summary.total_output_tokens == 20
+
+
+def test_planned_seconds_preserves_unicode_decimal_duration():
+    jmx = """<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2">
+  <hashTree>
+    <TestPlan testname="Test"/>
+    <hashTree>
+      <ThreadGroup testname="TG" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">10</stringProp>
+        <boolProp name="ThreadGroup.scheduler">true</boolProp>
+        <stringProp name="ThreadGroup.duration">٧٢٠٠</stringProp>
+        <stringProp name="ThreadGroup.delay">0</stringProp>
+      </ThreadGroup>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>""".encode("utf-8")
+    assert load_variants.planned_seconds(jmx) == 7200
