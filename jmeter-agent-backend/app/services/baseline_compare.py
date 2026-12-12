@@ -34,13 +34,23 @@ def _summary_from_snapshot(snapshot: dict) -> Optional[DetailedTestSummary]:
         return None
 
 
+def _sample_count(row: object) -> int:
+    if not isinstance(row, dict):
+        return 0
+    raw = row.get('count', MIN_TRANSACTION_SAMPLES)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return 0
+    return int(raw)
+
+
 def compare_transactions(baseline: DetailedTestSummary, target: DetailedTestSummary,
                          threshold_pct: float = REGRESSION_THRESHOLD_PCT) -> list[dict]:
     rows = []
     base_labels, target_labels = baseline.per_label or {}, target.per_label or {}
     for label in sorted(set(base_labels) & set(target_labels)):
-        if min(base_labels[label].get('count', MIN_TRANSACTION_SAMPLES),
-               target_labels[label].get('count', MIN_TRANSACTION_SAMPLES)) < MIN_TRANSACTION_SAMPLES:
+        if min(_sample_count(base_labels[label]), _sample_count(target_labels[label])) < MIN_TRANSACTION_SAMPLES:
             continue
         for key, title in TRANSACTION_METRICS:
             old, new = base_labels[label].get(key), target_labels[label].get(key)

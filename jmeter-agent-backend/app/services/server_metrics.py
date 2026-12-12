@@ -297,13 +297,19 @@ async def _query_range(client: httpx.AsyncClient, base: str, promql: str, start:
     series = []
     for item in body.get('data', {}).get('result', [])[:MAX_SERIES_PER_QUERY]:
         points = []
-        for timestamp, value in item.get('values', []):
+        for entry in item.get('values', []):
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            timestamp, value = entry[0], entry[1]
+            if isinstance(timestamp, bool) or isinstance(value, bool):
+                continue
             try:
+                ts = float(timestamp)
                 number = float(value)
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(number):
-                points.append([float(timestamp), number])
+            if math.isfinite(ts) and math.isfinite(number):
+                points.append([ts, number])
         if points:
             series.append({'labels': _series_label(item.get('metric', {})), 'points': points})
     return series
@@ -481,12 +487,27 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
             rows.append({'name': metric_name, 'unit': metric.get('unit', ''), 'error': metric['error']})
             continue
         series_list = [s for s in (metric.get('series') or []) if isinstance(s, dict)]
-        if not any(test_start <= t <= test_end for series in series_list for t, _ in (series.get('points') or [])):
+        cleaned_series = []
+        for series in series_list:
+            pts = []
+            for entry in (series.get('points') or []):
+                if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                    continue
+                raw_t, raw_v = entry[0], entry[1]
+                if isinstance(raw_t, bool) or isinstance(raw_v, bool):
+                    continue
+                try:
+                    t_val, v_val = float(raw_t), float(raw_v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(t_val) and math.isfinite(v_val):
+                    pts.append((t_val, v_val))
+            cleaned_series.append((series, pts))
+        if not any(test_start <= t <= test_end for _, pts in cleaned_series for t, _ in pts):
             # The query ran but matched nothing in the window: wrong labels, exporter missing, or past retention.
             rows.append({'name': metric_name, 'unit': metric.get('unit', ''), 'no_data': True})
             continue
-        for series in series_list:
-            points = series.get('points') or []
+        for series, points in cleaned_series:
             labels = series.get('labels', '')
             inside = [(t, v) for t, v in points if test_start <= t <= test_end]
             if not inside:
