@@ -14,7 +14,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.core.config import settings
@@ -356,21 +356,38 @@ def _active(doc: Lesson) -> bool:
     return doc.metadata.get('status', 'active') == 'active'
 
 
+def _elapsed_since(raw: object, now: Optional[datetime] = None) -> Optional[timedelta]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    try:
+        ref = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if now is None:
+        current = datetime.now(ref.tzinfo) if ref.tzinfo is not None else datetime.now()
+    else:
+        current = now
+        if (current.tzinfo is None) != (ref.tzinfo is None):
+            current = current.astimezone(timezone.utc)
+            ref = ref.astimezone(timezone.utc)
+    return current - ref
+
+
 def needs_review(doc: Lesson, now: Optional[datetime] = None) -> bool:
     # reviewed_at, not updated_at: counting a citation rewrites the row but is not a review.
-    try:
-        reviewed = datetime.fromisoformat(doc.metadata.get('reviewed_at') or doc.created_at)
-    except (TypeError, ValueError):
+    delta = _elapsed_since(doc.metadata.get('reviewed_at') or doc.created_at, now=now)
+    if delta is None:
         return True
-    return (now or datetime.now()) - reviewed > timedelta(days=REVIEW_AFTER_DAYS)
+    return delta > timedelta(days=REVIEW_AFTER_DAYS)
 
 
 def _age_days(doc: Lesson, now: Optional[datetime] = None) -> float:
-    try:
-        ref = datetime.fromisoformat(doc.metadata.get('reviewed_at') or doc.created_at)
-    except (TypeError, ValueError):
+    delta = _elapsed_since(doc.metadata.get('reviewed_at') or doc.created_at, now=now)
+    if delta is None:
         return float(REVIEW_AFTER_DAYS * 2)
-    delta = (now or datetime.now()) - ref
     return max(0.0, delta.total_seconds() / 86400.0)
 
 
