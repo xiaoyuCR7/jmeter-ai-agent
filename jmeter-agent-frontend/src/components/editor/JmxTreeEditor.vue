@@ -444,15 +444,24 @@ function applyRawProperties() {
   }
 }
 
+const planSaveChains = new Map<string, Promise<unknown>>()
+
 async function handleSave() {
   const targetPlanId = props.planId
   if (saving.value || !treeData.value[0] || !targetPlanId || loadedPlanId.value !== targetPlanId) return false
   const seq = ++saveSeq
-  const treeToSave = treeData.value[0]
+  const treeToSave = JSON.parse(JSON.stringify(treeData.value[0]))
   const snapshotToSave = JSON.stringify(treeToSave)
   saving.value = true
+  const prev = planSaveChains.get(targetPlanId) || Promise.resolve()
+  const run = prev.then(() => api.saveTestPlanTree(targetPlanId, { tree: treeToSave }))
+  const settled = run.then(() => {}, () => {})
+  planSaveChains.set(targetPlanId, settled)
+  settled.finally(() => {
+    if (planSaveChains.get(targetPlanId) === settled) planSaveChains.delete(targetPlanId)
+  })
   try {
-    await api.saveTestPlanTree(targetPlanId, { tree: treeToSave })
+    await run
     if (disposed || seq !== saveSeq || props.planId !== targetPlanId || loadedPlanId.value !== targetPlanId) return false
     savedSnapshot = snapshotToSave
     ElMessage.success(t('jmxEditor.saveSuccess'))

@@ -422,9 +422,9 @@ async function saveProjectInfo() {
       name: projectForm.name,
       description: projectForm.description || null,
     })
+    if (!disposed) emit('updated')
     if (disposed || seq !== saveInfoSeq || id !== projectId.value) return
     ElMessage.success(t('projectSettings.message.saveSuccess'))
-    emit('updated')
   } catch (e: any) {
     if (disposed || seq !== saveInfoSeq || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.saveFailed') + ': ' + (e.response?.data?.detail || e.message))
@@ -493,8 +493,11 @@ async function submitEnvDialog() {
         base_url: envDialogForm.base_url,
         kind: envDialogForm.kind,
       })
-      if (disposed || seq !== saveEnvSeq || id !== projectId.value) return
-      ElMessage.success(t('projectSettings.message.envUpdated'))
+      if (disposed || id !== projectId.value) return
+      if (seq === saveEnvSeq) {
+        ElMessage.success(t('projectSettings.message.envUpdated'))
+        envDialogVisible.value = false
+      }
     } else {
       await api.createEnvironment(id, {
         name: envDialogForm.name,
@@ -503,10 +506,12 @@ async function submitEnvDialog() {
         variables: {},
         headers: {},
       })
-      if (disposed || seq !== saveEnvSeq || id !== projectId.value) return
-      ElMessage.success(t('projectSettings.message.envCreated'))
+      if (disposed || id !== projectId.value) return
+      if (seq === saveEnvSeq) {
+        ElMessage.success(t('projectSettings.message.envCreated'))
+        envDialogVisible.value = false
+      }
     }
-    envDialogVisible.value = false
     await loadEnvironments()
   } catch (e: any) {
     if (disposed || seq !== saveEnvSeq || id !== projectId.value) return
