@@ -415,6 +415,7 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
             if (
                 duration_text.isascii()
                 and duration_text.isdigit()
+                and int(duration_text) > 0
                 and delay_text.isascii()
                 and delay_text.isdigit()
             ):
@@ -815,7 +816,7 @@ def _inspect_plan_context(
             executed_runs = _extract_int(arguments, ("executed_runs",)) or 0
             planned_total_runs = max(int(num_steps) + confirm_runs + refine_runs, executed_runs + 1)
             cumulative_duration = int(planned_total_runs) * int(per_step_dur)
-            if is_native_cap and native_step_override is not None:
+            if is_native_cap and native_step_override is not None and native_step_override > 0:
                 ctx.duration_seconds = cumulative_duration
                 ctx.has_unbounded_duration = False
             else:
