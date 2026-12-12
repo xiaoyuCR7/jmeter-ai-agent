@@ -532,6 +532,11 @@ async def run_mcp_benchmark(
             project_id=pid,
             _skip_host_allowlist=via_ticket,
         )
+        jmx_path = Path(plan_info["jmx_path"])
+        try:
+            expected_jmx_bytes: bytes | None = jmx_path.read_bytes()
+        except OSError:
+            expected_jmx_bytes = None
         try:
             execution = await execution_lifecycle.submit(
                 plan_info["jmx_path"],
@@ -545,33 +550,42 @@ async def run_mcp_benchmark(
                 forbid_environment_credentials=off_allowlist,
             )
         except Exception:
+            from app.api.plan_routes import _plan_save_lock
             from app.services.db_store import db_store
             from app.services.storage import store
 
             plan_id = plan_info["test_plan_id"]
-            referenced = any(
-                getattr(exe, "test_plan_id", None) == plan_id
-                for exe in store.executions.values()
-            )
-            if not referenced:
-                try:
-                    existing = await db_store.list_executions(test_plan_id=plan_id, limit=1)
-                    referenced = bool(existing.get("executions"))
-                except Exception:
-                    referenced = True
-            if not referenced:
-                db_deleted = False
-                try:
-                    await db_store.delete_test_plan(plan_id)
-                    db_deleted = True
-                except Exception:
-                    pass
-                if db_deleted:
-                    store.delete_test_plan(plan_id)
+            async with await _plan_save_lock(plan_id):
+                unchanged_revision = False
+                if expected_jmx_bytes is not None:
                     try:
-                        Path(plan_info["jmx_path"]).unlink(missing_ok=True)
+                        unchanged_revision = jmx_path.read_bytes() == expected_jmx_bytes
                     except OSError:
-                        pass
+                        unchanged_revision = False
+                if unchanged_revision:
+                    referenced = any(
+                        getattr(exe, "test_plan_id", None) == plan_id
+                        for exe in store.executions.values()
+                    )
+                    if not referenced:
+                        try:
+                            existing = await db_store.list_executions(test_plan_id=plan_id, limit=1)
+                            referenced = bool(existing.get("executions"))
+                        except Exception:
+                            referenced = True
+                    if not referenced:
+                        db_deleted = False
+                        try:
+                            await db_store.delete_test_plan(plan_id)
+                            db_deleted = True
+                        except Exception:
+                            pass
+                        if db_deleted:
+                            store.delete_test_plan(plan_id)
+                            try:
+                                jmx_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
             raise
         return {
             "execution_id": execution.id,
