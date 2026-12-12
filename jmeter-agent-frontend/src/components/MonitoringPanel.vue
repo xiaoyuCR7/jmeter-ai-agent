@@ -71,6 +71,10 @@
   </el-card>
 </template>
 
+<script lang="ts">
+const saveChains = new Map<string, Promise<void>>()
+</script>
+
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -99,9 +103,13 @@ const probeIssues = computed(() => testResults.value.filter(r => r.error || !r.s
 
 let disposed = false
 let loadSeq = 0
+let projectGen = 0
 let testSeq = 0
+let saveToken = 0
+let removeToken = 0
 let removing = false
-onUnmounted(() => { disposed = true; loadSeq++; testSeq++ })
+let loadedProjectId: string | null = null
+onUnmounted(() => { disposed = true; loadSeq++; projectGen++; testSeq++; saveToken++; removeToken++ })
 
 async function load() {
   const id = props.projectId
@@ -112,6 +120,7 @@ async function load() {
     draft.value = res.data ? { ...empty(), ...res.data } : empty()
     hasSaved.value = !!res.data
     savedJson.value = JSON.stringify(draft.value)
+    loadedProjectId = id
     probe.value = null
   } catch {
     if (disposed || seq !== loadSeq || id !== props.projectId) return
@@ -119,7 +128,17 @@ async function load() {
   }
 }
 
-watch(() => props.projectId, load, { immediate: true })
+watch(() => props.projectId, () => {
+  projectGen++
+  testSeq++
+  saveToken++
+  removeToken++
+  loadedProjectId = null
+  testing.value = false
+  saving.value = false
+  removing = false
+  load()
+}, { immediate: true })
 api.getMonitoringPresets().then(res => { if (!disposed) presets.value = res.data }).catch(() => {})
 
 function addPreset(key: string) {
@@ -130,8 +149,8 @@ function addPreset(key: string) {
 }
 
 async function test() {
-  if (testing.value) return
   const id = props.projectId
+  if (testing.value || loadedProjectId !== id) return
   const seq = ++testSeq
   testing.value = true
   try {
@@ -147,44 +166,76 @@ async function test() {
 }
 
 async function save() {
-  if (saving.value) return
   const id = props.projectId
-  saving.value = true
-  try {
-    const res = await api.saveMonitoring(id, draft.value)
-    if (disposed || id !== props.projectId) return
-    draft.value = { ...empty(), ...res.data }
-    savedJson.value = JSON.stringify(draft.value)
-    hasSaved.value = true
-    ElMessage.success(L('已保存，之后的报告会附带服务端指标', 'Saved. Reports will now include server metrics.'))
-  } catch (e: any) {
-    if (disposed || id !== props.projectId) return
-    ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
-  } finally {
-    saving.value = false
+  if (saving.value || loadedProjectId !== id) return
+  const gen = projectGen
+  const token = ++saveToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
+  const payload: MonitoringConfig = {
+    ...draft.value,
+    prometheus_url: draft.value.prometheus_url,
+    queries: draft.value.queries.map(q => ({ ...q })),
   }
+  saving.value = true
+  const prev = saveChains.get(id) || Promise.resolve()
+  const run = prev.then(async () => {
+    try {
+      const res = await api.saveMonitoring(id, payload)
+      if (isCurrent()) {
+        draft.value = { ...empty(), ...res.data }
+        savedJson.value = JSON.stringify(draft.value)
+        hasSaved.value = true
+        ElMessage.success(L('已保存，之后的报告会附带服务端指标', 'Saved. Reports will now include server metrics.'))
+      } else if (!disposed && id === props.projectId && !dirty.value) {
+        load()
+      }
+    } catch (e: any) {
+      if (!isCurrent()) return
+      ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('保存失败', 'Save failed'))
+    } finally {
+      if (isCurrent()) saving.value = false
+    }
+  })
+  const settled = run.catch(() => {})
+  saveChains.set(id, settled)
+  settled.finally(() => {
+    if (saveChains.get(id) === settled) saveChains.delete(id)
+  })
+  await run
 }
 
 async function remove() {
   if (removing) return
   const id = props.projectId
+  const gen = projectGen
+  const token = ++removeToken
+  const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === removeToken
   removing = true
   try {
     try {
       await ElMessageBox.confirm(L('停用后报告将不再采集服务端指标，确定吗？', 'Reports will stop collecting server metrics. Continue?'),
         L('停用监控', 'Disable monitoring'), { type: 'warning' })
     } catch { return }
-    if (disposed || id !== props.projectId) return
-    try {
+    if (!isCurrent()) return
+    const prev = saveChains.get(id) || Promise.resolve()
+    const run = prev.then(async () => {
       await api.deleteMonitoring(id)
-      if (disposed || id !== props.projectId) return
+      if (!isCurrent()) return
       await load()
+    })
+    const settled = run.then(() => {}, () => {})
+    saveChains.set(id, settled)
+    settled.finally(() => {
+      if (saveChains.get(id) === settled) saveChains.delete(id)
+    })
+    try {
+      await run
     } catch (e: any) {
-      if (disposed || id !== props.projectId) return
+      if (!isCurrent()) return
       ElMessage.error(e.response?.data?.detail?.[0]?.msg || e.response?.data?.detail || L('停用失败', 'Failed to disable monitoring'))
     }
   } finally {
-    removing = false
+    if (isCurrent()) removing = false
   }
 }
 </script>

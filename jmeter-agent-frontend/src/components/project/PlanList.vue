@@ -105,6 +105,7 @@ async function load() {
   }
 }
 let removing = false
+let confirming = false
 watch(() => props.projectId, () => {
   running.value = null
   removing = false
@@ -147,12 +148,15 @@ async function download(plan: any) {
 }
 
 async function remove(plan: any) {
-  if (removing) return
+  if (removing || confirming) return
   const id = props.projectId
+  confirming = true
   try {
     await ElMessageBox.confirm(L(`确定删除测试计划「${plan.name}」吗？`, `Delete test plan "${plan.name}"?`),
       L('删除测试计划', 'Delete test plan'), { type: 'warning' })
-  } catch { return }
+  } catch { return } finally {
+    confirming = false
+  }
   if (disposed || id !== props.projectId || removing) return
   removing = true
   try {
