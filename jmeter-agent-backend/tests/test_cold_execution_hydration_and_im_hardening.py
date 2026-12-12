@@ -198,14 +198,17 @@ async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_
         detail_loaded=False,
     )
 
-    def forbid_sync_loader(_eid):
-        raise AssertionError("memory_routes._execution must not invoke blocking ExecutionCache sync loader")
+    sync_loader_calls = []
 
-    cache = ExecutionCache(loader=forbid_sync_loader, hot_limit=8)
+    def record_sync_loader(eid):
+        sync_loader_calls.append(eid)
+        return None
+
+    cache = ExecutionCache(loader=record_sync_loader, hot_limit=8)
     cache.add_headline("exec-cold-del", headline)
 
     async def fake_full(_eid):
-        cache.pop("exec-cold-del", None)
+        del cache["exec-cold-del"]
         return None
 
     monkeypatch.setattr(memory_routes.store, "_executions", cache)
@@ -222,6 +225,7 @@ async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_
     monkeypatch.setattr(memory_routes.store, "get_execution_full", failing_full)
     degraded = await memory_routes._execution("exec-cold-del", allow_degraded=True)
     assert degraded.id == "exec-cold-del"
+    assert sync_loader_calls == []
 
 
 @pytest.mark.asyncio
@@ -251,7 +255,7 @@ async def test_reanalyze_skips_record_hypotheses_when_execution_id_reused(monkey
     )
 
     async def fake_write_analysis(execution, _ai_model, _lang):
-        execution.ai_analysis = ReportAnalysis(analysis_status="completed", overall_assessment="ok")
+        execution.ai_analysis = ReportAnalysis(analysis_status="completed", overall_assessment="ok", conclusion="ok")
         return True
 
     recorded = []
@@ -268,4 +272,53 @@ async def test_reanalyze_skips_record_hypotheses_when_execution_id_reused(monkey
     monkeypatch.setattr(post_run.store, "get_execution", lambda eid: replacement_exec if eid == "exec-reused" else None)
 
     await post_run._reanalyze(old_exec, ai_model=None)
+    assert old_exec.report_status == "completed"
     assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_preserves_completed_status_and_emits_when_hypothesis_insert_fails(tmp_path, monkeypatch):
+    from datetime import datetime
+    from app.models.schemas import ReportAnalysis
+    from app.services import execution_lifecycle
+    from app.services.ai.memory import fact_ledger
+
+    exec_info = TestExecutionInfo(
+        id="exec-hyp-fail",
+        project_id="proj-1",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        report_dir=str(tmp_path),
+        status=TestExecutionStatus.COMPLETED,
+        start_time=datetime(2026, 1, 1, 10, 0, 0),
+        report_status="running",
+    )
+
+    async def fake_write_analysis(execution, _ai_model, _lang):
+        execution.ai_analysis = ReportAnalysis(analysis_status="completed", overall_assessment="ok", conclusion="ok")
+        return True
+
+    async def fake_persist(_execution):
+        return True
+
+    async def fake_fact_load(_eid):
+        return SimpleNamespace(project_id="proj-1", module="plan-1")
+
+    async def failing_record_hypotheses(_execution, _fact):
+        raise RuntimeError("sqlite insert failed")
+
+    emitted = []
+
+    async def fake_emit(event, payload):
+        emitted.append((event, payload.id, payload.report_status))
+
+    monkeypatch.setattr(post_run, "_write_analysis", fake_write_analysis)
+    monkeypatch.setattr(execution_lifecycle, "persist_execution", fake_persist)
+    monkeypatch.setattr(post_run, "record_hypotheses", failing_record_hypotheses)
+    monkeypatch.setattr(fact_ledger, "load", fake_fact_load)
+    monkeypatch.setattr(post_run.execution_lifecycle, "emit", fake_emit)
+    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: exec_info if eid == "exec-hyp-fail" else None)
+
+    await post_run._reanalyze(exec_info, ai_model=None)
+    assert exec_info.report_status == "completed"
+    assert emitted == [("analysis_completed", "exec-hyp-fail", "completed")]

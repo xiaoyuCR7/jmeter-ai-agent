@@ -43,8 +43,10 @@ def hypothesis_view(hyp) -> dict:
 
 
 def _peek_cached_execution(execution_id: str):
-    if 'get_execution' in getattr(store, '__dict__', {}):
-        return store.get_execution(execution_id)
+    custom_get = getattr(store, '__dict__', {}).get('get_execution')
+    default_get = getattr(type(store), 'get_execution', None)
+    if custom_get is not None and getattr(custom_get, '__func__', None) is not default_get:
+        return custom_get(execution_id)
     if hasattr(store, 'peek_execution'):
         return store.peek_execution(execution_id)
     cache = getattr(store, 'executions', None)
@@ -56,7 +58,8 @@ def _peek_cached_execution(execution_id: str):
 
 
 async def _execution(execution_id: str, *, allow_degraded: bool = False):
-    execution = _peek_cached_execution(execution_id)
+    initial = _peek_cached_execution(execution_id)
+    execution = initial
     if execution is None or not getattr(execution, 'detail_loaded', True):
         try:
             hydrated = await store.get_execution_full(execution_id)
@@ -65,7 +68,22 @@ async def _execution(execution_id: str, *, allow_degraded: bool = False):
                 raise
             hydrated = None
         if hydrated is not None:
-            execution = hydrated
+            if not allow_degraded and initial is not None:
+                same_identity = (
+                    hydrated.project_id == initial.project_id
+                    and hydrated.test_plan_id == initial.test_plan_id
+                    and hydrated.start_time == initial.start_time
+                )
+                live = _peek_cached_execution(execution_id)
+                same_live = (
+                    live is not None
+                    and live.project_id == initial.project_id
+                    and live.test_plan_id == initial.test_plan_id
+                    and live.start_time == initial.start_time
+                )
+                execution = hydrated if (same_identity and same_live) else None
+            else:
+                execution = hydrated
         elif not allow_degraded:
             # Cache-only recheck avoids blocking the event loop with sync DB hydration.
             live = _peek_cached_execution(execution_id)
