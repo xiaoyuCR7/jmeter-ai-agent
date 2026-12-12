@@ -209,13 +209,14 @@ def lint(content) -> list[dict]:
 
 def _number(element, name: str) -> int:
     text = _prop(element, name)
-    return int(text) if text.lstrip('-').isdigit() else 0
+    body = text[1:] if text.startswith('-') else text
+    return int(text) if body.isascii() and body.isdigit() else 0
 
 
 def _literal_int(element, name: str) -> Optional[int]:
     """A plain integer property, or ``None`` when it is missing or not a literal (``${users}``)."""
     text = _prop(element, name)
-    return int(text) if text.isdigit() else None
+    return int(text) if text.isascii() and text.isdigit() else None
 
 
 def _loop_count(group) -> Optional[int]:
@@ -237,7 +238,7 @@ def _loop_state(group) -> tuple[str, Optional[int]]:
     loops = _prop(controller, 'LoopController.loops')
     if _prop(controller, 'LoopController.continue_forever').lower() == 'true' or loops == '-1':
         return 'infinite', None
-    if loops.isdigit() and int(loops) > 0:
+    if loops.isascii() and loops.isdigit() and int(loops) > 0:
         return 'count', int(loops)
     if loops:
         return 'unknown', None
@@ -432,7 +433,7 @@ def planned_load(content) -> list[dict]:
         for group in root.iter(tag):
             if group.get('enabled') == 'false':
                 continue
-            number = lambda name: int(_prop(group, name)) if _prop(group, name).isdigit() else 0
+            number = lambda name: int(_prop(group, name)) if _prop(group, name).isascii() and _prop(group, name).isdigit() else 0
             groups.append({'name': group.get('testname', ''), 'kind': tag, 'threads': number('ThreadGroup.num_threads'),
                            'ramp_seconds': number('ThreadGroup.ramp_time'), 'delay_seconds': number('ThreadGroup.delay'),
                            'duration_seconds': number('ThreadGroup.duration')})
@@ -470,6 +471,13 @@ def load_check(content: str) -> dict:
         zeroed = _without_threads(content)
     except ET.ParseError as error:
         return {'checked': True, 'ok': False, 'error': str(error)[:300]}
+    from app.services.jmeter import script_risk
+    if script_risk.scan(zeroed.encode('utf-8')):
+        return {
+            'checked': False,
+            'ok': None,
+            'error': 'Skipped local JMeter load check: plan contains risky scripts, functions, or file references',
+        }
     with tempfile.TemporaryDirectory(prefix='jmx-check-') as folder:
         plan, log = os.path.join(folder, 'plan.jmx'), os.path.join(folder, 'jmeter.log')
         with open(plan, 'w', encoding='utf-8') as stream:

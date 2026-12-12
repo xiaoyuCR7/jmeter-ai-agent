@@ -141,113 +141,117 @@ class ToolRegistry:
                                   duration_ms=(time.time() - start) * 1000,
                                   error_category=ErrorCategory.INPUT_ERROR)
             from app.services.confirmations import approved_details, confirmation_source, confirmations
-            confirmation_source.set(self.source)  # also covers approvals a handler asks for itself
-            approved_details.set(None)
-            if tool.require_confirmation:
-                details = None
-                if tool.preview is not None:
-                    try:
-                        details = await tool.preview(args)
-                    except Exception as error:  # A preview only informs; the handler still checks everything.
-                        logger.warning("Preview of %s failed: %s", name, error)
-                outcome = await confirmations.ask_with_policy(
-                    name, args, details, approval_ticket_id=approval_ticket_id
-                )
-                if outcome.status == 'approval_required':
+            source_token = confirmation_source.set(self.source)  # also covers approvals a handler asks for itself
+            details_token = approved_details.set(None)
+            try:
+                if tool.require_confirmation:
+                    details = None
+                    if tool.preview is not None:
+                        try:
+                            details = await tool.preview(args)
+                        except Exception as error:  # A preview only informs; the handler still checks everything.
+                            logger.warning("Preview of %s failed: %s", name, error)
+                    outcome = await confirmations.ask_with_policy(
+                        name, args, details, approval_ticket_id=approval_ticket_id
+                    )
+                    if outcome.status == 'approval_required':
+                        return ToolResult(
+                            success=False,
+                            tool_name=name,
+                            data={
+                                'status': 'approval_required',
+                                'ticket_id': outcome.ticket_id,
+                                'reason': outcome.reason,
+                                'expires_at': outcome.expires_at,
+                            },
+                            error=f"Approval required (ticket_id={outcome.ticket_id}): {outcome.reason}",
+                            error_category=ErrorCategory.CANCELLED,
+                        )
+                    if outcome.status != 'approved':
+                        msg = outcome.reason or DECLINED.get(outcome.status, DECLINED['denied'])
+                        return ToolResult(success=False, tool_name=name, error=msg,
+                                          error_category=ErrorCategory.CANCELLED)
+
+                    use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
+                    if outcome.via_ticket:
+                        merged = dict(details) if isinstance(details, dict) else {}
+                        if outcome.plan_sha256:
+                            merged['plan_sha256'] = outcome.plan_sha256
+                        merged['via_ticket'] = True
+                        if outcome.env_fingerprint is not None:
+                            merged['env_fingerprint'] = outcome.env_fingerprint
+                            if outcome.env_fingerprint.get('kind') == 'production':
+                                merged['production_approved'] = True
+                        approved_details.set(merged)
+                    elif outcome.allow_scripts_without_approval:
+                        merged = dict(details) if isinstance(details, dict) else {}
+                        if outcome.plan_sha256:
+                            merged['plan_sha256'] = outcome.plan_sha256
+                        if outcome.env_fingerprint is not None:
+                            merged['env_fingerprint'] = outcome.env_fingerprint
+                        approved_details.set(merged)
+                    elif not use_policy:
+                        if outcome.env_fingerprint is not None:
+                            merged = dict(details) if isinstance(details, dict) else {}
+                            merged['env_fingerprint'] = outcome.env_fingerprint
+                            approved_details.set(merged)
+                        else:
+                            approved_details.set(details)
+                    else:
+                        # Policy auto_approve never silently grants script or production approval,
+                        # but still binds execution to the approved environment snapshot.
+                        approved_details.set(
+                            {'env_fingerprint': outcome.env_fingerprint}
+                            if outcome.env_fingerprint is not None
+                            else None
+                        )
+                try:
+                    result = await asyncio.wait_for(tool.handler(**args), timeout=tool.timeout_seconds)
+                except asyncio.TimeoutError:
+                    duration = (time.time() - start) * 1000
                     return ToolResult(
                         success=False,
+                        error=f"Tool '{name}' timed out after {tool.timeout_seconds}s",
                         tool_name=name,
-                        data={
-                            'status': 'approval_required',
-                            'ticket_id': outcome.ticket_id,
-                            'reason': outcome.reason,
-                            'expires_at': outcome.expires_at,
-                        },
-                        error=f"Approval required (ticket_id={outcome.ticket_id}): {outcome.reason}",
-                        error_category=ErrorCategory.CANCELLED,
+                        duration_ms=duration,
+                        error_category=(
+                            ErrorCategory.SYSTEM_ERROR
+                            if tool.require_confirmation
+                            else ErrorCategory.RETRYABLE
+                        ),
                     )
-                if outcome.status != 'approved':
-                    msg = outcome.reason or DECLINED.get(outcome.status, DECLINED['denied'])
-                    return ToolResult(success=False, tool_name=name, error=msg,
-                                      error_category=ErrorCategory.CANCELLED)
-
-                use_policy = settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip())
-                if outcome.via_ticket:
-                    merged = dict(details) if isinstance(details, dict) else {}
-                    if outcome.plan_sha256:
-                        merged['plan_sha256'] = outcome.plan_sha256
-                    merged['via_ticket'] = True
-                    if outcome.env_fingerprint is not None:
-                        merged['env_fingerprint'] = outcome.env_fingerprint
-                        if outcome.env_fingerprint.get('kind') == 'production':
-                            merged['production_approved'] = True
-                    approved_details.set(merged)
-                elif outcome.allow_scripts_without_approval:
-                    merged = dict(details) if isinstance(details, dict) else {}
-                    if outcome.plan_sha256:
-                        merged['plan_sha256'] = outcome.plan_sha256
-                    if outcome.env_fingerprint is not None:
-                        merged['env_fingerprint'] = outcome.env_fingerprint
-                    approved_details.set(merged)
-                elif not use_policy:
-                    if outcome.env_fingerprint is not None:
-                        merged = dict(details) if isinstance(details, dict) else {}
-                        merged['env_fingerprint'] = outcome.env_fingerprint
-                        approved_details.set(merged)
-                    else:
-                        approved_details.set(details)
-                else:
-                    # Policy auto_approve never silently grants script or production approval,
-                    # but still binds execution to the approved environment snapshot.
-                    approved_details.set(
-                        {'env_fingerprint': outcome.env_fingerprint}
-                        if outcome.env_fingerprint is not None
-                        else None
-                    )
-            try:
-                result = await asyncio.wait_for(tool.handler(**args), timeout=tool.timeout_seconds)
-            except asyncio.TimeoutError:
                 duration = (time.time() - start) * 1000
-                return ToolResult(
-                    success=False,
-                    error=f"Tool '{name}' timed out after {tool.timeout_seconds}s",
-                    tool_name=name,
-                    duration_ms=duration,
-                    error_category=(
-                        ErrorCategory.SYSTEM_ERROR
-                        if tool.require_confirmation
-                        else ErrorCategory.RETRYABLE
-                    ),
-                )
-            duration = (time.time() - start) * 1000
 
-            # Explicit business failures must not become successful observations. A run's status is the
-            # outcome of a tool that ran it; a read tool reporting a failed or cancelled run read it fine.
-            # verify_report_claims returns valid=false when the check itself finished and the draft
-            # disagrees with the evidence. That is the result, not a failed tool call.
-            if isinstance(result, dict) and (
-                result.get("error") or result.get("success") is False
-                or (tool.risk != 'read' and result.get("status") in ("failed", "cancelled"))
-            ):
-                error_msg = str(result.get("error") or result.get("error_message")
-                                or f"Tool '{name}' reported an unsuccessful result")
+                # Explicit business failures must not become successful observations. A run's status is the
+                # outcome of a tool that ran it; a read tool reporting a failed or cancelled run read it fine.
+                # verify_report_claims returns valid=false when the check itself finished and the draft
+                # disagrees with the evidence. That is the result, not a failed tool call.
+                if isinstance(result, dict) and (
+                    result.get("error") or result.get("success") is False
+                    or (tool.risk != 'read' and result.get("status") in ("failed", "cancelled"))
+                ):
+                    error_msg = str(result.get("error") or result.get("error_message")
+                                    or f"Tool '{name}' reported an unsuccessful result")
+                    return ToolResult(
+                        success=False,
+                        data=result,
+                        error=error_msg,
+                        tool_name=name,
+                        duration_ms=duration,
+                        error_category=(ErrorCategory.CANCELLED
+                                        if tool.risk != 'read' and result.get("status") == "cancelled"
+                                        else reported_category(result, error_msg)),
+                    )
+
                 return ToolResult(
-                    success=False,
+                    success=True,
                     data=result,
-                    error=error_msg,
                     tool_name=name,
                     duration_ms=duration,
-                    error_category=(ErrorCategory.CANCELLED
-                                    if tool.risk != 'read' and result.get("status") == "cancelled"
-                                    else reported_category(result, error_msg)),
                 )
-
-            return ToolResult(
-                success=True,
-                data=result,
-                tool_name=name,
-                duration_ms=duration,
-            )
+            finally:
+                approved_details.reset(details_token)
+                confirmation_source.reset(source_token)
         except Exception as e:
             duration = (time.time() - start) * 1000
             msg = str(e)

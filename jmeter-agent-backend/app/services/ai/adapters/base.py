@@ -288,8 +288,10 @@ class BaseAIAdapter(ABC):
                 ):
                     continue
                 for item in items:
+                    raw_args = item.get('arguments')
+                    arguments = {} if raw_args is None else raw_args
                     tool_calls.append(ToolCallRequest(id=f'call_{batch_id}_{len(tool_calls)}',
-                        name=item['name'], arguments=item.get('arguments', {})))
+                        name=item['name'], arguments=arguments))
                 consumed = match.start() + length
                 spans.append((match.start(), consumed))
             except (json.JSONDecodeError, TypeError, AttributeError):
