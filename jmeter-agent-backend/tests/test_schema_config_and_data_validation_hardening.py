@@ -104,8 +104,6 @@ async def test_data_routes_handle_concurrent_deletion_toctou(monkeypatch, tmp_pa
         with pytest.raises(HTTPException) as exc:
             await data_routes.delete_data_file(filepath=str(csv_file))
         assert exc.value.status_code == 404
-
-
 def test_invalid_only_models_file_does_not_enable_env_preset(monkeypatch, tmp_path):
     cfg = tmp_path / "models.json"
     monkeypatch.setattr(config_mod.settings, "AI_MODELS_CONFIG_FILE", str(cfg))
@@ -143,6 +141,7 @@ async def test_model_routes_refuse_to_overwrite_malformed_models_file(monkeypatc
         model="gpt-4o",
         api_key="sk-test",
         adapter_type="openai_compatible",
+        context_window=128000,
     )
     with pytest.raises(HTTPException) as add_exc:
         await model_routes.add_model_config(model)
@@ -174,3 +173,33 @@ async def test_request_validation_handler_returns_422_for_nonfinite_float():
     assert resp.status_code == 422
     parsed = json.loads(resp.body.decode("utf-8"))
     assert parsed["detail"][0]["input"] == "inf"
+
+
+@pytest.mark.asyncio
+async def test_mixed_models_json_list_rejected_on_write(tmp_path, monkeypatch):
+    from app.api import model_routes
+    from app.models.schemas import AIModelConfig
+
+    cfg_file = tmp_path / "models.json"
+    original_content = '[{"id": "m1", "name": "M1", "provider": "openai", "adapter_type": "openai_compatible", "model": "gpt-4o", "api_key": "k1"}, null]'
+    cfg_file.write_text(original_content, encoding="utf-8")
+    monkeypatch.setattr(config_mod.settings, "AI_MODELS_CONFIG_FILE", str(cfg_file))
+
+    model = AIModelConfig(
+        id="new-m",
+        name="New",
+        provider="openai",
+        adapter_type="openai_compatible",
+        model="gpt-4o",
+        api_key="sk-test",
+        context_window=128000,
+    )
+    with pytest.raises(HTTPException) as add_exc:
+        await model_routes.add_model_config(model)
+    assert add_exc.value.status_code == 500
+    assert cfg_file.read_text(encoding="utf-8") == original_content
+
+    with pytest.raises(HTTPException) as del_exc:
+        await model_routes.delete_model_config("m1")
+    assert del_exc.value.status_code == 500
+    assert cfg_file.read_text(encoding="utf-8") == original_content

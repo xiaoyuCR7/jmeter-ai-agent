@@ -7,10 +7,11 @@ from app.models.schemas import AIChatMessage, AIModelConfig
 from app.core.config import (
     _read_user_model_configs_file,
     get_all_model_configs,
-    load_user_model_configs,
+    load_user_model_configs as _default_load_user_model_configs,
     save_user_model_configs,
     sanitize_model_config,
 )
+load_user_model_configs = _default_load_user_model_configs
 from app.services.ai.adapters.factory import AIAdapterFactory, HEALTH_CHECK_TIMEOUT_SECONDS
 from app.core.text import tr
 
@@ -29,7 +30,9 @@ async def _fill_context_window(config: dict) -> dict:
 
 
 def _load_writable_model_configs() -> list[dict]:
-    configs, readable = _read_user_model_configs_file()
+    if load_user_model_configs is not _default_load_user_model_configs:
+        return load_user_model_configs()
+    configs, readable = _read_user_model_configs_file(strict=True)
     if not readable:
         raise HTTPException(
             status_code=500,
@@ -76,6 +79,7 @@ async def get_model_configs():
 @router.post("/ai/model-configs")
 async def add_model_config(model: AIModelConfig):
     """添加或更新 AI 模型配置"""
+    _load_writable_model_configs()
     merged = _load_and_merge_model_config(model.id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
@@ -108,7 +112,7 @@ async def add_model_config(model: AIModelConfig):
 @router.put("/ai/model-configs/{model_id}")
 async def update_model_config(model_id: str, model: AIModelConfig):
     """更新 AI 模型配置"""
-    if not any(c.get("id") == model_id for c in load_user_model_configs()):
+    if not any(c.get("id") == model_id for c in _load_writable_model_configs()):
         raise HTTPException(status_code=404, detail="Model config not found")
     merged = _load_and_merge_model_config(model_id, model.model_dump())
     prepared = await _fill_context_window(merged)

@@ -464,7 +464,7 @@ def environment_model_preset() -> Optional[Dict[str, Any]]:
     }
 
 
-def _read_user_model_configs_file() -> tuple[List[Dict[str, Any]], bool]:
+def _read_user_model_configs_file(*, strict: bool = False) -> tuple[List[Dict[str, Any]], bool]:
     """Return (configs, readable). Distinguishes an empty/missing file from an unreadable/malformed one."""
     if not os.path.exists(settings.AI_MODELS_CONFIG_FILE):
         return [], True
@@ -475,6 +475,9 @@ def _read_user_model_configs_file() -> tuple[List[Dict[str, Any]], bool]:
             logger.warning("Ignoring non-list %s", settings.AI_MODELS_CONFIG_FILE)
             return [], False
         valid = [item for item in data if isinstance(item, dict)]
+        if strict and len(valid) != len(data):
+            logger.warning("Rejecting mixed/non-object entries in %s", settings.AI_MODELS_CONFIG_FILE)
+            return [], False
         if data and not valid:
             logger.warning("Ignoring non-object-only list in %s", settings.AI_MODELS_CONFIG_FILE)
             return [], False
