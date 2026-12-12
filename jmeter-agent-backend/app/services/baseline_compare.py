@@ -44,7 +44,11 @@ def compare_transactions(baseline: DetailedTestSummary, target: DetailedTestSumm
             continue
         for key, title in TRANSACTION_METRICS:
             old, new = base_labels[label].get(key), target_labels[label].get(key)
-            if not isinstance(old, (int, float)) or not isinstance(new, (int, float)):
+            if (
+                isinstance(old, bool) or isinstance(new, bool)
+                or not isinstance(old, (int, float)) or not isinstance(new, (int, float))
+                or not math.isfinite(old) or not math.isfinite(new)
+            ):
                 continue
             if key == 'error_rate':
                 regression = new - old >= ERROR_RATE_POINTS

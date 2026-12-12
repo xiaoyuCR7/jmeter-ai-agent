@@ -698,7 +698,7 @@ class JMXGenerator:
 
         sp3 = ET.SubElement(elem, "stringProp")
         sp3.set("name", "JSONPostProcessor.match_numbers")
-        sp3.text = str(extraction.match_number or 1)
+        sp3.text = str(1 if extraction.match_number is None else extraction.match_number)
 
         sp4 = ET.SubElement(elem, "stringProp")
         sp4.set("name", "JSONPostProcessor.defaultValues")
@@ -730,7 +730,7 @@ class JMXGenerator:
 
         sp5 = ET.SubElement(elem, "stringProp")
         sp5.set("name", "RegexExtractor.match_number")
-        sp5.text = str(extraction.match_number or 1)
+        sp5.text = str(1 if extraction.match_number is None else extraction.match_number)
 
         sp6 = ET.SubElement(elem, "stringProp")
         sp6.set("name", "RegexExtractor.default")
@@ -765,7 +765,7 @@ class JMXGenerator:
 
         sp4 = ET.SubElement(elem, "stringProp")
         sp4.set("name", "BoundaryExtractor.match_number")
-        sp4.text = str(extraction.match_number or 1)
+        sp4.text = str(1 if extraction.match_number is None else extraction.match_number)
 
         sp5 = ET.SubElement(elem, "stringProp")
         sp5.set("name", "BoundaryExtractor.default")
@@ -793,7 +793,7 @@ class JMXGenerator:
 
         sp4 = ET.SubElement(elem, "stringProp")
         sp4.set("name", "XPath2Extractor.matchNumber")
-        sp4.text = str(extraction.match_number or 1)
+        sp4.text = str(1 if extraction.match_number is None else extraction.match_number)
 
     def _create_header_extractor(self, parent: ET.Element, extraction):
         """Extract a value from a response header (uses Regex Extractor in header mode)."""
