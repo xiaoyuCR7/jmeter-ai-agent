@@ -143,3 +143,89 @@ def test_experience_save_recovers_when_concurrent_delete_returns_none_from_updat
     assert saved is not None
     assert saved.title == 'Cache stampede'
     assert saved.id in stored
+
+
+def test_experience_save_does_not_recreate_lesson_after_project_cleanup(monkeypatch):
+    stored = {}
+
+    class FakeStore:
+        def get(self, doc_id):
+            return SimpleNamespace(id=doc_id, metadata={'status': 'active'})
+
+        def update(self, doc_id, **kwargs):
+            experience.forget_project('proj-del')
+            return None
+
+        def delete_project(self, project_id, doc_types=None):
+            stored.clear()
+            return 1
+
+        def add(self, doc):
+            stored[doc.id] = doc
+
+    monkeypatch.setattr(experience, 'lesson_store', FakeStore())
+    with pytest.raises(LookupError):
+        experience.save('proj-del', 'known_issue', 'Cleanup race', 'Should not reinsert', ['cleanup'])
+    assert stored == {}
+
+
+def test_experience_save_raises_when_conflict_fallback_update_returns_none(monkeypatch):
+    import sqlite3
+
+    class FakeStore:
+        def __init__(self):
+            self.gets = 0
+
+        def get(self, doc_id):
+            self.gets += 1
+            if self.gets == 1:
+                return None
+            return SimpleNamespace(id=doc_id, metadata={'status': 'active'})
+
+        def add(self, doc):
+            raise sqlite3.IntegrityError('UNIQUE constraint failed')
+
+        def update(self, doc_id, **kwargs):
+            return None
+
+    monkeypatch.setattr(experience, 'lesson_store', FakeStore())
+    with pytest.raises(RuntimeError):
+        experience.save('proj-race', 'known_issue', 'Conflict race', 'Unwritten', ['race'])
+
+
+def test_fact_validator_compares_named_sampler_when_overall_ttft_is_infinite():
+    sm = SimpleNamespace(
+        ttft_avg_ms=float('inf'),
+        ttft_max_ms=None,
+        ttft_percentiles={},
+        tpot_avg_ms=None,
+        tpot_p95_ms=None,
+        tpot_percentiles={},
+        tokens_per_sec=None,
+        per_stream_tokens_per_sec_avg=None,
+        stream_interruption_rate=None,
+        per_label={'checkout': {'ttft_avg': 42.0}},
+    )
+    fact = SimpleNamespace(
+        execution_id='exec-ttft-1',
+        summary=None,
+        raw_summary=None,
+        total_requests=3,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=50.0,
+        min_response_time=10.0,
+        max_response_time=100.0,
+        throughput=10.0,
+        percentiles={},
+        streaming_metrics=sm,
+        per_label={'checkout': {'count': 1, 'avg_response_time': 50.0}},
+        labels=[{'label': 'checkout', 'count': 1, 'avg_response_time': 50.0, 'ttft_avg_ms': 42.0}],
+        top_slow_labels=[],
+        top_error_labels=[],
+        comparison_context=None,
+    )
+    validator = FactValidator()
+    res = validator.validate('checkout average TTFT 42 ms', fact)
+    assert res.is_valid is True
+    assert res.missing_fields == []
