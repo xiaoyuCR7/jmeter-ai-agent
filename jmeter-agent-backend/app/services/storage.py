@@ -89,6 +89,9 @@ class ExecutionCache(MutableMapping):
         if whole is None:
             return light  # Its row is gone or unreadable; what is known is still better than nothing.
         with self._cache_lock:
+            if execution_id in self._hot:
+                self._hot.move_to_end(execution_id)
+                return self._hot[execution_id]
             if execution_id in self._light:
                 self._hot[execution_id] = whole
                 self._hot.move_to_end(execution_id)
@@ -205,10 +208,7 @@ class SharedStore:
         self.projects[project_id] = project
 
     def delete_project(self, project_id: str) -> bool:
-        if project_id in self.projects:
-            del self.projects[project_id]
-            return True
-        return False
+        return self.projects.pop(project_id, None) is not None
 
     def has_project(self, project_id: str) -> bool:
         return project_id in self.projects
@@ -226,10 +226,7 @@ class SharedStore:
         self.test_plans[plan_id] = plan
 
     def delete_test_plan(self, plan_id: str) -> bool:
-        if plan_id in self.test_plans:
-            del self.test_plans[plan_id]
-            return True
-        return False
+        return self.test_plans.pop(plan_id, None) is not None
 
     # ── Executions ────────────────────────────────────────
 

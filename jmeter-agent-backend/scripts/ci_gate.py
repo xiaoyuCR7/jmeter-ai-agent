@@ -12,11 +12,14 @@ The access token comes from --token, the JMETER_AGENT_TOKEN variable, or the bac
 that runs JMeter Agent (a self-hosted CI runner). Only the standard library is used.
 """
 import argparse
+import http.client
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TOKEN_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.local_access_token')
@@ -40,7 +43,10 @@ def call(base: str, key: str, method: str, path: str) -> dict:
                                      headers={'Authorization': f'Bearer {key}', 'Accept': 'application/json'})
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            return json.loads(response.read() or b'{}')
+            payload = json.loads(response.read() or b'{}')
+            if not isinstance(payload, dict):
+                raise ValueError(f'{method} {path} returned unexpected JSON payload type')
+            return payload
     except urllib.error.HTTPError as error:
         detail = error.read().decode('utf-8', 'replace')
         raise RuntimeError(f'{method} {path} -> HTTP {error.code}: {detail}') from None
@@ -58,22 +64,31 @@ def main(argv=None) -> int:
     parser.add_argument('--approved-sha256', default='',
                         help='Approve a plan with scripts: the sha256 the first refusal printed')
     args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print('--timeout must be a finite positive number', file=sys.stderr)
+        return 2
+    if not math.isfinite(args.poll) or args.poll <= 0:
+        print('--poll must be a finite positive number', file=sys.stderr)
+        return 2
     key = token(args.token)
-    query = f'?approved_sha256={args.approved_sha256}' if args.approved_sha256 else ''
+    encoded_plan = urllib.parse.quote(args.plan, safe='')
+    query = f'?approved_sha256={urllib.parse.quote(args.approved_sha256, safe="")}' if args.approved_sha256 else ''
     try:
-        execution = call(args.url, key, 'POST', f'/test-plans/{args.plan}/execute{query}')
-        print(f"Started run {execution['id']}", flush=True)
+        execution = call(args.url, key, 'POST', f'/test-plans/{encoded_plan}/execute{query}')
+        exec_id = str(execution['id'])
+        print(f"Started run {exec_id}", flush=True)
+        encoded_exec_id = urllib.parse.quote(exec_id, safe='')
         deadline = time.monotonic() + args.timeout
         while True:
             result = call(args.url, key, 'GET',
-                          f"/executions/{execution['id']}/gate" + ('?strict=false' if args.lenient else ''))
+                          f'/executions/{encoded_exec_id}/gate' + ('?strict=false' if args.lenient else ''))
             if result.get('gate') != 'pending':
                 break
             if time.monotonic() > deadline:
                 print(f'Timed out after {args.timeout:g}s; the run is still {result.get("status")}', file=sys.stderr)
                 return 2
             time.sleep(args.poll)
-    except (RuntimeError, OSError, ValueError, KeyError) as error:
+    except (RuntimeError, OSError, ValueError, KeyError, http.client.HTTPException) as error:
         print(error, file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))

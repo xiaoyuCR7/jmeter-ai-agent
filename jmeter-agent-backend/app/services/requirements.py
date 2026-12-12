@@ -370,13 +370,19 @@ def _matching_labels(summary: DetailedTestSummary, transaction: str,
     return [label for label in labels if needle in label.lower()]
 
 
+def _finite_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
 def _label_value(stats: dict, metric: str) -> Optional[float]:
     key = {'p90': 'p90_response_time', 'p95': 'p95_response_time', 'p99': 'p99_response_time'}.get(metric, metric)
     # Fast failures must not satisfy a latency or throughput limit. Reports parsed before
     # success stats existed have only the combined numbers.
     source = stats if metric == 'error_rate' else stats.get('success') or stats
-    value = source.get(key)
-    return float(value) if isinstance(value, (int, float)) else None
+    return _finite_float(source.get(key))
 
 
 def _streaming_global_value(summary: DetailedTestSummary, metric: str) -> Optional[float]:
@@ -391,8 +397,7 @@ def _streaming_global_value(summary: DetailedTestSummary, metric: str) -> Option
         'tokens_per_sec': sm.tokens_per_sec,
         'stream_interruption_rate': sm.stream_interruption_rate,
     }
-    value = mapping.get(metric)
-    return float(value) if isinstance(value, (int, float)) else None
+    return _finite_float(mapping.get(metric))
 
 
 def _streaming_label_value(stats: dict, metric: str) -> Optional[float]:
@@ -405,9 +410,9 @@ def _streaming_label_value(stats: dict, metric: str) -> Optional[float]:
         'stream_interruption_rate': ('stream_interruption_rate',),
     }
     for key in key_map.get(metric, (metric,)):
-        value = stats.get(key)
-        if isinstance(value, (int, float)):
-            return float(value)
+        parsed = _finite_float(stats.get(key))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -420,7 +425,7 @@ def _global_value(summary: DetailedTestSummary, metric: str) -> Optional[float]:
         value = (summary.percentiles or {}).get('p90')
     else:
         value = getattr(summary, _SUMMARY_FIELDS[metric], None)
-    return float(value) if isinstance(value, (int, float)) else None
+    return _finite_float(value)
 
 
 def _passes(actual: float, operator: str, expected: float) -> bool:
@@ -469,8 +474,9 @@ def _sustained_throughput(summary: DetailedTestSummary) -> Optional[float]:
     """
     steady = (summary.diagnostics or {}).get('steady') or {}
     window = ((summary.diagnostics or {}).get('load') or {}).get('steady_window') or {}
-    if isinstance(steady.get('throughput'), (int, float)) and window.get('seconds'):
-        return float(steady['throughput'])
+    steady_tps = _finite_float(steady.get('throughput'))
+    if steady_tps is not None and window.get('seconds'):
+        return steady_tps
     return _global_value(summary, 'throughput')
 
 
@@ -520,7 +526,8 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
     for group in root.iter():
         if group.tag.endswith('ThreadGroup') and group.get('enabled') != 'false':
             value = next((p.text for p in group if p.get('name') == 'ThreadGroup.num_threads'), None)
-            threads += int(value) if value and value.strip().isdigit() else 0
+            cleaned_threads = value.strip() if value else ''
+            threads += int(cleaned_threads) if cleaned_threads.isdecimal() else 0
     caps = []
     for timer in root.iter('ConstantThroughputTimer'):
         if timer.get('enabled') == 'false':
@@ -580,8 +587,14 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
                     candidates = list(per_label) if item.scope == 'each' else _matching_labels(summary, item.transaction, routes)
                     values = {label: v for label in candidates
                               if (v := _label_value(per_label[label], item.metric)) is not None}
-                    has_unmeasured_candidate = False
-                actual = None if has_unmeasured_candidate or not values else _worst(list(values.values()), item.operator)
+                    has_unmeasured_candidate = bool(candidates) and len(values) < len(candidates)
+                worst = _worst(list(values.values()), item.operator) if values else None
+                if worst is not None and not _passes(worst, item.operator, item.value):
+                    actual = worst
+                elif has_unmeasured_candidate or worst is None:
+                    actual = None
+                else:
+                    actual = worst
                 labels = list(values) if item.scope == 'transaction' else \
                     [label for label, v in values.items() if not _passes(v, item.operator, item.value)]
             elif item.metric == 'throughput':
