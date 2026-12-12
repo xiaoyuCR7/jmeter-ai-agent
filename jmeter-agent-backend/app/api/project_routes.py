@@ -154,8 +154,13 @@ async def delete_project(project_id: str):
         store.executions.pop(execution.id, None)
     store.projects.pop(project_id, None)
     for plan in plans:
-        if os.path.isfile(plan.jmx_path):
-            os.remove(plan.jmx_path)
+        try:
+            if os.path.isfile(plan.jmx_path):
+                os.remove(plan.jmx_path)
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            logger.warning("Failed to remove JMX file %s for deleted project %s: %s", plan.jmx_path, project_id, err)
     if os.path.exists(project_dir):
         shutil.rmtree(project_dir, ignore_errors=True)
     await _forget_project(project_id, executions)
@@ -164,11 +169,11 @@ async def delete_project(project_id: str):
 
 async def _forget_project(project_id: str, executions: list):
     """Reports and memory of a deleted project; the project is already gone, so a failure is only logged."""
-    reports_root = os.path.realpath(settings.REPORTS_DIR)
+    reports_root = os.path.normcase(os.path.realpath(settings.REPORTS_DIR))
     for execution in executions:
         if not execution.report_dir:
             continue
-        report_dir = os.path.realpath(execution.report_dir)
+        report_dir = os.path.normcase(os.path.realpath(execution.report_dir))
         try:
             inside = report_dir != reports_root and os.path.commonpath([report_dir, reports_root]) == reports_root
         except ValueError:  # Another drive on Windows: certainly not ours.

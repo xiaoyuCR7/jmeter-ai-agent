@@ -129,9 +129,11 @@ async def get_templates():
 async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str = DEFAULT_PROJECT_ID):
     """生成测试计划（支持指定的项目ID或路径参数）"""
     try:
-        # Ensure project exists
-        if project_id not in store.projects:
+        # Ensure project exists before running generation or writing JMX files
+        if project_id == DEFAULT_PROJECT_ID and project_id not in store.projects:
             await ensure_default_project()
+        if project_id not in store.projects:
+            raise HTTPException(status_code=404, detail="Project not found")
 
         generator = JMXGenerator(model_type=request.ai_model)
 
@@ -183,7 +185,14 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
             endpoints_count=len(request.endpoints) if request.endpoints else 0
         )
 
-        await _persist_test_plan(info)
+        try:
+            await _persist_test_plan(info)
+        except Exception:
+            try:
+                os.remove(jmx_path)
+            except OSError:
+                pass
+            raise
         return info
     except (HTTPException, ServiceError):
         raise
@@ -231,8 +240,12 @@ async def delete_test_plan(plan_id: str):
         if plan is None:
             raise HTTPException(status_code=404, detail="Test plan not found")
         await _delete_test_plan_from_db(plan_id)
-        if os.path.exists(plan.jmx_path):
+        try:
             os.remove(plan.jmx_path)
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            logger.warning("Failed to remove JMX file %s for deleted plan %s: %s", plan.jmx_path, plan_id, err)
     return {"success": True}
 
 
@@ -318,10 +331,12 @@ async def parse_test_plan(plan_id: str):
     if plan_id not in store.test_plans:
         raise HTTPException(status_code=404, detail="Test plan not found")
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
     try:
-        return parse_jmx(plan.jmx_path)
+        return await asyncio.to_thread(parse_jmx, plan.jmx_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="JMX file not found") from e
     except (ET.ParseError, ValueError) as e:
         raise HTTPException(status_code=400, detail="Invalid JMX file") from e
     except Exception as e:
@@ -336,12 +351,20 @@ async def get_jmx_content(plan_id: str):
         raise HTTPException(status_code=404, detail="Test plan not found")
     
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
-    
-    with open(plan.jmx_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-    
+
+    def _read_jmx(path: str) -> str:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    try:
+        content = await asyncio.to_thread(_read_jmx, plan.jmx_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="JMX file not found") from e
+    except UnicodeDecodeError as e:
+        raise HTTPException(status_code=400, detail="Invalid JMX file encoding") from e
+
     return {"content": content}
 
 
@@ -352,7 +375,7 @@ async def download_test_plan(plan_id: str):
         raise HTTPException(status_code=404, detail="Test plan not found")
     
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
     
     return FileResponse(

@@ -96,7 +96,8 @@ class TrustedHostMiddleware:
             try:
                 parsed = urlsplit('//' + raw_hosts[0]) if len(raw_hosts) == 1 else None
                 valid = parsed is not None and parsed.hostname in allowed and not (
-                    parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment)
+                    parsed.username is not None or parsed.password is not None
+                    or parsed.path or parsed.query or parsed.fragment)
                 if parsed is not None:
                     parsed.port  # Reject malformed ports as well.
             except ValueError:
