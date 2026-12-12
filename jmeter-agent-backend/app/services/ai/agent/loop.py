@@ -136,9 +136,15 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
                 for call in calls])
             conversation.append(request)
             record(request)
+            from app.services.confirmations import _redact_arguments_for_storage
             for index, call in enumerate(calls):
+                safe_args = (
+                    _redact_arguments_for_storage(call.arguments)
+                    if isinstance(call.arguments, dict)
+                    else call.arguments
+                )
                 emit('tool_call', f'Round {rounds}/{max_rounds}: {call.name}',
-                     {'tool': call.name, 'args': call.arguments, 'round': rounds})
+                     {'tool': call.name, 'args': safe_args, 'round': rounds})
                 try:
                     result = await execute_tool(tools, call.name, call.arguments)
                 except asyncio.CancelledError:
