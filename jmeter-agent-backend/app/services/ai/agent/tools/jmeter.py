@@ -1,6 +1,7 @@
 """Agent tools for JMeter test execution and report analysis."""
 
 import os
+import stat
 import asyncio
 import logging
 from typing import Optional
@@ -245,18 +246,25 @@ async def read_test_log(log_path: str, lines: int = 100) -> dict:
         lines: Number of lines to read from the end.
     """
     try:
+        _report_parser._validate_tail_lines(lines)
         from app.core.config import safe_path
         log_path = safe_path(log_path)
     except ValueError as e:
         return {"error": str(e), "log": ""}
 
-    if not os.path.isfile(log_path):
-        return {"error": f"Log file not found: {log_path}", "log": ""}
+    try:
+        stream = open(log_path, "rb")
+    except OSError as e:
+        return {"error": str(e), "log": ""}
 
     try:
-        content = await asyncio.to_thread(_report_parser.read_log, log_path, lines)
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return {"error": f"Log file not found: {log_path}", "log": ""}
+        content = await asyncio.to_thread(_report_parser._read_log_stream, stream, lines)
     except (ValueError, OSError) as e:
         return {"error": str(e), "log": ""}
+    finally:
+        stream.close()
     return {"log": content, "line_count": len(content.splitlines())}
 
 
