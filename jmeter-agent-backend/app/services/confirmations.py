@@ -154,13 +154,27 @@ def compute_request_hash(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _project_of(arguments: dict) -> str | None:
+def _project_of(arguments: dict, tool_name: str | None = None) -> str | None:
     """The project a call acts on, so the user can tell which one is being asked about."""
     from app.services.storage import store
     project_id = arguments.get('project_id')
-    _, plan = resolve_jmx_path(arguments)
-    if not project_id and plan is not None:
+    resolved_path, plan = resolve_jmx_path(arguments)
+    if (not isinstance(project_id, str) or not project_id.strip()) and plan is not None:
         project_id = plan.project_id
+    if (not isinstance(project_id, str) or not project_id.strip()) and resolved_path:
+        try:
+            rel = Path(resolved_path).resolve().relative_to(Path(settings.TEST_PLANS_DIR).resolve())
+            if len(rel.parts) >= 2 and rel.parts[0] in store.projects:
+                project_id = rel.parts[0]
+        except ValueError:
+            pass
+    if (not isinstance(project_id, str) or not project_id.strip()) and tool_name in (
+        'run_llm_benchmark',
+        'run_mcp_benchmark',
+        'execute_test',
+        'execute_distributed',
+    ):
+        project_id = 'default'
     project = store.get_project(project_id) if isinstance(project_id, str) else None
     return project.name if project else project_id
 
@@ -288,7 +302,7 @@ class ConfirmationManager:
         self._pending[request_id] = {
             'id': request_id, 'tool': tool_name, 'arguments': copy.deepcopy(arguments),
             'details': copy.deepcopy(details) if details else None,
-            'source': confirmation_source.get(), 'project': _project_of(arguments),
+            'source': confirmation_source.get(), 'project': _project_of(arguments, tool_name),
             'expires_at': time.time() + self.timeout_seconds, 'future': future,
         }
         try:
@@ -387,7 +401,7 @@ class ConfirmationManager:
             details_json=json.dumps(redacted_details, ensure_ascii=False, default=str) if redacted_details is not None else None,
             request_hash=compute_request_hash(tool_name, arguments, details),
             source=confirmation_source.get(),
-            project=_project_of(arguments),
+            project=_project_of(arguments, tool_name),
             status='pending',
             reason=reason,
             created_at=now,
