@@ -378,10 +378,31 @@ async function loadSettings() {
 }
 watch(projectId, loadSettings, { immediate: true })
 
+async function waitPendingEnvSaves(id: string) {
+  const prefix = `${id}:`
+  const seen = new Set<Promise<void>>()
+  while (true) {
+    const pending: Promise<void>[] = []
+    for (const [key, promise] of envSaves.entries()) {
+      if (key.startsWith(prefix) && !seen.has(promise)) {
+        seen.add(promise)
+        pending.push(promise)
+      }
+    }
+    if (pending.length === 0) return
+    await Promise.all(pending)
+  }
+}
+
 async function loadProject() {
   const id = projectId.value
   const seq = ++projectSeq
   try {
+    const pendingSave = projectInfoSaves.get(id)
+    if (pendingSave) {
+      await pendingSave
+      if (disposed || seq !== projectSeq || id !== projectId.value) return
+    }
     const res = await api.getProject(id)
     if (disposed || seq !== projectSeq || id !== projectId.value) return
     projectForm.name = res.data.name || ''
@@ -396,6 +417,8 @@ async function loadEnvironments() {
   const id = projectId.value
   const seq = ++envSeq
   try {
+    await waitPendingEnvSaves(id)
+    if (disposed || seq !== envSeq || id !== projectId.value) return
     const res = await api.getProjectEnvironments(id)
     if (disposed || seq !== envSeq || id !== projectId.value) return
     if (res.data?.environments) {
