@@ -70,11 +70,18 @@ async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) 
         return json.loads(bytes(buf))
 
 
-async def _resolve_pinned_transport(base_url: str) -> httpx.AsyncHTTPTransport:
-    parts = urlsplit(base_url)
-    host = (parts.hostname or '').strip().lower().rstrip('.')
-    port = parts.port or (443 if parts.scheme.lower() == 'https' else 80)
-    addrinfos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+async def _resolve_pinned_transport(
+    base_url: str, *, trust_env: Optional[bool] = None
+) -> httpx.AsyncHTTPTransport:
+    parsed = httpx.URL(base_url)
+    host = parsed.raw_host.decode('ascii').strip().lower()
+    if not host:
+        raise ValueError('Invalid model provider api_base URL')
+    port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
+    addrinfos = await asyncio.wait_for(
+        asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM),
+        timeout=_TIMEOUT.connect,
+    )
     if not addrinfos:
         raise ValueError(f'Model provider host {host!r} resolved to no addresses')
     pinned_ips: list[str] = []
@@ -87,7 +94,7 @@ async def _resolve_pinned_transport(base_url: str) -> httpx.AsyncHTTPTransport:
         if raw_ip not in seen:
             seen.add(raw_ip)
             pinned_ips.append(raw_ip)
-    return _build_pinned_transport(host, tuple(pinned_ips))
+    return _build_pinned_transport(host, tuple(pinned_ips), trust_env=trust_env)
 
 
 async def _ask_provider(config: dict, transport=None) -> Optional[int]:
@@ -95,7 +102,7 @@ async def _ask_provider(config: dict, transport=None) -> Optional[int]:
     is_anthropic = config.get('adapter_type') == 'anthropic'
     default_base = 'https://api.anthropic.com' if is_anthropic else 'https://api.openai.com/v1'
     base = _validated_api_base(config.get('api_base') or default_base)
-    active_transport = transport if transport is not None else await _resolve_pinned_transport(base)
+    active_transport = transport if transport is not None else await _resolve_pinned_transport(base, trust_env=False)
     async with httpx.AsyncClient(
         timeout=_TIMEOUT, transport=active_transport, follow_redirects=False, trust_env=False
     ) as client:

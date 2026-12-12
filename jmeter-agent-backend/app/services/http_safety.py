@@ -293,6 +293,7 @@ def _build_pinned_transport(
     fail_closed: bool = True,
     verify: ssl.SSLContext | bool = True,
     proxy: Optional[str] = None,
+    trust_env: Optional[bool] = None,
 ) -> httpx.AsyncHTTPTransport:
     """Build an ``httpx.AsyncHTTPTransport`` pinned to pre-validated IPs (or validated explicit proxy).
 
@@ -300,6 +301,8 @@ def _build_pinned_transport(
     do not expose ``_pool._network_backend`` rather than silently falling back to unpinned DNS.
     """
     transport_kwargs: dict = {"verify": verify}
+    if trust_env is not None:
+        transport_kwargs["trust_env"] = trust_env
     if limits is not None:
         transport_kwargs["limits"] = limits
     if proxy:

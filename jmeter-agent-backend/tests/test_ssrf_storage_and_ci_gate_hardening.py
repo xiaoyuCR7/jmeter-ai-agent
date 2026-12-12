@@ -122,3 +122,39 @@ def test_ci_gate_rejects_invalid_timeout_poll_and_handles_http_exception(monkeyp
 
     monkeypatch.setattr(ci_gate.urllib.request, "urlopen", boom_urlopen)
     assert ci_gate.main(["--plan", "plan/1?x=2", "--token", "t"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_model_limits_pinned_transport_preserves_trust_env_false_and_wire_host(monkeypatch, tmp_path):
+    bad_cert = tmp_path / "bad_cert.pem"
+    bad_cert.write_text("not a certificate", encoding="utf-8")
+    monkeypatch.setenv("SSL_CERT_FILE", str(bad_cert))
+
+    seen_hosts = []
+
+    def fake_getaddrinfo(host, port, type=None):
+        seen_hosts.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(model_limits.socket, "getaddrinfo", fake_getaddrinfo)
+    transport = await model_limits._resolve_pinned_transport("https://api.example.com./v1", trust_env=False)
+    try:
+        assert seen_hosts == ["api.example.com."]
+        assert transport._pool._network_backend._expected_host == "api.example.com."
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_model_limits_dns_resolution_respects_connect_timeout(monkeypatch):
+    import asyncio
+    import time
+
+    def slow_getaddrinfo(_host, _port, type=None):
+        time.sleep(0.3)
+        return []
+
+    monkeypatch.setattr(model_limits.socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setattr(model_limits, "_TIMEOUT", model_limits.httpx.Timeout(1.0, connect=0.05))
+    with pytest.raises(asyncio.TimeoutError):
+        await model_limits._resolve_pinned_transport("https://api.example.com/v1", trust_env=False)
