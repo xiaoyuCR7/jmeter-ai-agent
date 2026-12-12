@@ -1,0 +1,110 @@
+import json
+import xml.etree.ElementTree as ET
+import pytest
+
+from app.models.schemas import DetailedTestSummary
+from app.services.engines.async_stream_engine import AsyncStreamEngine
+from app.services.jmeter.jmx_builder import build_jmx
+from app.services.jmeter.junit import _failed, junit_xml
+from app.services.jmeter.live_stats import BUCKET_MS, KEEP_BUCKETS, LiveStats
+
+
+def test_live_stats_add_tidies_without_snapshot_polling():
+    stats = LiveStats()
+    for i in range(KEEP_BUCKETS + 50):
+        stats.add(stamp=i * BUCKET_MS, elapsed=10, success=True, label="GET /api", threads=5)
+    assert len(stats.buckets) <= KEEP_BUCKETS
+    oldest_bucket = next(iter(stats.buckets.values()))
+    assert oldest_bucket.times is None
+
+
+def test_jmx_builder_blocks_non_prop_tag_smuggling_in_source_props():
+    malicious_tree = {
+        "type": "TestPlan",
+        "name": "Plan",
+        "enabled": True,
+        "properties": {
+            "__source": {
+                "snapshot": {},
+                "props": [
+                    ("", '<JSR223Sampler testname="evil"><stringProp name="script">rm -rf /</stringProp></JSR223Sampler>'),
+                ],
+            }
+        },
+        "children": [],
+    }
+    with pytest.raises(ValueError, match="Invalid JMX tree"):
+        build_jmx(malicious_tree)
+
+
+def test_junit_handles_non_finite_and_negative_values():
+    assert _failed(100, float("nan")) == 0
+    assert _failed(100, float("inf")) == 0
+    assert _failed(100, -10.0) == 0
+    assert _failed(100, 250.0) == 100
+
+    summary = DetailedTestSummary(
+        total_requests=10,
+        error_rate=float("nan"),
+        avg_response_time=float("nan"),
+        min_response_time=1.0,
+        max_response_time=10.0,
+        throughput=-5.0,
+        received_bytes_per_sec=0.0,
+        sent_bytes_per_sec=0.0,
+        percentiles={"p95": float("inf"), "p99": 20.0},
+        per_label={
+            "GET /items": {
+                "count": 10,
+                "avg_response_time": float("nan"),
+                "error_rate": float("nan"),
+            }
+        },
+    )
+    xml_bytes = junit_xml(summary)
+    root = ET.fromstring(xml_bytes)
+    assert root.attrib["time"] == "0.000"
+    props = {p.attrib["name"]: p.attrib["value"] for p in root.findall("./properties/property")}
+    assert "error_rate_percent" not in props
+    assert "p95_response_time_ms" not in props
+    assert props["p99_response_time_ms"] == "20"
+
+
+@pytest.mark.asyncio
+async def test_async_stream_engine_rejects_non_finite_first_token_timeout_and_bool_max_connections(
+    tmp_path, monkeypatch
+):
+    engine = AsyncStreamEngine()
+    monkeypatch.setattr(
+        "app.services.engines.async_stream_engine.resolve_and_validate_stream_target_url",
+        lambda url, **_kw: (url, ("127.0.0.1",)),
+    )
+    plan1 = tmp_path / "ft_nan.json"
+    plan1.write_text(
+        json.dumps(
+            {
+                "target_url": "https://example.com/v1/chat/completions",
+                "concurrency": 1,
+                "duration_seconds": 1,
+                "first_token_timeout_seconds": float("nan"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="first_token_timeout_seconds"):
+        await engine.execute(str(plan1), execution_id="exec-ft-nan")
+
+    plan2 = tmp_path / "mc_bool.json"
+    plan2.write_text(
+        json.dumps(
+            {
+                "target_url": "https://example.com/v1/chat/completions",
+                "concurrency": 1,
+                "duration_seconds": 1,
+                "max_connections": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="max_connections"):
+        await engine.execute(str(plan2), execution_id="exec-mc-bool")

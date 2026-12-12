@@ -61,7 +61,8 @@ class LiveStats:
     def add(self, stamp: int, elapsed: int, success: bool, label: str = '', threads: int = 0) -> None:
         key = stamp // BUCKET_MS
         bucket = self.buckets.get(key)
-        if bucket is None:
+        created = bucket is None
+        if created:
             if len(self.buckets) >= KEEP_BUCKETS and key < next(iter(self.buckets)):
                 return  # Older than everything kept: it has scrolled off.
             out_of_order = bool(self.buckets) and key < next(reversed(self.buckets))
@@ -71,6 +72,8 @@ class LiveStats:
         bucket.add(elapsed, success, threads)
         self.first_ms = stamp if self.first_ms is None else min(self.first_ms, stamp)
         self.latest_ms = stamp if self.latest_ms is None else max(self.latest_ms, stamp)
+        if created:
+            self.tidy()
         self.requests += 1
         self.errors += 0 if success else 1
         self.total_ms += elapsed

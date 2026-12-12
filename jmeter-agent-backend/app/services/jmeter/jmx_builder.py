@@ -150,6 +150,20 @@ def _build_from_source(elem: ET.Element, testclass: str, properties: Dict[str, A
         elif name == "HTTPsampler.Arguments" and testclass in HTTP_SAMPLER_CLASSES:
             _build_http_sampler_properties(elem, dict(properties))
 
+    allowed_prop_tags = frozenset({
+        "stringProp", "boolProp", "intProp", "longProp",
+        "floatProp", "doubleProp", "elementProp", "collectionProp", "objProp",
+    })
+
+    def parse_source_prop(raw_xml: Any) -> ET.Element:
+        try:
+            parsed = ET.fromstring(raw_xml)
+        except (ET.ParseError, TypeError) as exc:
+            raise ValueError("Invalid JMX tree") from exc
+        if parsed.tag not in allowed_prop_tags:
+            raise ValueError("Invalid JMX tree")
+        return parsed
+
     written = set()
     raw_props = source.get("props")
     if not isinstance(raw_props, list):
@@ -162,17 +176,11 @@ def _build_from_source(elem: ET.Element, testclass: str, properties: Dict[str, A
         if name in DERIVED_PROPS:
             written.add(name)
             if all(unchanged(k) for k in DERIVED_PROPS[name]):
-                try:
-                    elem.append(ET.fromstring(xml))
-                except (ET.ParseError, TypeError) as exc:
-                    raise ValueError("Invalid JMX tree") from exc
+                elem.append(parse_source_prop(xml))
             else:
                 rebuild_derived(name)
         elif not name or (name in properties and unchanged(name)):
-            try:
-                elem.append(ET.fromstring(xml))
-            except (ET.ParseError, TypeError) as exc:
-                raise ValueError("Invalid JMX tree") from exc
+            elem.append(parse_source_prop(xml))
             written.add(name)
         elif name in properties:
             _build_property(elem, name, properties[name])
