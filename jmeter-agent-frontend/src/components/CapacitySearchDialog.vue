@@ -197,8 +197,8 @@ async function start() {
   starting.value = true
   try {
     const { data } = await api.startCapacitySearch(planId, { ...form })
-    if (disposed || sSeq !== startSeq || !props.modelValue || props.plan?.id !== planId) return
-    if (seq !== requestSeq) {
+    if (disposed || !props.modelValue || props.plan?.id !== planId) return
+    if (sSeq !== startSeq || seq !== requestSeq) {
       load()
       return
     }
