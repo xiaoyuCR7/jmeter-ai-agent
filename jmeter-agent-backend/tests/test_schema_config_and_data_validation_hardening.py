@@ -78,20 +78,25 @@ async def test_data_routes_handle_concurrent_deletion_toctou(monkeypatch, tmp_pa
 
     # 1. list_data_files skips a file vanished between isfile and metadata stat
     real_stat = os.stat
+    real_isfile = os.path.isfile
     csv_stat_calls = 0
+
+    def fake_isfile(path):
+        if str(path).endswith("users.csv"):
+            return True
+        return real_isfile(path)
 
     def vanishing_stat(path, *args, **kwargs):
         nonlocal csv_stat_calls
         if str(path).endswith("users.csv"):
             csv_stat_calls += 1
-            if csv_stat_calls >= 2:
-                raise FileNotFoundError("vanished")
+            raise FileNotFoundError("vanished")
         return real_stat(path, *args, **kwargs)
 
-    with patch.object(os, "stat", side_effect=vanishing_stat):
+    with patch.object(os.path, "isfile", side_effect=fake_isfile), patch.object(os, "stat", side_effect=vanishing_stat):
         res = await data_routes.list_data_files(project_id="proj_a")
         assert res["files"] == []
-        assert csv_stat_calls >= 2
+        assert csv_stat_calls == 1
 
     # 2. preview_csv returns 404 when open hits FileNotFoundError
     with patch("builtins.open", side_effect=FileNotFoundError("vanished")):
