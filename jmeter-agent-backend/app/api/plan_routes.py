@@ -45,79 +45,83 @@ async def _plan_save_lock(plan_id: str) -> asyncio.Lock:
 
 
 # ===== Test Templates =====
-TEST_TEMPLATES = [
-    TestTemplate(
-        id="baseline",
-        name=tr("基准测试", "Baseline test"),
-        test_type=TestType.BASELINE,
-        description=tr("低并发长时间运行，获取系统基础性能指标", "Low load for a long time, to measure how the system normally performs"),
-        default_config={"test_type": TestType.BASELINE, "concurrent_users": 5, "ramp_up_seconds": 30, 
-                       "duration_seconds": 600, "target_rps": 10, "think_time_ms": 1000},
-        icon="📊"
-    ),
-    TestTemplate(
-        id="concurrency",
-        name=tr("高并发测试", "Concurrency test"),
-        test_type=TestType.CONCURRENCY,
-        description=tr("高并发用户数，测试系统最大承载能力", "Many users at once, to see how much the system carries"),
-        default_config={"test_type": TestType.CONCURRENCY, "concurrent_users": 500, "ramp_up_seconds": 120,
-                       "duration_seconds": 300, "target_rps": 1000, "think_time_ms": 0},
-        icon="🔥"
-    ),
-    TestTemplate(
-        id="ramp_up",
-        name=tr("阶梯加压测试", "Ramp-up test"),
-        test_type=TestType.RAMP_UP,
-        description=tr("逐步增加负载，找到系统性能拐点", "Load raised step by step, to find where performance turns"),
-        default_config={"test_type": TestType.RAMP_UP, "concurrent_users": 200, "ramp_up_seconds": 600,
-                       "duration_seconds": 600, "target_rps": 500, "think_time_ms": 100,
-                       "step_users": 20, "step_duration": 60},
-        icon="📈"
-    ),
-    TestTemplate(
-        id="stress",
-        name=tr("压力测试", "Stress test"),
-        test_type=TestType.STRESS,
-        description=tr("超过正常负载的并发，测试系统极限", "More load than normal, to find the system's limit"),
-        default_config={"test_type": TestType.STRESS, "concurrent_users": 1000, "ramp_up_seconds": 60,
-                       "duration_seconds": 300, "target_rps": 2000, "think_time_ms": 0},
-        icon="⚡"
-    ),
-    TestTemplate(
-        id="stability",
-        name=tr("稳定性测试", "Stability test"),
-        test_type=TestType.STABILITY,
-        description=tr("中等并发长时间运行，验证系统稳定性", "Moderate load for a long time, to check the system stays stable"),
-        default_config={"test_type": TestType.STABILITY, "concurrent_users": 100, "ramp_up_seconds": 60,
-                       "duration_seconds": 3600, "target_rps": 200, "think_time_ms": 500},
-        icon="🛡️"
-    ),
-    TestTemplate(
-        id="spike",
-        name=tr("尖峰测试", "Spike test"),
-        test_type=TestType.SPIKE,
-        description=tr("短时间内大量用户涌入，测试突发流量应对能力", "Many users arriving at once, to see how a sudden burst is handled"),
-        default_config={"test_type": TestType.SPIKE, "concurrent_users": 2000, "ramp_up_seconds": 10,
-                       "duration_seconds": 120, "target_rps": 5000, "think_time_ms": 0},
-        icon="🚀"
-    ),
-    TestTemplate(
-        id="custom",
-        name=tr("自定义测试", "Custom test"),
-        test_type=TestType.CUSTOM,
-        description=tr("完全自定义并发、Ramp-up、持续时间等所有测试参数", "Every setting your own: users, ramp-up, duration and the rest"),
-        default_config={"test_type": TestType.CUSTOM, "concurrent_users": 100, "ramp_up_seconds": 60,
-                       "duration_seconds": 300, "target_rps": 100, "think_time_ms": 0},
-        icon="⚙️"
-    ),
-]
+def _build_templates() -> list[TestTemplate]:
+    return [
+        TestTemplate(
+            id="baseline",
+            name=tr("基准测试", "Baseline test"),
+            test_type=TestType.BASELINE,
+            description=tr("低并发长时间运行，获取系统基础性能指标", "Low load for a long time, to measure how the system normally performs"),
+            default_config={"test_type": TestType.BASELINE, "concurrent_users": 5, "ramp_up_seconds": 30,
+                           "duration_seconds": 600, "target_rps": 10, "think_time_ms": 1000},
+            icon="📊"
+        ),
+        TestTemplate(
+            id="concurrency",
+            name=tr("高并发测试", "Concurrency test"),
+            test_type=TestType.CONCURRENCY,
+            description=tr("高并发用户数，测试系统最大承载能力", "Many users at once, to see how much the system carries"),
+            default_config={"test_type": TestType.CONCURRENCY, "concurrent_users": 500, "ramp_up_seconds": 120,
+                           "duration_seconds": 300, "target_rps": 1000, "think_time_ms": 0},
+            icon="🔥"
+        ),
+        TestTemplate(
+            id="ramp_up",
+            name=tr("阶梯加压测试", "Ramp-up test"),
+            test_type=TestType.RAMP_UP,
+            description=tr("逐步增加负载，找到系统性能拐点", "Load raised step by step, to find where performance turns"),
+            default_config={"test_type": TestType.RAMP_UP, "concurrent_users": 200, "ramp_up_seconds": 600,
+                           "duration_seconds": 600, "target_rps": 500, "think_time_ms": 100,
+                           "step_users": 20, "step_duration": 60},
+            icon="📈"
+        ),
+        TestTemplate(
+            id="stress",
+            name=tr("压力测试", "Stress test"),
+            test_type=TestType.STRESS,
+            description=tr("超过正常负载的并发，测试系统极限", "More load than normal, to find the system's limit"),
+            default_config={"test_type": TestType.STRESS, "concurrent_users": 1000, "ramp_up_seconds": 60,
+                           "duration_seconds": 300, "target_rps": 2000, "think_time_ms": 0},
+            icon="⚡"
+        ),
+        TestTemplate(
+            id="stability",
+            name=tr("稳定性测试", "Stability test"),
+            test_type=TestType.STABILITY,
+            description=tr("中等并发长时间运行，验证系统稳定性", "Moderate load for a long time, to check the system stays stable"),
+            default_config={"test_type": TestType.STABILITY, "concurrent_users": 100, "ramp_up_seconds": 60,
+                           "duration_seconds": 3600, "target_rps": 200, "think_time_ms": 500},
+            icon="🛡️"
+        ),
+        TestTemplate(
+            id="spike",
+            name=tr("尖峰测试", "Spike test"),
+            test_type=TestType.SPIKE,
+            description=tr("短时间内大量用户涌入，测试突发流量应对能力", "Many users arriving at once, to see how a sudden burst is handled"),
+            default_config={"test_type": TestType.SPIKE, "concurrent_users": 2000, "ramp_up_seconds": 10,
+                           "duration_seconds": 120, "target_rps": 5000, "think_time_ms": 0},
+            icon="🚀"
+        ),
+        TestTemplate(
+            id="custom",
+            name=tr("自定义测试", "Custom test"),
+            test_type=TestType.CUSTOM,
+            description=tr("完全自定义并发、Ramp-up、持续时间等所有测试参数", "Every setting your own: users, ramp-up, duration and the rest"),
+            default_config={"test_type": TestType.CUSTOM, "concurrent_users": 100, "ramp_up_seconds": 60,
+                           "duration_seconds": 300, "target_rps": 100, "think_time_ms": 0},
+            icon="⚙️"
+        ),
+    ]
+
+
+TEST_TEMPLATES = _build_templates()
 
 
 # ===== Test Plans =====
 @router.get("/templates", response_model=list)
 async def get_templates():
     """获取测试模板列表"""
-    return TEST_TEMPLATES
+    return _build_templates()
 
 
 @router.post("/test-plans/generate", response_model=TestPlanInfo)
@@ -398,8 +402,10 @@ async def diagnose_trial(plan_id: str, lang: str = 'zh-CN', ai_model: Optional[s
 @router.post("/test-plans/{plan_id}/trial/fixes/{fix_id}")
 async def apply_trial_fix(plan_id: str, fix_id: int):
     """把一条已被试跑响应证实的提取器修改写进计划"""
-    plan = _plan(plan_id)
-    try:
-        return await asyncio.to_thread(trial_run.apply_fix, plan, fix_id)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    _plan(plan_id)
+    async with await _plan_save_lock(plan_id):
+        plan = _plan(plan_id)
+        try:
+            return await asyncio.to_thread(trial_run.apply_fix, plan, fix_id)
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
