@@ -102,3 +102,15 @@ def test_prediction_normalize_rejects_boolean_and_overflow_threads():
     assert prediction.normalize({"metric": "p95", "change": "decrease", "value": 10, "threads": 10**400}, []) is None
     ok = prediction.normalize({"metric": "p95", "change": "decrease", "value": 10}, [])
     assert ok is not None and "threads" not in ok
+
+
+def test_prediction_normalize_preserves_after_prerequisite_when_threads_invalid():
+    from app.services.ai.memory import prediction
+
+    res = prediction.normalize(
+        {'metric': 'p95', 'change': 'below', 'value': 100, 'threads': True, 'after': 'enable query cache'},
+        labels=None,
+    )
+    assert res == {'metric': 'p95', 'change': 'below', 'value': 100.0, 'after': 'enable query cache'}
+    assert 'threads' not in res
+    assert prediction.checkable(res) is False
