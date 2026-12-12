@@ -119,7 +119,7 @@ const projects = ref<any[]>([])
 const executions = ref<any[]>([])
 const total = ref(0)
 const loading = ref(false)
-const projectId = ref<string>((route.query.projectId as string) || '')
+const projectId = ref<string>(typeof route.query.projectId === 'string' ? route.query.projectId : '')
 const status = ref('')
 const page = ref(1)
 const logVisible = ref(false)
@@ -182,7 +182,7 @@ watch(() => route.query.projectId, (next) => {
   }
 })
 
-const openReport = (id: string) => router.push(`/executions/${id}`)
+const openReport = (id: string) => router.push(`/executions/${encodeURIComponent(id)}`)
 
 async function cancel(id: string) {
   if (cancellingIds.has(id)) return

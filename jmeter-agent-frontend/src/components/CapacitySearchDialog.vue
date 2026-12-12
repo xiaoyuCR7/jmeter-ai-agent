@@ -32,7 +32,7 @@
           {{ L('起始负载就没有通过', 'The first step did not pass') }}
         </span>
         <span class="muted">{{ current.stop_reason }}</span>
-        <router-link v-if="current.report_execution_id" :to="`/executions/${current.report_execution_id}`">
+        <router-link v-if="current.report_execution_id" :to="`/executions/${encodeURIComponent(current.report_execution_id)}`">
           {{ L('AI 分析报告', 'AI report') }}
         </router-link>
         <el-button v-if="current.status === 'running'" size="small" :loading="cancelling" @click="cancel">{{ L('取消', 'Cancel') }}</el-button>
@@ -61,7 +61,7 @@
         </el-table-column>
         <el-table-column :label="L('说明', 'Note')" min-width="160">
           <template #default="{ row }">
-            <router-link v-if="row.execution_id && row.status !== 'pending'" :to="`/executions/${row.execution_id}`">
+            <router-link v-if="row.execution_id && row.status !== 'pending'" :to="`/executions/${encodeURIComponent(row.execution_id)}`">
               {{ row.note || L('查看报告', 'Report') }}
             </router-link>
             <span v-else>{{ row.note }}</span>
@@ -100,8 +100,10 @@ const running = computed(() => current.value?.status === 'running')
 let timer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 let requestSeq = 0
+let startSeq = 0
+let cancelSeq = 0
 
-const fixed = (value: number | null | undefined, digits = 1) => value == null ? '—' : value.toFixed(digits)
+const fixed = (value: number | null | undefined, digits = 1) => (value == null || !Number.isFinite(value)) ? '—' : value.toFixed(digits)
 const STATUS: Record<string, [string, string, any]> = {
   running: ['进行中', 'Running', 'warning'], finished: ['已完成', 'Finished', 'success'],
   failed: ['未完成', 'Failed', 'danger'], cancelled: ['已取消', 'Cancelled', 'info'],
@@ -190,11 +192,12 @@ async function start() {
     return
   }
   const seq = ++requestSeq
+  const sSeq = ++startSeq
   const planId = props.plan.id
   starting.value = true
   try {
     const { data } = await api.startCapacitySearch(planId, { ...form })
-    if (disposed || !props.modelValue || props.plan?.id !== planId) return
+    if (disposed || sSeq !== startSeq || !props.modelValue || props.plan?.id !== planId) return
     if (seq !== requestSeq) {
       load()
       return
@@ -203,11 +206,11 @@ async function start() {
     history.value = [current.value, ...history.value]
     poll()
   } catch (e: any) {
-    if (disposed || seq !== requestSeq) return
+    if (disposed || sSeq !== startSeq || seq !== requestSeq) return
     const detail = e.response?.data?.detail
     ElMessage.error((typeof detail === 'string' ? detail : detail?.message) || L('无法开始探索', 'Could not start the search'))
   } finally {
-    if (!disposed) starting.value = false
+    if (!disposed && sSeq === startSeq) starting.value = false
   }
 }
 
@@ -215,11 +218,12 @@ async function cancel() {
   const searchId = current.value?.id
   if (cancelling.value || !searchId) return
   const seq = requestSeq
+  const cSeq = ++cancelSeq
   cancelling.value = true
   try {
     await api.cancelCapacitySearch(searchId)
     const { data } = await api.getCapacitySearch(searchId)
-    if (disposed || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
+    if (disposed || cSeq !== cancelSeq || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
     if (data.status !== 'running') {
       requestSeq += 1
       stopPolling()
@@ -228,14 +232,18 @@ async function cancel() {
     const idx = history.value.findIndex(item => item.id === data.id)
     if (idx !== -1) history.value[idx] = data
   } catch (e: any) {
-    if (disposed || seq !== requestSeq) return
+    if (disposed || cSeq !== cancelSeq || seq !== requestSeq) return
     ElMessage.error(e.response?.data?.detail || L('取消失败', 'Could not cancel'))
   } finally {
-    if (!disposed) cancelling.value = false
+    if (!disposed && cSeq === cancelSeq) cancelling.value = false
   }
 }
 
 watch(() => [props.modelValue, props.plan?.id], ([open]) => {
+  startSeq += 1
+  cancelSeq += 1
+  starting.value = false
+  cancelling.value = false
   if (open) {
     load()
   } else {
@@ -246,6 +254,8 @@ watch(() => [props.modelValue, props.plan?.id], ([open]) => {
 onUnmounted(() => {
   disposed = true
   requestSeq += 1
+  startSeq += 1
+  cancelSeq += 1
   stopPolling()
 })
 </script>

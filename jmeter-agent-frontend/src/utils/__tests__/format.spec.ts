@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { ref } from 'vue'
-import { formatDuration, formatMs, formatPct, formatTime, formatTps } from '@/utils/format'
+import { formatDuration, formatMs, formatPct, formatTime, formatTps, usageText } from '@/utils/format'
 import { usePlanTree } from '@/composables/usePlanTree'
 
 describe('format utils edge-case guards', () => {
@@ -22,6 +22,14 @@ describe('format utils edge-case guards', () => {
     expect(formatPct(1.234)).toBe('1.23%')
     expect(formatTps(Number.NaN)).toBe('-')
     expect(formatTps(42.56)).toBe('42.6')
+  })
+
+  it('guards usageText against non-finite or non-positive usage counts', () => {
+    expect(usageText({ calls: 0, input_tokens: 10, output_tokens: 5 }, 'en')).toBe('')
+    expect(usageText({ calls: -1, input_tokens: 10, output_tokens: 5 }, 'en')).toBe('')
+    expect(usageText({ calls: Number.NaN, input_tokens: 10, output_tokens: 5 }, 'en')).toBe('')
+    expect(usageText({ calls: 2, input_tokens: Number.NaN, output_tokens: Number.POSITIVE_INFINITY }, 'en'))
+      .toBe('2 model calls, 0 input and 0 output tokens')
   })
 })
 
