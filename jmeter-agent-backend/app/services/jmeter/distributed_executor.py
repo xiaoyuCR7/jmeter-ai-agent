@@ -61,7 +61,10 @@ class DistributedExecutor:
         if not execution_id:
             execution_id = uuid.uuid4().hex  # The same form as every other run id.
 
-        engines = remote_engines or self.get_engines()
+        raw_engines = remote_engines or self.get_engines()
+        engines = [e.strip() for e in raw_engines if isinstance(e, str) and e.strip()][
+            : settings.JMETER_DISTRIBUTED_MAX_ENGINES
+        ]
         if not engines:
             raise ValueError(
                 "No remote engines configured. Set JMETER_REMOTE_ENGINES in config "

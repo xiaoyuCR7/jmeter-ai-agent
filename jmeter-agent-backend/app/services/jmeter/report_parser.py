@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import hashlib
 import heapq
@@ -58,10 +59,8 @@ class ReportParser:
     @staticmethod
     def _bucket_sort_key(key: str) -> int:
         """Safe sort key for time-bucket strings like '0-30s' or '-30-0s'."""
-        try:
-            return int(key.split("-")[0])
-        except (ValueError, IndexError):
-            return 0
+        match = re.match(r"^\s*(-?\d+)", key or "")
+        return int(match.group(1)) if match else 0
 
     def parse_jtl(self, jtl_path: str) -> DetailedTestSummary:
         """解析JTL结果文件，返回详细的测试摘要"""
@@ -380,7 +379,7 @@ class ReportParser:
         if not os.path.exists(log_path):
             return ""
         
-        if not 1 <= tail_lines <= 10000:
+        if isinstance(tail_lines, bool) or not isinstance(tail_lines, int) or not 1 <= tail_lines <= 10000:
             raise ValueError('tail_lines must be within [1, 10000]')
         with open(log_path, 'rb') as stream:
             stream.seek(0, os.SEEK_END)

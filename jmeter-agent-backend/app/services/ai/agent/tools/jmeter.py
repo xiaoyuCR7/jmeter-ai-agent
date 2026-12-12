@@ -250,10 +250,13 @@ async def read_test_log(log_path: str, lines: int = 100) -> dict:
     except ValueError as e:
         return {"error": str(e), "log": ""}
 
-    if not os.path.exists(log_path):
+    if not os.path.isfile(log_path):
         return {"error": f"Log file not found: {log_path}", "log": ""}
 
-    content = _report_parser.read_log(log_path, lines)
+    try:
+        content = await asyncio.to_thread(_report_parser.read_log, log_path, lines)
+    except (ValueError, OSError) as e:
+        return {"error": str(e), "log": ""}
     return {"log": content, "line_count": len(content.splitlines())}
 
 
