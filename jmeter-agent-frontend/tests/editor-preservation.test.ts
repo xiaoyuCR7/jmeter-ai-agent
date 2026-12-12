@@ -23,7 +23,7 @@ function editor(path = 'src/views/TestCaseEditor.vue') {
   const ast = ts.createSourceFile('setup.ts', script, ts.ScriptTarget.Latest, true)
   const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node) ||
     (ts.isVariableStatement(node) && node.declarationList.declarations.some(d =>
-      ts.isIdentifier(d.name) && ['headerProps', 'endpointList', 'disposed', 'planLoadSeq', 'projectLoadSeq', 'saveSeq'].includes(d.name.text))))
+      ts.isIdentifier(d.name) && ['headerProps', 'endpointList', 'disposed', 'planLoadSeq', 'projectLoadSeq', 'saveSeq', 'runSeq', 'planSaveChains'].includes(d.name.text))))
   const source = declarations.map(node => node.getText(ast)).join('\n')
   const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const ref = (value: any) => Vue.ref(value)
