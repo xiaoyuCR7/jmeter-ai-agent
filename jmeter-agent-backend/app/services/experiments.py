@@ -232,10 +232,10 @@ class CapacitySearch(BaseModel):
 
 def capacity_steps(start: int, maximum: int, factor: float) -> list[int]:
     """Loads to try: from ``start`` multiplied by ``factor`` up to ``maximum``, which is always the last."""
-    if start < 1 or maximum < start:
+    if isinstance(start, bool) or isinstance(maximum, bool) or start < 1 or maximum < start:
         raise ValueError(tr('起始线程数至少为 1，且不大于最大线程数',
                             'Start with at least 1 thread and no more than the maximum'))
-    if not 1.1 <= factor <= 4:
+    if isinstance(factor, bool) or not math.isfinite(float(factor)) or not 1.1 <= float(factor) <= 4:
         raise ValueError(tr('每步倍数需要在 1.1 到 4 之间', 'The step factor must be between 1.1 and 4'))
     steps, current = [start], start
     while current < maximum and len(steps) < MAX_STEPS:
@@ -452,9 +452,16 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         if any(not task.done() for task in _running.values()):
             raise RuntimeError(tr('已有一个容量探索在运行，等它结束或取消后再开始',
                                   'A capacity search is already running; wait for it to end or cancel it first'))
-        if not 0 <= refine_steps <= MAX_REFINE_STEPS:
+        if isinstance(refine_steps, bool) or not 0 <= refine_steps <= MAX_REFINE_STEPS:
             raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                                 f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
+        if (
+            isinstance(max_error_rate, bool)
+            or not isinstance(max_error_rate, (int, float))
+            or not math.isfinite(float(max_error_rate))
+            or not 0.0 <= float(max_error_rate) <= 100.0
+        ):
+            raise ValueError('max_error_rate must be a finite number between 0 and 100')
         if step_duration_seconds is not None:
             if not _is_native_plan(plan):
                 raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
@@ -474,7 +481,12 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
             )
         if _is_native_plan(plan):
             from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
-            if max_threads > MAX_WORKLOAD_CONCURRENCY or start_threads > MAX_WORKLOAD_CONCURRENCY:
+            if (
+                isinstance(start_threads, bool)
+                or isinstance(max_threads, bool)
+                or max_threads > MAX_WORKLOAD_CONCURRENCY
+                or start_threads > MAX_WORKLOAD_CONCURRENCY
+            ):
                 raise ValueError(
                     f'Native capacity search load ({max(start_threads, max_threads)}) exceeds '
                     f'engine limit ({MAX_WORKLOAD_CONCURRENCY})'

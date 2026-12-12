@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import ipaddress
 import json
+import math
 import time
 import zlib
 from typing import Any, Optional
@@ -466,6 +467,14 @@ async def discover_mcp_server(
 
     Never executes any discovered tool and never echoes credentials or URL query parameters.
     """
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError("timeout_seconds must be a finite positive number")
+    try:
+        timeout_val = float(timeout_seconds)
+    except OverflowError as exc:
+        raise ValueError("timeout_seconds must be a finite positive number") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise ValueError("timeout_seconds must be a finite positive number")
     cleaned_url, pinned_ips = await asyncio.to_thread(
         resolve_and_validate_mcp_target_url,
         target_url,
