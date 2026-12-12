@@ -72,3 +72,11 @@ def test_pr_reporter_fmt_num_handles_non_finite_and_bool():
     assert pr_reporter._fmt_num(True, "ms") == "N/A"
     assert pr_reporter._fmt_num(12.34, "ms") == "12.34ms"
     assert pr_reporter._fmt_num(10.0, "%") == "10%"
+
+
+@pytest.mark.asyncio
+async def test_discover_mcp_server_rejects_overflow_int_timeout():
+    from app.services.mcp_benchmark import discover_mcp_server
+
+    with pytest.raises(ValueError, match="finite positive"):
+        await discover_mcp_server("https://mcp.example.com/mcp", timeout_seconds=10**400)
