@@ -581,15 +581,25 @@ class FactValidator:
             flat_extra = list(extra_values)
 
         def _comparison_candidates(subject: str, metric_name: str, lbl: Optional[str], is_overall_scope: bool) -> list[float]:
+            alt_key = _SCOPE_KEYS.get(metric_name)
+
+            def _lookup(bucket: dict) -> list[float]:
+                vals = list(bucket.get(metric_name) or [])
+                if alt_key and alt_key != metric_name:
+                    for v in bucket.get(alt_key) or []:
+                        if v not in vals:
+                            vals.append(v)
+                return vals
+
             if structured_extra is not None:
                 subj_data = structured_extra.get(subject) or {}
                 if lbl is not None:
-                    return list(((subj_data.get("labels") or {}).get(lbl) or {}).get(metric_name) or [])
+                    return _lookup((subj_data.get("labels") or {}).get(lbl) or {})
                 if is_overall_scope:
-                    return list((subj_data.get("overall") or {}).get(metric_name) or [])
-                return list((subj_data.get("overall") or {}).get(metric_name) or [])
+                    return _lookup(subj_data.get("overall") or {})
+                return _lookup(subj_data.get("overall") or {})
             if extra_by_metric is not None:
-                return list(extra_by_metric.get(metric_name, []))
+                return _lookup(extra_by_metric)
             return list(flat_extra)
 
         spans = self.extractor.spans(analysis_text)
