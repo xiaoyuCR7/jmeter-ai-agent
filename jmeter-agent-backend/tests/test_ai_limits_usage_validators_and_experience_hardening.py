@@ -229,3 +229,69 @@ def test_fact_validator_compares_named_sampler_when_overall_ttft_is_infinite():
     res = validator.validate('checkout average TTFT 42 ms', fact)
     assert res.is_valid is True
     assert res.missing_fields == []
+
+
+def test_fact_validator_handles_oversized_int_and_keeps_overall_separate_from_label():
+    from types import SimpleNamespace
+    from app.services.ai.memory.validators import FactValidator
+
+    sm = SimpleNamespace(
+        ttft_avg_ms=float("inf"),
+        ttft_max_ms=None,
+        ttft_percentiles={},
+        tpot_avg_ms=None,
+        tpot_p95_ms=None,
+        tokens_per_sec=None,
+        per_stream_tokens_per_sec_avg=None,
+        stream_interruption_rate=None,
+        per_label={"checkout": {"ttft_avg": 42.0}, "huge": {"ttft_avg": 10**400}},
+    )
+    fact = SimpleNamespace(
+        execution_id="exec-overflow",
+        summary=None,
+        raw_summary=None,
+        total_requests=10,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=100.0,
+        min_response_time=10.0,
+        max_response_time=200.0,
+        throughput=10.0,
+        percentiles={},
+        streaming_metrics=sm,
+        per_label={
+            "checkout": {"ttft_avg": 42.0},
+            "huge": {"ttft_avg": 10**400},
+        },
+        labels=[],
+        top_slow_labels=[],
+        top_error_labels=[],
+        comparison_context=None,
+    )
+    validator = FactValidator()
+    # Oversized integer should not raise OverflowError; it is treated as unavailable.
+    res_huge = validator.validate("huge average TTFT 42 ms", fact)
+    assert "ttft_avg" in res_huge.missing_fields
+
+    # Explicit overall claim must NOT be satisfied by checkout's sampler value.
+    res_mixed = validator.validate("checkout average TTFT 42 ms, overall average TTFT 42 ms", fact)
+    assert "ttft_avg" in res_mixed.missing_fields
+
+
+@pytest.mark.asyncio
+async def test_detect_context_window_skips_provider_probe_when_disabled(monkeypatch):
+    from app.services.ai import model_limits
+
+    called = False
+
+    async def boom(*_a, **_kw):
+        nonlocal called
+        called = True
+        return 12345
+
+    monkeypatch.setattr(model_limits, "_ask_provider", boom)
+    size = await model_limits.detect_context_window(
+        {"model": "unknown-disabled-model", "enabled": False, "api_key": "$SECRET_KEY"}
+    )
+    assert size is None
+    assert called is False

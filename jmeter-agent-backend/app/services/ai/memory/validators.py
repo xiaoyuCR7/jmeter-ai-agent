@@ -484,7 +484,10 @@ class FactValidator:
     def _finite_float(val: object) -> Optional[float]:
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             return None
-        fval = float(val)
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None
         return fval if math.isfinite(fval) else None
 
     @staticmethod
@@ -683,7 +686,7 @@ class FactValidator:
                         strict_comparison = True
 
             label_vals = self._label_values(fact, label, claim.metric_name) if label is not None else []
-            if comparison_subject is None and actual is None and not label_vals:
+            if comparison_subject is None and actual is None and (explicit_overall or listed or not label_vals):
                 missing_fields.append(claim.metric_name)
                 continue
 

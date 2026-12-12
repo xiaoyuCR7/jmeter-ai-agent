@@ -129,6 +129,8 @@ async def _ask_provider(config: dict, transport=None) -> Optional[int]:
 
 async def detect_context_window(config: dict, *, transport=None) -> Optional[int]:
     """Best effort: never raises, so saving a model config cannot fail because of it."""
+    if config.get('enabled') is False:
+        return KNOWN_CONTEXT_WINDOWS.get(config.get('model', ''))
     try:
         reported = await _ask_provider(config, transport)
         if reported:
