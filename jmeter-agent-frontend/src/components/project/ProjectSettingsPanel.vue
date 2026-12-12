@@ -348,14 +348,21 @@ let disposed = false
 let projectSeq = 0
 let envSeq = 0
 let activeSeq = 0
+let saveInfoSeq = 0
+let saveEnvSeq = 0
 let deletingProject = false
 const duplicatingEnvIds = new Set<string>()
 const deletingEnvIds = new Set<string>()
-onUnmounted(() => { disposed = true; projectSeq++; envSeq++; activeSeq++ })
+onUnmounted(() => { disposed = true; projectSeq++; envSeq++; activeSeq++; saveInfoSeq++; saveEnvSeq++ })
 
 // Load data
 async function loadSettings() {
   activeSeq++
+  saveInfoSeq++
+  saveEnvSeq++
+  savingInfo.value = false
+  savingEnv.value = false
+  editingEnvId.value = null
   projectForm.name = ''
   projectForm.description = ''
   environments.value = []
@@ -408,20 +415,21 @@ async function loadEnvironments() {
 async function saveProjectInfo() {
   if (savingInfo.value) return
   const id = projectId.value
+  const seq = ++saveInfoSeq
   savingInfo.value = true
   try {
     await api.updateProject(id, {
       name: projectForm.name,
       description: projectForm.description || null,
     })
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== saveInfoSeq || id !== projectId.value) return
     ElMessage.success(t('projectSettings.message.saveSuccess'))
     emit('updated')
   } catch (e: any) {
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== saveInfoSeq || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.saveFailed') + ': ' + (e.response?.data?.detail || e.message))
   } finally {
-    savingInfo.value = false
+    if (!disposed && seq === saveInfoSeq) savingInfo.value = false
   }
 }
 
@@ -476,6 +484,7 @@ async function submitEnvDialog() {
   }
 
   const id = projectId.value
+  const seq = ++saveEnvSeq
   savingEnv.value = true
   try {
     if (editingEnvId.value) {
@@ -484,7 +493,7 @@ async function submitEnvDialog() {
         base_url: envDialogForm.base_url,
         kind: envDialogForm.kind,
       })
-      if (disposed || id !== projectId.value) return
+      if (disposed || seq !== saveEnvSeq || id !== projectId.value) return
       ElMessage.success(t('projectSettings.message.envUpdated'))
     } else {
       await api.createEnvironment(id, {
@@ -494,16 +503,16 @@ async function submitEnvDialog() {
         variables: {},
         headers: {},
       })
-      if (disposed || id !== projectId.value) return
+      if (disposed || seq !== saveEnvSeq || id !== projectId.value) return
       ElMessage.success(t('projectSettings.message.envCreated'))
     }
     envDialogVisible.value = false
     await loadEnvironments()
   } catch (e: any) {
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== saveEnvSeq || id !== projectId.value) return
     ElMessage.error(t('projectSettings.message.operationFailed') + ': ' + (e.response?.data?.detail || e.message))
   } finally {
-    savingEnv.value = false
+    if (!disposed && seq === saveEnvSeq) savingEnv.value = false
   }
 }
 

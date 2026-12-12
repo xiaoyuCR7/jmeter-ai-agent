@@ -201,6 +201,8 @@ const router = useRouter()
 let disposed = false
 let loadSeq = 0
 let addChildSeq = 0
+let saveSeq = 0
+let runSeq = 0
 let componentsLoaded = false
 
 const treeData = ref<any[]>([])
@@ -398,8 +400,10 @@ function handleCopy() {
 function handleDelete() {
   if (!selectedNode.value) return
   const targetId = selectedNode.value.id
+  const targetPlanId = props.planId
+  const seq = loadSeq
   ElMessageBox.confirm(t('jmxEditor.confirmDelete'), t('jmxEditor.deletePrompt'), { type: 'warning' }).then(() => {
-    if (disposed) return
+    if (disposed || seq !== loadSeq || props.planId !== targetPlanId || loadedPlanId.value !== targetPlanId) return
     removeNodeById(treeData.value, targetId)
     if (selectedNode.value?.id === targetId) {
       selectedNode.value = null
@@ -443,42 +447,44 @@ function applyRawProperties() {
 async function handleSave() {
   const targetPlanId = props.planId
   if (saving.value || !treeData.value[0] || !targetPlanId || loadedPlanId.value !== targetPlanId) return false
+  const seq = ++saveSeq
   const treeToSave = treeData.value[0]
   const snapshotToSave = JSON.stringify(treeToSave)
   saving.value = true
   try {
     await api.saveTestPlanTree(targetPlanId, { tree: treeToSave })
-    if (disposed || props.planId !== targetPlanId || loadedPlanId.value !== targetPlanId) return false
+    if (disposed || seq !== saveSeq || props.planId !== targetPlanId || loadedPlanId.value !== targetPlanId) return false
     savedSnapshot = snapshotToSave
     ElMessage.success(t('jmxEditor.saveSuccess'))
     return true
   } catch (e: any) {
-    if (!disposed && props.planId === targetPlanId) {
+    if (!disposed && seq === saveSeq && props.planId === targetPlanId) {
       ElMessage.error(t('jmxEditor.saveFailed', { msg: e.response?.data?.detail || e.message }))
     }
     return false
   } finally {
-    saving.value = false
+    if (!disposed && seq === saveSeq) saving.value = false
   }
 }
 
 async function handleRun() {
   const targetPlanId = props.planId
   if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return
+  const seq = ++runSeq
   running.value = true
   try {
     if (!await handleSave()) return
-    if (disposed || props.planId !== targetPlanId) return
+    if (disposed || seq !== runSeq || props.planId !== targetPlanId) return
     await api.executeTest(targetPlanId)
-    if (disposed || props.planId !== targetPlanId) return
+    if (disposed || seq !== runSeq || props.planId !== targetPlanId) return
     ElMessage.success(t('jmxEditor.runStarted'))
     router.push('/executions')
   } catch (e: any) {
-    if (!disposed && props.planId === targetPlanId) {
+    if (!disposed && seq === runSeq && props.planId === targetPlanId) {
       ElMessage.error(t('jmxEditor.runFailed', { msg: e.response?.data?.detail || e.message }))
     }
   } finally {
-    running.value = false
+    if (!disposed && seq === runSeq) running.value = false
   }
 }
 
@@ -509,6 +515,13 @@ function generateId() {
 
 async function loadPlan(targetPlanId: string) {
   const seq = ++loadSeq
+  addChildSeq += 1
+  saveSeq += 1
+  runSeq += 1
+  saving.value = false
+  running.value = false
+  addDialogVisible.value = false
+  sourceDialogVisible.value = false
   loadedPlanId.value = null
   selectedNode.value = null
   try {
@@ -555,6 +568,8 @@ onUnmounted(() => {
   disposed = true
   loadSeq += 1
   addChildSeq += 1
+  saveSeq += 1
+  runSeq += 1
 })
 </script>
 
