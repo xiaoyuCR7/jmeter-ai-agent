@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional
 
+from app.core.config import settings
 from app.core.errors import ServiceError
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -132,6 +133,8 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
         # Ensure project exists
         if project_id not in store.projects:
             await ensure_default_project()
+        if project_id not in store.projects:
+            raise HTTPException(status_code=404, detail="Project not found")
 
         generator = JMXGenerator(model_type=request.ai_model)
 
@@ -183,7 +186,15 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
             endpoints_count=len(request.endpoints) if request.endpoints else 0
         )
 
-        await _persist_test_plan(info)
+        try:
+            await _persist_test_plan(info)
+        except Exception:
+            try:
+                if os.path.isfile(jmx_path):
+                    os.remove(jmx_path)
+            except OSError:
+                pass
+            raise
         return info
     except (HTTPException, ServiceError):
         raise
@@ -231,8 +242,24 @@ async def delete_test_plan(plan_id: str):
         if plan is None:
             raise HTTPException(status_code=404, detail="Test plan not found")
         await _delete_test_plan_from_db(plan_id)
-        if os.path.exists(plan.jmx_path):
-            os.remove(plan.jmx_path)
+        if plan.jmx_path and (os.path.islink(plan.jmx_path) or os.path.isfile(plan.jmx_path)):
+            plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
+            if os.path.islink(plan.jmx_path):
+                link_parent = os.path.realpath(os.path.dirname(os.path.abspath(plan.jmx_path)))
+                try:
+                    parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
+                except ValueError:
+                    parent_inside = False
+                if parent_inside:
+                    os.unlink(plan.jmx_path)
+            else:
+                real_jmx = os.path.realpath(plan.jmx_path)
+                try:
+                    inside = real_jmx != plans_root and os.path.commonpath([real_jmx, plans_root]) == plans_root
+                except ValueError:
+                    inside = False
+                if inside:
+                    os.remove(real_jmx)
     return {"success": True}
 
 
@@ -339,8 +366,12 @@ async def get_jmx_content(plan_id: str):
     if not os.path.exists(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
     
-    with open(plan.jmx_path, 'r', encoding='utf-8') as f:
-        content = f.read()
+    with open(plan.jmx_path, 'rb') as f:
+        raw = f.read()
+    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        content = raw.decode('utf-16', errors='replace')
+    else:
+        content = raw.decode('utf-8-sig', errors='replace')
     
     return {"content": content}
 

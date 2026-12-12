@@ -286,8 +286,8 @@ class ConfirmationManager:
         request_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = {
-            'id': request_id, 'tool': tool_name, 'arguments': copy.deepcopy(arguments),
-            'details': copy.deepcopy(details) if details else None,
+            'id': request_id, 'tool': tool_name, 'arguments': _redact_arguments_for_storage(arguments),
+            'details': _redact_value(details) if details else None,
             'source': confirmation_source.get(), 'project': _project_of(arguments),
             'expires_at': time.time() + self.timeout_seconds, 'future': future,
         }
