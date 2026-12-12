@@ -65,7 +65,7 @@ def _samples(jtl_path: str, label, failed_only, min_elapsed_ms, from_second, to_
             bucket['failed'] += row.get('success') != 'true'
             bucket['elapsed'] += elapsed
             threads = row.get('allThreads') or ''
-            bucket['threads'] = max(bucket['threads'], int(threads) if threads.isdigit() else 0)
+            bucket['threads'] = max(bucket['threads'], int(threads) if threads.isascii() and threads.isdigit() else 0)
             continue
         if len(matched) < limit:
             matched.append({

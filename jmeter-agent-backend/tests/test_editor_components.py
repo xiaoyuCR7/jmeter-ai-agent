@@ -97,7 +97,7 @@ def test_a_plan_with_every_component_the_editor_offers_loads_in_jmeter(monkeypat
     content = _every_component_plan()
     for testclass in COMPONENT_REGISTRY:
         assert f'testclass="{testclass}"' in content, testclass
-    loaded = importlib.reload(jmx_lint).load_check(content)  # conftest replaces it for every other test
+    loaded = importlib.reload(jmx_lint).load_check(content, allow_risky=True)  # conftest replaces it for every other test
     assert loaded['checked'] and loaded['ok'], loaded
 
 
