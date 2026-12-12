@@ -162,3 +162,13 @@ async def test_mcp_streamable_http_cancels_and_awaits_work_on_outer_cancel(monke
     with pytest.raises(asyncio.CancelledError):
         await task
     assert work_cleaned_up.is_set()
+
+
+@pytest.mark.asyncio
+async def test_apply_trial_fix_404_does_not_allocate_plan_save_lock():
+    missing_id = "plan_nonexistent_80"
+    plan_routes._plan_save_locks.pop(missing_id, None)
+    with pytest.raises(plan_routes.HTTPException) as exc_info:
+        await plan_routes.apply_trial_fix(missing_id, 1)
+    assert exc_info.value.status_code == 404
+    assert missing_id not in plan_routes._plan_save_locks

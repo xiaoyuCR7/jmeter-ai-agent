@@ -402,6 +402,7 @@ async def diagnose_trial(plan_id: str, lang: str = 'zh-CN', ai_model: Optional[s
 @router.post("/test-plans/{plan_id}/trial/fixes/{fix_id}")
 async def apply_trial_fix(plan_id: str, fix_id: int):
     """把一条已被试跑响应证实的提取器修改写进计划"""
+    _plan(plan_id)
     async with await _plan_save_lock(plan_id):
         plan = _plan(plan_id)
         try:
