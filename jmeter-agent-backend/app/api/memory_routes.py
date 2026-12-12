@@ -42,12 +42,23 @@ def hypothesis_view(hyp) -> dict:
             'notes': hyp.verification_notes, 'created_at': hyp.created_at, 'updated_at': hyp.updated_at}
 
 
-async def _execution(execution_id: str):
+async def _execution(execution_id: str, *, allow_degraded: bool = False):
     execution = store.get_execution(execution_id)
     if execution is None or not getattr(execution, 'detail_loaded', True):
-        hydrated = await store.get_execution_full(execution_id)
+        try:
+            hydrated = await store.get_execution_full(execution_id)
+        except Exception:
+            if not allow_degraded or execution is None:
+                raise
+            hydrated = None
         if hydrated is not None:
             execution = hydrated
+        elif not allow_degraded:
+            # Re-verify cache: if deletion removed the execution during hydration, fail with 404.
+            live = store.get_execution(execution_id)
+            execution = live if (live is not None and getattr(live, 'detail_loaded', True)) else None
+        else:
+            execution = store.get_execution(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     return execution
@@ -60,7 +71,7 @@ def _labels(execution) -> set[str]:
 @router.get("/executions/{execution_id}/memory")
 async def run_memory(execution_id: str):
     """Hypotheses and lessons that bear on this run, as the report page shows them."""
-    execution = await _execution(execution_id)
+    execution = await _execution(execution_id, allow_degraded=True)
     project_id, labels = execution.project_id, _labels(execution)
     hypotheses = [hyp for hyp in await hypothesis_ledger.list_for_project(project_id, limit=200)
                   if hyp.module == execution.test_plan_id or (hyp.prediction or {}).get('label') in labels]

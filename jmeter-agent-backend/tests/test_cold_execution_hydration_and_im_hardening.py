@@ -180,3 +180,42 @@ async def test_recover_interrupted_isolates_hydration_errors(monkeypatch):
 
     await post_run.recover_interrupted()
     assert persisted == ["exec-good"]
+
+
+@pytest.mark.asyncio
+async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_degraded_read(monkeypatch):
+    from fastapi import HTTPException
+    from app.api import memory_routes
+    from app.models.schemas import TestExecutionInfo, TestExecutionStatus
+
+    headline = TestExecutionInfo(
+        id="exec-cold-del",
+        project_id="proj-1",
+        test_plan_id="plan-1",
+        jmx_path="plan.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        detail_loaded=False,
+    )
+    state = {"live": headline}
+
+    def fake_get(eid):
+        return state["live"] if eid == "exec-cold-del" else None
+
+    async def fake_full(_eid):
+        state["live"] = None
+        return None
+
+    monkeypatch.setattr(memory_routes.store, "get_execution", fake_get)
+    monkeypatch.setattr(memory_routes.store, "get_execution_full", fake_full)
+    with pytest.raises(HTTPException) as exc:
+        await memory_routes._execution("exec-cold-del")
+    assert exc.value.status_code == 404
+
+    state["live"] = headline
+
+    async def failing_full(_eid):
+        raise ValueError("corrupt detail")
+
+    monkeypatch.setattr(memory_routes.store, "get_execution_full", failing_full)
+    degraded = await memory_routes._execution("exec-cold-del", allow_degraded=True)
+    assert degraded.id == "exec-cold-del"

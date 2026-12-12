@@ -336,8 +336,8 @@ async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None) -> 
         )
         return False
     execution.ai_analysis = await analysis_for(execution, ai_model, lang)
-    save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
     if not _defer_analysis_event.get():
+        save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
         await execution_lifecycle.emit('analysis_completed', execution)
     return True
 
@@ -434,12 +434,23 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             if fact:
                 await record_hypotheses(execution, fact)
         current = store.get_execution(execution.id)
-        if current is not None:
+        same_execution = (
+            current is not None
+            and current.project_id == execution.project_id
+            and current.test_plan_id == execution.test_plan_id
+            and current.start_time == execution.start_time
+        )
+        if same_execution:
             execution.storage_version = current.storage_version
             from app.services.execution_lifecycle import persist_execution
             await persist_execution(execution)
             persisted = True
-        should_emit = (produced is not False) and (execution.ai_analysis is not None) and (persisted or current is None)
+            if produced is not False and execution.ai_analysis is not None:
+                save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+        elif current is not None:
+            # Execution ID was reused by a replacement run after deletion; do not overwrite its report dir or DB row.
+            persisted = True
+        should_emit = (produced is not False) and (execution.ai_analysis is not None) and same_execution and persisted
     except asyncio.CancelledError:
         execution.report_status, execution.report_error = 'failed', interrupted()
         raise
@@ -453,7 +464,12 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
             with anyio.CancelScope(shield=True):
                 current = store.get_execution(execution.id)
-                if current is not None:
+                if (
+                    current is not None
+                    and current.project_id == execution.project_id
+                    and current.test_plan_id == execution.test_plan_id
+                    and current.start_time == execution.start_time
+                ):
                     execution.storage_version = current.storage_version
                     from app.services.execution_lifecycle import persist_execution
                     try:
@@ -595,6 +611,8 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                         persisted_ok = False
                         logger.warning("Post-run analysis persist skipped for %s: %s", execution.id, error)
             analysis_written = analysis_written and persisted_ok
+            if analysis_written:
+                save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
     try:
         await record_facts(execution)
     except Exception as error:
