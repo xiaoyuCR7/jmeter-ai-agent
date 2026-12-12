@@ -223,7 +223,7 @@ class MetricClaimExtractor:
         (re.compile(r"^(?:(?:average|avg|mean)[\s_\-]*ttft|ttft[\s_\-]*(?:average|avg|mean)|平均首字(?:延迟|耗时)|ttft)$", re.I), "ttft_avg", "ms"),
         (re.compile(r"^(?:(?:tpot|单\s*token\s*(?:延迟|耗时)(?:\s*[（(]\s*tpot\s*[）)])?)[\s_/\-]*[（(]?\s*p95[）)]?)$", re.I), "tpot_p95", "ms"),
         (re.compile(r"^(?:(?:average|avg|mean)[\s_\-]*tpot|tpot[\s_\-]*(?:average|avg|mean)|平均\s*tpot|tpot)$", re.I), "tpot_avg", "ms"),
-        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s*second|throughput|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
+        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s+second|throughput|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
         (re.compile(r"^(?:流中断率|断流率|stream\s*interruption\s*rate|interruption\s*rate)$", re.I), "stream_interruption_rate", "%"),
         (re.compile(r"^(?:p99(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p99", "ms"),
         (re.compile(r"^(?:p95(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p95", "ms"),
@@ -686,7 +686,7 @@ class FactValidator:
                         strict_comparison = True
 
             label_vals = self._label_values(fact, label, claim.metric_name) if label is not None else []
-            if comparison_subject is None and actual is None and (explicit_overall or listed or not label_vals):
+            if comparison_subject is None and actual is None and (explicit_overall or not label_vals):
                 missing_fields.append(claim.metric_name)
                 continue
 

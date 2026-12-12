@@ -422,8 +422,18 @@ def view(doc: Lesson) -> dict:
             'created_at': doc.created_at, 'updated_at': doc.updated_at}
 
 
-_project_write_lock = threading.RLock()
+_project_locks_guard = threading.Lock()
+_project_locks: dict[str, threading.RLock] = {}
 _forget_generations: dict[str, int] = {}
+
+
+def _project_lock(project_id: str) -> threading.RLock:
+    with _project_locks_guard:
+        lock = _project_locks.get(project_id)
+        if lock is None:
+            lock = threading.RLock()
+            _project_locks[project_id] = lock
+        return lock
 
 
 def save(project_id: str, kind: str, title: str, content: str, labels: list[str],
@@ -437,7 +447,7 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
     doc_id = hashlib.sha256(json.dumps([project_id, kind, _normalized(title)], ensure_ascii=False).encode()).hexdigest()
     labels = sorted({label.strip() for label in labels if label and label.strip()})
     now = datetime.now().isoformat()
-    with _project_write_lock:
+    with _project_lock(project_id):
         gen_before = _forget_generations.get(project_id, 0)
         existing = lesson_store.get(doc_id)
         if existing:
@@ -564,7 +574,7 @@ def set_status(doc_id: str, status: str, reason: str = '') -> Optional[Lesson]:
 
 def forget_project(project_id: str) -> int:
     """Lessons of a deleted project, retired ones included."""
-    with _project_write_lock:
+    with _project_lock(project_id):
         _forget_generations[project_id] = _forget_generations.get(project_id, 0) + 1
         return lesson_store.delete_project(project_id, doc_types=set(KINDS))
 

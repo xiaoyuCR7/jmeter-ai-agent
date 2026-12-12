@@ -295,3 +295,116 @@ async def test_detect_context_window_skips_provider_probe_when_disabled(monkeypa
     )
     assert size is None
     assert called is False
+
+
+@pytest.mark.asyncio
+async def test_model_limits_refuses_sending_credentials_over_plain_http(monkeypatch):
+    monkeypatch.setenv('TEST_HTTP_SECRET', 'sk-never-over-http')
+    called = False
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={'data': [{'id': 'demo-model', 'context_window': 65536}]})
+
+    transport = httpx.MockTransport(handler)
+    size = await model_limits._ask_provider(
+        {
+            'model': 'demo-model',
+            'api_key': 'env:TEST_HTTP_SECRET',
+            'api_base': 'http://provider.example.com/v1',
+            'adapter_type': 'openai',
+        },
+        transport=transport,
+    )
+    assert size is None
+    assert called is False
+
+    # Credentialless local HTTP discovery still works.
+    size_local = await model_limits._ask_provider(
+        {
+            'model': 'demo-model',
+            'api_key': '',
+            'api_base': 'http://localhost:11434/v1',
+            'adapter_type': 'openai',
+        },
+        transport=transport,
+    )
+    assert size_local == 65536
+    assert called is True
+
+
+def test_fact_validator_listed_label_claim_compares_when_overall_is_non_finite():
+    sm = SimpleNamespace(
+        ttft_avg_ms=float('inf'),
+        ttft_max_ms=None,
+        ttft_percentiles={},
+        tpot_avg_ms=None,
+        tpot_p95_ms=None,
+        tpot_percentiles={},
+        tokens_per_sec=None,
+        per_stream_tokens_per_sec_avg=None,
+        stream_interruption_rate=None,
+        per_label={'checkout': {'ttft_avg': 42.0}, 'search': {'ttft_avg': 88.0}},
+    )
+    fact = SimpleNamespace(
+        execution_id='exec-listed-1',
+        summary=None,
+        raw_summary=None,
+        total_requests=10,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=50.0,
+        min_response_time=10.0,
+        max_response_time=100.0,
+        throughput=10.0,
+        percentiles={},
+        streaming_metrics=sm,
+        per_label={'checkout': {'count': 5, 'avg_response_time': 50.0}, 'search': {'count': 5, 'avg_response_time': 80.0}},
+        labels=[
+            {'label': 'checkout', 'count': 5, 'avg_response_time': 50.0, 'ttft_avg_ms': 42.0},
+            {'label': 'search', 'count': 5, 'avg_response_time': 80.0, 'ttft_avg_ms': 88.0},
+        ],
+        top_slow_labels=[],
+        top_error_labels=[],
+        comparison_context=None,
+    )
+    validator = FactValidator()
+    res = validator.validate('checkout average TTFT 42 ms and search average TTFT 88 ms', fact)
+    assert res.is_valid is True
+    assert res.missing_fields == []
+
+
+def test_experience_per_project_locks_do_not_block_unrelated_project(monkeypatch):
+    import threading
+
+    entered_save = threading.Event()
+    release_save = threading.Event()
+    deleted_projects = []
+
+    class FakeStore:
+        def get(self, doc_id):
+            return None
+
+        def add(self, doc):
+            entered_save.set()
+            assert release_save.wait(timeout=2.0)
+
+        def delete_project(self, project_id, doc_types=None):
+            deleted_projects.append(project_id)
+            return 1
+
+    monkeypatch.setattr(experience, 'lesson_store', FakeStore())
+    t = threading.Thread(
+        target=experience.save,
+        args=('proj-a', 'known_issue', 'Slow save', 'Blocking on project A only', ['api']),
+    )
+    t.start()
+    try:
+        assert entered_save.wait(timeout=2.0)
+        # Unrelated project B cleanup must complete without waiting for project A's save.
+        assert experience.forget_project('proj-b') == 1
+        assert deleted_projects == ['proj-b']
+    finally:
+        release_save.set()
+        t.join(timeout=2.0)

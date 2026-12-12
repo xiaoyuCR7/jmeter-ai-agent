@@ -103,6 +103,9 @@ async def _ask_provider(config: dict, transport=None) -> Optional[int]:
     is_anthropic = config.get('adapter_type') == 'anthropic'
     default_base = 'https://api.anthropic.com' if is_anthropic else 'https://api.openai.com/v1'
     base = _validated_api_base(config.get('api_base') or default_base)
+    if key and httpx.URL(base).scheme.lower() != 'https':
+        logger.warning('Skipping context window probe over non-HTTPS api_base when credentials are configured')
+        return None
     active_transport = transport if transport is not None else await _resolve_pinned_transport(base, trust_env=False)
     async with httpx.AsyncClient(
         timeout=_TIMEOUT, transport=active_transport, follow_redirects=False, trust_env=False
