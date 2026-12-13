@@ -89,13 +89,21 @@ async function load() {
   ])
   if (disposed || seq !== loadSeq || id !== props.projectId) return
   requirements.value = reqs.status === 'fulfilled' ? reqs.value.data : null
-  planCount.value = plans.status === 'fulfilled' ? (plans.value.data || []).length : 0
+  planCount.value = plans.status === 'fulfilled' && Array.isArray(plans.value.data) ? plans.value.data.length : 0
   monitoring.value = mon.status === 'fulfilled' ? mon.value.data : null
-  baselines.value = bases.status === 'fulfilled' ? bases.value.data || [] : []
-  recent.value = runs.status === 'fulfilled' ? (runs.value.data?.executions || []).slice(0, 5) : []
+  baselines.value = bases.status === 'fulfilled' && Array.isArray(bases.value.data) ? bases.value.data : []
+  const execList = runs.status === 'fulfilled' && Array.isArray(runs.value.data?.executions) ? runs.value.data.executions : []
+  recent.value = execList.slice(0, 5)
   loading.value = false
 }
-watch(() => props.projectId, load, { immediate: true })
+watch(() => props.projectId, () => {
+  requirements.value = null
+  planCount.value = 0
+  monitoring.value = null
+  baselines.value = []
+  recent.value = []
+  load()
+}, { immediate: true })
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
