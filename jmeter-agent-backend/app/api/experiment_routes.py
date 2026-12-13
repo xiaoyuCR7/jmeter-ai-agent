@@ -1,4 +1,5 @@
 """Runs that answer a question: verification runs, capacity searches, and the CI gate of a run."""
+import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -54,6 +55,16 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
     approved_max_threads = None
     expected_env_fingerprint = None
     if isinstance(approval_ticket_id, str) and approval_ticket_id.strip():
+        try:
+            experiments.validate_capacity_search_preflight(
+                plan_id,
+                start_threads=request.start_threads,
+                max_threads=request.max_threads,
+                factor=request.factor,
+                step_duration_seconds=request.step_duration_seconds,
+            )
+        except (LookupError, ValueError, RuntimeError) as error:
+            raise _refusal(error) from error
         from app.services.ai.agent.tools.jmeter import plan_run_preview
         from app.services.confirmations import confirmations
         ticket_args = {
@@ -104,13 +115,13 @@ async def start_capacity_search(plan_id: str, request: CapacitySearchRequest,
 
 @router.get('/test-plans/{plan_id}/capacity-searches', response_model=list[experiments.CapacitySearch])
 async def list_capacity_searches(plan_id: str):
-    return experiments.list_searches(plan_id)
+    return await asyncio.to_thread(experiments.list_searches, plan_id)
 
 
 @router.get('/capacity-searches/{search_id}', response_model=experiments.CapacitySearch)
 async def get_capacity_search(search_id: str):
     try:
-        search = experiments.load_search(search_id)
+        search = await asyncio.to_thread(experiments.load_search, search_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     if search is None:

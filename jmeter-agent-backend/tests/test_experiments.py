@@ -271,7 +271,8 @@ def run(status=Status.COMPLETED, error_rate=0.0):
     ('incomplete', None, False, 'pass'), ('none', None, False, 'pass')])
 async def test_the_gate(monkeypatch, requirements, baseline, strict, expected):
     from app.services import baseline_compare
-    monkeypatch.setattr(experiments.store, 'get_execution', lambda execution_id: run())
+    async def _get_full(execution_id): return run()
+    monkeypatch.setattr(experiments.store, 'get_execution_full', _get_full)
 
     async def verdict(execution):
         return requirements
@@ -290,7 +291,8 @@ async def test_the_gate(monkeypatch, requirements, baseline, strict, expected):
 async def test_the_gate_refuses_numbers_from_a_saturated_load_generator(monkeypatch):
     execution = run()
     execution.resource_snapshot_post = {'during': {'saturated': True}}
-    monkeypatch.setattr(experiments.store, 'get_execution', lambda execution_id: execution)
+    async def _get_full(execution_id): return execution
+    monkeypatch.setattr(experiments.store, 'get_execution_full', _get_full)
 
     async def verdict(execution):
         raise AssertionError('Requirements must not be judged on numbers that are not the target\'s')
@@ -302,9 +304,11 @@ async def test_the_gate_refuses_numbers_from_a_saturated_load_generator(monkeypa
 
 @pytest.mark.asyncio
 async def test_the_gate_waits_for_a_running_run_and_errors_on_a_failed_one(monkeypatch):
-    monkeypatch.setattr(experiments.store, 'get_execution', lambda execution_id: run(Status.RUNNING))
+    async def _get_running(execution_id): return run(Status.RUNNING)
+    monkeypatch.setattr(experiments.store, 'get_execution_full', _get_running)
     assert (await experiments.gate('run-1'))['gate'] == 'pending'
-    monkeypatch.setattr(experiments.store, 'get_execution', lambda execution_id: run(Status.FAILED))
+    async def _get_failed(execution_id): return run(Status.FAILED)
+    monkeypatch.setattr(experiments.store, 'get_execution_full', _get_failed)
     result = await experiments.gate('run-1')
     assert result['gate'] == 'error' and result['reasons'] == ['boom']
 
