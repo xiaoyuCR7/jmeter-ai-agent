@@ -442,6 +442,7 @@ async function loadEnvironments(): Promise<void> {
   const seq = ++envSeq
   let run!: Promise<void>
   run = (async () => {
+    let saveGen = envSaveGen.get(id) || 0
     try {
       await waitPendingEnvSaves(id)
       if (disposed || id !== projectId.value) return
@@ -449,7 +450,7 @@ async function loadEnvironments(): Promise<void> {
         if (activeEnvLoad && activeEnvLoad !== run) await activeEnvLoad
         return
       }
-      const saveGen = envSaveGen.get(id) || 0
+      saveGen = envSaveGen.get(id) || 0
       const res = await api.getProjectEnvironments(id)
       if (disposed || id !== projectId.value) return
       if (seq !== envSeq) {
@@ -475,7 +476,15 @@ async function loadEnvironments(): Promise<void> {
       }
       activeEnvId.value = res.data?.active_id || null
     } catch {
-      if (!disposed && seq === envSeq && id === projectId.value) environments.value = []
+      if (
+        !disposed &&
+        seq === envSeq &&
+        id === projectId.value &&
+        !hasPendingEnvSave(id) &&
+        (envSaveGen.get(id) || 0) === saveGen
+      ) {
+        environments.value = []
+      }
     } finally {
       if (activeEnvLoad === run) activeEnvLoad = null
     }
@@ -698,13 +707,15 @@ async function duplicateEnv(env: EnvData) {
 }
 
 async function deleteEnv(env: EnvData) {
-  if (deletingEnvIds.has(env.id)) return
   const id = projectId.value
-  if (environments.value.length - deletingEnvIds.size <= 1) {
+  const deleteKey = `${id}:${env.id}`
+  if (deletingEnvIds.has(deleteKey)) return
+  const deletingInProject = environments.value.filter(item => deletingEnvIds.has(`${id}:${item.id}`)).length
+  if (environments.value.length - deletingInProject <= 1) {
     ElMessage.warning(t('projectSettings.env.atLeastOne'))
     return
   }
-  deletingEnvIds.add(env.id)
+  deletingEnvIds.add(deleteKey)
   try {
     await ElMessageBox.confirm(
       t('projectSettings.env.confirmDelete', { name: env.name }),
@@ -729,7 +740,7 @@ async function deleteEnv(env: EnvData) {
       ElMessage.error(t('projectSettings.message.deleteFailed'))
     }
   } finally {
-    deletingEnvIds.delete(env.id)
+    deletingEnvIds.delete(deleteKey)
   }
 }
 </script>
