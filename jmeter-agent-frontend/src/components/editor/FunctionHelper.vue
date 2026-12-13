@@ -64,7 +64,7 @@
 
     <template #footer>
       <el-button @click="$emit('update:visible', false)">{{ t('editor.functionHelper.cancel') }}</el-button>
-      <el-button type="primary" @click="insert">{{ t('editor.functionHelper.insert') }}</el-button>
+      <el-button type="primary" :disabled="!currentFunc" @click="insert">{{ t('editor.functionHelper.insert') }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -112,6 +112,7 @@ function onFuncChange() {
 }
 
 function insert() {
+  if (!currentFunc.value) return
   emit('insert', preview.value)
   emit('update:visible', false)
 }

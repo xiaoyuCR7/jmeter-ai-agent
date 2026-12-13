@@ -211,7 +211,7 @@ async function loadModels() {
 
 let removing = false
 let confirming = false
-watch(() => props.projectId, () => {
+watch(() => props.projectId, (_next, prev) => {
   projectGen++
   extractToken++
   saveToken++
@@ -225,6 +225,11 @@ watch(() => props.projectId, () => {
   extracting.value = false
   saving.value = false
   removing = false
+  if (prev !== undefined) {
+    docText.value = props.initialDoc || ''
+    sourceName.value = ''
+    draftOffered = false
+  }
   load()
 }, { immediate: true })
 loadModels()

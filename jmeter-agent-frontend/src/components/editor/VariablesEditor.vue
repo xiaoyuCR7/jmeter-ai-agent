@@ -85,11 +85,13 @@ const variables = computed({
     const list = props.modelValue['Arguments.arguments']
     if (!Array.isArray(list)) return []
     return list.map((item: any) => ({
+      ...item,
       '_elementType': item._elementType || 'Argument',
-      '_name': item._name || '',
+      '_name': item._name || item['Argument.name'] || '',
       'Argument.name': item['Argument.name'] || '',
       'Argument.value': item['Argument.value'] || '',
-      'Argument.desc': item['Argument.desc'] || item['Argument.metadata'] || '',
+      'Argument.desc': item['Argument.desc'] || '',
+      'Argument.metadata': item['Argument.metadata'] ?? '=',
     }))
   },
   set(val) {
@@ -108,6 +110,7 @@ function addVariable() {
     'Argument.name': '',
     'Argument.value': '',
     'Argument.desc': '',
+    'Argument.metadata': '=',
   })
   variables.value = list
 }
@@ -183,6 +186,7 @@ function handleImport(event: Event) {
             'Argument.name': name,
             'Argument.value': value,
             'Argument.desc': desc,
+            'Argument.metadata': '=',
           })
         }
       }
@@ -203,6 +207,10 @@ function handleImport(event: Event) {
 
 // A cell edit replaces the list, so the change reaches the plan (editing the getter's copy did not).
 function updateCell(index: number, field: string, value: any) {
-  variables.value = variables.value.map((item: any, i: number) => i === index ? { ...item, [field]: value } : item)
+  variables.value = variables.value.map((item: any, i: number) =>
+    i === index
+      ? { ...item, [field]: value, ...(field === 'Argument.name' ? { _name: value } : {}) }
+      : item
+  )
 }
 </script>
