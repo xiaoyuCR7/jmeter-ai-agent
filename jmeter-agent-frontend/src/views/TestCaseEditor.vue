@@ -456,6 +456,7 @@ let projectLoadSeq = 0
 let projectMetaSeq = 0
 let saveSeq = 0
 let sourceSeq = 0
+let runSeq = 0
 const copyingEnv = ref(false)
 
 onUnmounted(() => {
@@ -465,6 +466,7 @@ onUnmounted(() => {
   projectMetaSeq += 1
   saveSeq += 1
   sourceSeq += 1
+  runSeq += 1
 })
 
 async function switchView(mode: string | number | boolean) {
@@ -725,8 +727,18 @@ async function handleSave() {
     }
     // Refresh local state
     treeData.value = tree
+    const findThreadGroup = (nodes: any[]): any => {
+      for (const node of nodes) {
+        if (isThreadGroup(node)) return node
+        if (Array.isArray(node?.children)) {
+          const found = findThreadGroup(node.children)
+          if (found) return found
+        }
+      }
+      return null
+    }
     if (Array.isArray(tree.children)) {
-      const nextTg = tree.children.find((child: any) => child?.type === 'ThreadGroup')
+      const nextTg = findThreadGroup(tree.children)
       if (nextTg) threadGroupNode.value = nextTg
     }
     ElMessage.success(t('editor.message.saveSuccess'))
@@ -743,7 +755,6 @@ async function handleSave() {
   }
 }
 
-let runSeq = 0
 async function handleRun() {
   const targetPlanId = planId.value
   if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return

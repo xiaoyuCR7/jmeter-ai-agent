@@ -444,13 +444,11 @@ async function loadEnvironments() {
     if (disposed || seq !== envSeq || id !== projectId.value) return
     const saveGen = envSaveGen.get(id) || 0
     const res = await api.getProjectEnvironments(id)
-    if (
-      disposed ||
-      seq !== envSeq ||
-      id !== projectId.value ||
-      hasPendingEnvSave(id) ||
-      (envSaveGen.get(id) || 0) !== saveGen
-    ) return
+    if (disposed || seq !== envSeq || id !== projectId.value) return
+    if (hasPendingEnvSave(id) || (envSaveGen.get(id) || 0) !== saveGen) {
+      void loadEnvironments()
+      return
+    }
     if (Array.isArray(res.data?.environments)) {
       environments.value = res.data.environments.map((e: any) => ({
         ...e,
