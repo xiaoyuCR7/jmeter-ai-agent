@@ -429,13 +429,31 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             execution.report_error = tr('未配置可用 AI 模型凭据，已跳过分析', 'No usable AI model credentials configured; analysis skipped')
         else:
             execution.report_status = 'completed'
+        def _same_execution(candidate) -> bool:
+            return (
+                candidate is not None
+                and candidate.project_id == execution.project_id
+                and candidate.test_plan_id == execution.test_plan_id
+                and candidate.start_time == execution.start_time
+            )
+
         current = store.get_execution(execution.id)
-        same_execution = (
-            current is not None
-            and current.project_id == execution.project_id
-            and current.test_plan_id == execution.test_plan_id
-            and current.start_time == execution.start_time
-        )
+        same_execution = _same_execution(current)
+        if same_execution and produced is not False:
+            try:
+                from app.services.ai.memory import fact_ledger
+                fact = await fact_ledger.load(execution.id)
+                if (
+                    fact
+                    and fact.project_id == execution.project_id
+                    and fact.module == execution.test_plan_id
+                    and _same_execution(store.get_execution(execution.id))
+                ):
+                    await record_hypotheses(execution, fact)
+            except Exception as error:
+                logger.warning("Hypothesis recording failed during reanalysis for %s: %s", execution.id, error)
+            current = store.get_execution(execution.id)
+            same_execution = _same_execution(current)
         if same_execution:
             execution.storage_version = current.storage_version
             from app.services.execution_lifecycle import persist_execution
@@ -443,18 +461,16 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             persisted = True
             if produced is not False and execution.ai_analysis is not None:
                 save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
-            if produced is not False:
-                try:
-                    from app.services.ai.memory import fact_ledger
-                    fact = await fact_ledger.load(execution.id)
-                    if fact and fact.project_id == execution.project_id and fact.module == execution.test_plan_id:
-                        await record_hypotheses(execution, fact)
-                except Exception as error:
-                    logger.warning("Hypothesis recording failed after reanalysis commit for %s: %s", execution.id, error)
         elif current is not None:
             # Execution ID was reused by a replacement run after deletion; do not overwrite its report dir or DB row.
             persisted = True
-        should_emit = (produced is not False) and (execution.ai_analysis is not None) and same_execution and persisted
+        should_emit = (
+            (produced is not False)
+            and (execution.ai_analysis is not None)
+            and same_execution
+            and persisted
+            and _same_execution(store.get_execution(execution.id))
+        )
     except asyncio.CancelledError:
         execution.report_status, execution.report_error = 'failed', interrupted()
         raise
@@ -524,7 +540,7 @@ async def start_reanalysis(
             execution.ai_analysis = None
         try:
             await persist_execution(execution)
-        except Exception:
+        except BaseException:
             if clearing_failed:
                 latest = store.get_execution(execution_id)
                 if (
