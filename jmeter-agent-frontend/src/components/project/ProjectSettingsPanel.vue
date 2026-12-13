@@ -360,16 +360,18 @@ let activeEnvLoad: Promise<void> | null = null
 let activeSeq = 0
 let saveInfoSeq = 0
 let saveEnvSeq = 0
+let envDialogSeq = 0
 let deletingProject = false
 const duplicatingEnvIds = new Set<string>()
 const deletingEnvIds = new Set<string>()
-onUnmounted(() => { disposed = true; projectSeq++; envSeq++; activeSeq++; saveInfoSeq++; saveEnvSeq++ })
+onUnmounted(() => { disposed = true; projectSeq++; envSeq++; activeSeq++; saveInfoSeq++; saveEnvSeq++; envDialogSeq++ })
 
 // Load data
 async function loadSettings() {
   activeSeq++
   saveInfoSeq++
   saveEnvSeq++
+  envDialogSeq++
   savingInfo.value = false
   savingEnv.value = false
   editingEnvId.value = null
@@ -561,14 +563,12 @@ async function deleteProject() {
 
 watch(envDialogVisible, (open) => {
   if (!open) {
-    saveEnvSeq++
-    savingEnv.value = false
+    envDialogSeq++
   }
 })
 
 function showAddEnvDialog() {
-  saveEnvSeq++
-  savingEnv.value = false
+  envDialogSeq++
   editingEnvId.value = null
   envDialogForm.name = ''
   envDialogForm.base_url = ''
@@ -577,8 +577,7 @@ function showAddEnvDialog() {
 }
 
 function editEnv(env: EnvData) {
-  saveEnvSeq++
-  savingEnv.value = false
+  envDialogSeq++
   editingEnvId.value = env.id
   envDialogForm.name = env.name
   envDialogForm.base_url = env.base_url
@@ -595,6 +594,7 @@ async function submitEnvDialog() {
 
   const id = projectId.value
   const seq = ++saveEnvSeq
+  const dialogSeq = envDialogSeq
   savingEnv.value = true
   try {
     if (editingEnvId.value) {
@@ -615,8 +615,8 @@ async function submitEnvDialog() {
       })
       await run
       if (disposed || id !== projectId.value) return
-      if (seq === saveEnvSeq) {
-        ElMessage.success(t('projectSettings.message.envUpdated'))
+      ElMessage.success(t('projectSettings.message.envUpdated'))
+      if (dialogSeq === envDialogSeq) {
         envDialogVisible.value = false
       }
     } else {
@@ -628,8 +628,8 @@ async function submitEnvDialog() {
         headers: {},
       })
       if (disposed || id !== projectId.value) return
-      if (seq === saveEnvSeq) {
-        ElMessage.success(t('projectSettings.message.envCreated'))
+      ElMessage.success(t('projectSettings.message.envCreated'))
+      if (dialogSeq === envDialogSeq) {
         envDialogVisible.value = false
       }
     }
