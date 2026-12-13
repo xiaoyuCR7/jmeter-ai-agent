@@ -15,6 +15,7 @@ import asyncio
 import copy
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -138,6 +139,16 @@ def _norm(text: str) -> str:
     return re.sub(r'\s+', '', text or '').lower()
 
 
+def _finite_number(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _stated_duration(text: str) -> Optional[int]:
     """Run length in the goal, in seconds. A response-time target is not a run length.
 
@@ -178,14 +189,18 @@ def stated_load(goal: str, extracted: Optional[dict] = None) -> dict:
             stated['think_time_ms'] = int(next(group for group in think.groups() if group))
     quote = str((extracted or {}).get('quote') or (extracted or {}).get('source') or '')
     if quote and _norm(quote) in _norm(text):
-        if stated['concurrent_users'] is None and extracted.get('concurrency'):
-            stated['concurrent_users'] = int(extracted['concurrency'])
-        if stated.get('iterations') is None and extracted.get('iterations'):
-            stated['iterations'] = int(extracted['iterations'])
-        if 'duration_seconds' not in stated and stated.get('iterations') is None and extracted.get('duration_seconds'):
-            stated['duration_seconds'] = int(extracted['duration_seconds'])
-        if stated['target_tps'] is None and extracted.get('target_tps'):
-            stated['target_tps'] = float(extracted['target_tps'])
+        conc = _finite_number(extracted.get('concurrency'))
+        if stated['concurrent_users'] is None and conc is not None and conc > 0:
+            stated['concurrent_users'] = int(conc)
+        iters = _finite_number(extracted.get('iterations'))
+        if stated.get('iterations') is None and iters is not None and iters > 0:
+            stated['iterations'] = int(iters)
+        dur = _finite_number(extracted.get('duration_seconds'))
+        if 'duration_seconds' not in stated and stated.get('iterations') is None and dur is not None and dur > 0:
+            stated['duration_seconds'] = int(dur)
+        tps_val = _finite_number(extracted.get('target_tps'))
+        if stated['target_tps'] is None and tps_val is not None and tps_val > 0:
+            stated['target_tps'] = tps_val
     return stated
 
 
@@ -242,19 +257,21 @@ def paced(plan: dict, load: Optional[dict], en: bool = False) -> tuple[dict, lis
     "吞吐量不低于 50 TPS": it could never pass, and the report blamed the server. Notes reach the
     user in the plan summary, so they are in the user's language; the refusal is for the model.
     """
-    target = (load or {}).get('target_tps')
-    if not target or not isinstance(plan, dict):
+    target = _finite_number((load or {}).get('target_tps'))
+    if target is None or target <= 0 or not isinstance(plan, dict):
         return plan, [], None
     plan, notes = dict(plan), []
     if plan.get('think_time_ms') is None:
         plan['think_time_ms'] = 0  # Not the type's default user pace: the user asked for a rate.
-    users, think = plan.get('concurrent_users') or 0, plan['think_time_ms'] or 0
-    if think and users and users * 1000 / think < target:
-        return plan, notes, (f'{users} users with {think} ms think time send at most {users * 1000 / think:.0f} '
+    users = _finite_number(plan.get('concurrent_users')) or 0
+    think = _finite_number(plan.get('think_time_ms')) or 0
+    if think > 0 and users > 0 and users * 1000 / think < target:
+        return plan, notes, (f'{users:g} users with {think:g} ms think time send at most {users * 1000 / think:.0f} '
                              f'requests/s, below the required {target:g} TPS: lower think_time_ms (0 unless the '
                              'user asked for a pace) or raise concurrent_users')
     floor = int(target * TPS_HEADROOM + 0.999)
-    if plan.get('target_rps') and plan['target_rps'] < floor:
+    raw_rps = _finite_number(plan.get('target_rps'))
+    if raw_rps is not None and raw_rps > 0 and raw_rps < floor:
         notes.append(_texts(en)(
             f"限速上限从 {plan['target_rps']} 提高到 {floor} 请求/秒：上限等于要求的 {target:g} TPS 时，吞吐永远超不过它",
             f"target_rps {plan['target_rps']} raised to {floor}: a limit at the required "
@@ -308,8 +325,9 @@ def save_plans_tool(draft: _Draft, load: Optional[dict] = None, en: bool = False
                 notes = [*notes, *pace_notes]
                 if refusal:
                     return {'error': refusal}
+                plan_args = {k: v for k, v in plan.items() if k not in ('base_url', 'project_id')}
                 async with gate:
-                    receipt = await create_jmx(**plan, base_url=draft.base_url, project_id=draft.project_id)
+                    receipt = await create_jmx(**plan_args, base_url=draft.base_url, project_id=draft.project_id)
             except Exception as error:  # One plan's failure must not leave the others unrecorded.
                 return {'error': f'The plan was not created: {error}'}
             if notes and not receipt.get('error'):

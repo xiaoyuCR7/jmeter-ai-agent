@@ -126,7 +126,18 @@ def test_workflow_save_plans_isolates_pacing_type_error():
         "endpoints": [{"name": "b", "method": "GET", "path": "/b"}],
     }
 
-    with patch("app.services.ai.agent.tools.jmx.create_jmx", side_effect=fake_create_jmx):
+    from app.services.ai.agents import workflow_agent as wf_mod
+    real_paced = wf_mod.paced
+
+    def flaky_paced(plan, load, en=False):
+        if plan.get("test_name") == "Bad":
+            raise TypeError("unexpected non-numeric concurrent_users")
+        return real_paced(plan, load, en)
+
+    with (
+        patch("app.services.ai.agent.tools.jmx.create_jmx", side_effect=fake_create_jmx),
+        patch.object(wf_mod, "paced", side_effect=flaky_paced),
+    ):
         tool = save_plans_tool(draft, load={"target_tps": 100}, en=True)
         reply = asyncio.run(tool.handler(plans=[bad_plan, good_plan]))
 

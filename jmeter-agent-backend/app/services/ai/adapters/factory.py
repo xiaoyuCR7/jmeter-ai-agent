@@ -36,16 +36,37 @@ class AIAdapterFactory:
                 if adapter is not None:
                     retired.append(adapter)
         cls._retired.update(retired)
-        for adapter in retired:
-            await adapter.retire()
-        cls._retired = {adapter for adapter in cls._retired if not getattr(adapter, '_closed', False)}
+        first_error: Optional[Exception] = None
+        try:
+            for adapter in retired:
+                try:
+                    await adapter.retire()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            cls._retired = {adapter for adapter in cls._retired if not getattr(adapter, '_closed', False)}
+        if first_error is not None:
+            raise first_error
 
     @classmethod
     async def close_all(cls):
-        await cls.invalidate()
-        for adapter in list(cls._retired):
-            await adapter.retire()
-        cls._retired = {adapter for adapter in cls._retired if not getattr(adapter, '_closed', False)}
+        first_error: Optional[Exception] = None
+        try:
+            await cls.invalidate()
+        except Exception as exc:
+            first_error = exc
+        try:
+            for adapter in list(cls._retired):
+                try:
+                    await adapter.retire()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            cls._retired = {adapter for adapter in cls._retired if not getattr(adapter, '_closed', False)}
+        if first_error is not None:
+            raise first_error
         if cls._retired:
             raise RuntimeError('AI clients still active or could not be closed')
 
