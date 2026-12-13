@@ -172,7 +172,7 @@ start.bat         # Windows (stop.bat stops both processes)
 
 1. Open the URL printed by the script. It includes a local access token.
 2. Click **Start from a document**.
-3. Switch to the **OpenAPI URL** tab. The default **Document** tab uses AI to generate a plan, and needs a model added in Settings. A run length written after a response-time goal is kept when a comma, 并且, or and joins them.
+3. Switch to the **OpenAPI URL** tab. The default **Document** tab uses AI to generate a plan, and needs a model added in Settings.
 4. Paste this small sample:
 
    `https://raw.githubusercontent.com/xiaoyuCR7/jmeter-ai-agent/main/examples/desktop-demo-openapi.yaml`
@@ -180,7 +180,7 @@ start.bat         # Windows (stop.bat stops both processes)
    It has three public ReqRes GET endpoints and needs no API key.
 5. Click **Import**. This builds the test plan from the spec and does not call AI.
 6. Run the generated plan. Import saves a connectivity pass: 1 user, 1 loop, no open-ended duration. Raise the thread count after that pass succeeds. A 10-user, 300-second open loop is enough to trip a public API's rate limit.
-7. When the run finishes, open the in-app report. The Apache JMeter HTML dashboard is available from there too. A planned request that succeeded is not described as an illegal or undefined path. When the target is a public demo such as reqres.in or httpbin.org, the written advice stays on this plan's load and the client measurements.
+7. When the run finishes, open the in-app report. The Apache JMeter HTML dashboard is available from there too.
 
 The full `reqres-openapi.yaml` in the repository root is larger. It includes endpoints that require authentication and path templates such as `/{resource}`, so it is a poor first run.
 

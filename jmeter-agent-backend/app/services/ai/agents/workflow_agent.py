@@ -120,11 +120,14 @@ _DURATION_CLOCK = re.compile(
     r'|(\d+)\s*分钟\s*(\d+)\s*秒')
 _LATENCY_START = re.compile(
     r'(?i)(?:response\s*times?|latency|p9[059]|p50|avg(?:erage)?(?:\s*response)?|响应时间|时延)')
-# A response-time clause must not eat a run length that follows it. Chinese commas, "并且",
-# and "and" join those clauses; "持续 60" / "for 60 seconds" is the run length itself.
-_LATENCY_STOP = re.compile(
-    r'(?i)[。.;\n，,]|并且|以及|(?<![A-Za-z])and(?![A-Za-z])|'
-    r'持续\s*\d|for\s+\d+\s*(?:minutes?|mins?|seconds?|secs?|分钟|秒)')
+# Sentence end. A dot with a digit on each side is a decimal (205.33), not a new sentence.
+_LATENCY_SENTENCE = re.compile(r'[。；;!?\n]|\.(?!\d)')
+# A run length, as opposed to a latency bound such as "2 seconds" or "between 1 and 2 seconds".
+_RUN_LENGTH = re.compile(
+    r'(?i)持续\s*\d|(?:run|hold|last(?:ing)?)\s+for\s+\d+|'
+    r'for\s+\d+\s*(?:minutes?|mins?|seconds?|secs?|分钟|秒)')
+# Joins a latency goal to whatever follows. "and" inside "1 and 2 seconds" is not a run length.
+_LATENCY_JOIN = re.compile(r'(?i)[，,]|并且|以及|(?<![A-Za-z])and(?![A-Za-z])')
 _LATENCY_WINDOW = 48
 _TPS = re.compile(r'(?i)\b(\d+(?:\.\d+)?)\s*(?:tps|rps)\b|(\d+(?:\.\d+)?)\s*(?:每秒请求|请求/秒)')
 _HEAVY = re.compile(
@@ -155,11 +158,52 @@ def _finite_number(value) -> Optional[float]:
     return num if math.isfinite(num) else None
 
 
+def _join_clause(window: str, start: int) -> str:
+    """Text after a conjunction, up to the next conjunction or sentence end."""
+    rest = window[start:]
+    stops = []
+    nxt = _LATENCY_JOIN.search(rest)
+    sentence = _LATENCY_SENTENCE.search(rest)
+    if nxt:
+        stops.append(nxt.start())
+    if sentence:
+        stops.append(sentence.start())
+    return rest[:min(stops) if stops else len(rest)]
+
+
+def _latency_cut(window: str) -> Optional[int]:
+    """Where a latency mask stops so a later run length stays visible.
+
+    A conjunction stops the mask only when the next clause is a run length
+    (``并且持续 60 秒``, ``and hold for 60 seconds``). ``between 1 and 2 seconds``
+    stays inside the mask.
+    """
+    cut = None
+    sentence = _LATENCY_SENTENCE.search(window)
+    if sentence:
+        cut = sentence.start()
+    for join in _LATENCY_JOIN.finditer(window):
+        if cut is not None and join.start() >= cut:
+            break
+        if _RUN_LENGTH.search(_join_clause(window, join.end())):
+            cut = join.start()
+            break
+    run = _RUN_LENGTH.search(window)
+    if run and (cut is None or run.start() < cut):
+        # "for 60 seconds" after a latency number. "response time for 2 seconds" has no
+        # earlier number, so that "for" is the latency wording and stays masked.
+        before = window[:run.start()]
+        if re.search(r'(?i)\d', before) or not run.group().lower().startswith('for'):
+            if cut is None or run.start() < cut:
+                cut = run.start()
+    return cut
+
+
 def _mask_latency(text: str) -> str:
     """Hide response-time clauses so their seconds are not read as the run length.
 
-    The mask stops at a joiner (``，`` / ``并且`` / ``and``) or at a run-length phrase, so
     ``响应时间小于 500ms，并且持续 60 秒`` still yields 60 seconds.
+    ``between 1 and 2 seconds. Run for 60 seconds`` yields 60, not 2.
     """
     if not text:
         return ''
@@ -169,8 +213,8 @@ def _mask_latency(text: str) -> str:
         if match.start() < cursor:
             continue
         window = text[match.end():match.end() + _LATENCY_WINDOW]
-        stop = _LATENCY_STOP.search(window)
-        end = match.end() + (stop.start() if stop else len(window))
+        cut = _latency_cut(window)
+        end = match.end() + (cut if cut is not None else len(window))
         parts.append(text[cursor:match.start()])
         parts.append(' ')
         cursor = end

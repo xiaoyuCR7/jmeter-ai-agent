@@ -32,6 +32,8 @@ _RAISE_LOAD = re.compile(
     r'|(?:并发|线程数|线程|用户数|concurrency|threads?)[^。\n]{0,8}'
     r'(?:提高|提升|增加|加大|调高|调到|raise|increas(?:e|ing))')
 _DECLINES = re.compile(r'(?i)不要|不应|不宜|避免|do not|don\'t|never')
+_CLAUSE_BREAK = re.compile(r'[;；。\n]+')
+_METHOD_WORD = re.compile(r'(?i)(?<![A-Za-z])(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)(?![A-Za-z])')
 
 _LIST_FIELDS = (
     'key_findings', 'specific_issues', 'resource_bottlenecks', 'performance_bottlenecks',
@@ -61,28 +63,38 @@ def host_name(value: str) -> str:
 
 
 def is_public_demo(hosts) -> bool:
-    for host in hosts or []:
-        if host_name(host) in PUBLIC_DEMO_HOSTS:
-            return True
-    return False
+    """True only when every named host is a public demo. A mixed run still has an owned target."""
+    names = [host_name(host) for host in hosts or []]
+    names = [name for name in names if name]
+    return bool(names) and all(name in PUBLIC_DEMO_HOSTS for name in names)
+
+
+def _dedupe(hosts: list[str]) -> list[str]:
+    seen: list[str] = []
+    for host in hosts:
+        if host and host not in seen:
+            seen.append(host)
+    return seen
 
 
 def target_hosts(snapshot: Optional[dict], jmx_content) -> list[str]:
-    """Hosts recorded for the run, then hosts still written in the JMX that ran."""
-    hosts: list[str] = []
-    recorded = (snapshot or {}).get('policy_source_hosts')
-    if isinstance(recorded, list):
-        hosts.extend(str(item) for item in recorded if item)
+    """Hosts the run actually called.
+
+    ``policy_source_hosts`` is taken from the plan before an environment rewrite. The JMX
+    that ran (``execution.jmx_path``) wins when it names any host. The recorded list is
+    only the fallback when that file does not.
+    """
+    parsed: list[str] = []
     if jmx_content:
         from app.services.execution_persistence import _policy_source_hosts
         payload = jmx_content if isinstance(jmx_content, bytes) else str(jmx_content).encode()
         parsed, _unparsed = _policy_source_hosts(payload)
-        hosts.extend(parsed)
-    seen: list[str] = []
-    for host in hosts:
-        if host not in seen:
-            seen.append(host)
-    return seen
+    if parsed:
+        return _dedupe(parsed)
+    recorded = (snapshot or {}).get('policy_source_hosts')
+    if isinstance(recorded, list):
+        return _dedupe([str(item) for item in recorded if item])
+    return []
 
 
 def planned_requests(content) -> list[dict]:
@@ -132,17 +144,44 @@ def request_outcomes(summary, content) -> list[dict]:
     return outcomes
 
 
-def _mentions(text: str, outcome: dict) -> bool:
-    folded = text.lower()
-    path = (outcome.get('path') or '').split('?', 1)[0]
-    if len(path) > 1 and path.lower() in folded:
-        return True
-    label = (outcome.get('label') or '').strip()
+def _label_mentioned(text: str, label: str) -> bool:
     if len(label) < 2:
         return False
-    if len(label) >= 8 or '/' in label or ' ' in label:
-        return label.lower() in folded
+    path = re.search(r'/[A-Za-z0-9_{}.~%-]+(?:/[A-Za-z0-9_{}.~%-]+)*', label)
+    if path:
+        if not _path_mentioned(text, path.group()):
+            return False
+        method = _METHOD_WORD.search(label)
+        if not method:
+            return True
+        return re.search(
+            re.escape(method.group()) + r'\s+' + re.escape(path.group()) + r'(?!/|[A-Za-z0-9_{}.~%-])',
+            text, re.IGNORECASE) is not None
+    if len(label) >= 8 or ' ' in label:
+        return label.lower() in text.lower()
     return re.search(r'(?<!\w)' + re.escape(label) + r'(?!\w)', text, re.IGNORECASE) is not None
+
+
+def _path_mentioned(text: str, path: str) -> bool:
+    """Exact path. ``/api/users`` does not mention ``/api/users/missing``."""
+    if len(path) <= 1:
+        return False
+    return re.search(re.escape(path) + r'(?!/|[A-Za-z0-9_{}.~%-])', text, re.IGNORECASE) is not None
+
+
+def _mentions(text: str, outcome: dict) -> bool:
+    """The sampler label, or the same method and path. A different method on the same path is another request."""
+    label = (outcome.get('label') or '').strip()
+    if label and _label_mentioned(text, label):
+        return True
+    path = (outcome.get('path') or '').split('?', 1)[0]
+    if not _path_mentioned(text, path):
+        return False
+    named = {item.upper() for item in _METHOD_WORD.findall(text)}
+    method = (outcome.get('method') or '').upper()
+    if not named:
+        return True
+    return bool(method) and method in named
 
 
 def doubts_successful_request(text: str, outcomes: list[dict]) -> bool:
@@ -152,15 +191,23 @@ def doubts_successful_request(text: str, outcomes: list[dict]) -> bool:
     return any(item.get('succeeded') and _mentions(text, item) for item in outcomes)
 
 
-def _declines(text: str) -> bool:
-    return bool(_DECLINES.search(text or ''))
+def _clause_is_ownership(clause: str) -> bool:
+    """One clause. A refusal in this clause does not cover a later clause."""
+    if not clause or _DECLINES.search(clause):
+        return False
+    return bool(_SERVER_OWNERSHIP.search(clause) or _RAISE_LOAD.search(clause))
 
 
 def ownership_advice(text: str) -> bool:
-    """Advice that assumes the operator can change or instrument the target."""
-    if not text or _declines(text):
+    """Advice that assumes the operator can change or instrument the target.
+
+    ``Do not increase concurrency; deploy Prometheus`` is still ownership advice:
+    the refusal covers only the clause it is in.
+    """
+    if not text:
         return False
-    return bool(_SERVER_OWNERSHIP.search(text) or _RAISE_LOAD.search(text))
+    clauses = [part.strip() for part in _CLAUSE_BREAK.split(text) if part.strip()]
+    return any(_clause_is_ownership(clause) for clause in clauses or [text])
 
 
 def plan_load_advice(load: Optional[dict], lang: str) -> str:
@@ -187,8 +234,15 @@ def plan_load_advice(load: Optional[dict], lang: str) -> str:
             '目标是公开示例接口，下一步不是在对端部署监控，也不是提高并发。')
 
 
+def _is_decimal_point(text: str, index: int) -> bool:
+    """A dot is a decimal point only when a digit stands on each side, as in 205.33."""
+    prev_digit = index > 0 and text[index - 1].isdigit()
+    next_digit = index + 1 < len(text) and text[index + 1].isdigit()
+    return prev_digit and next_digit
+
+
 def _prose_parts(text: str) -> list[str]:
-    """Sentences, keeping a decimal point inside a number such as 205.33."""
+    """Sentences. ``1. Deploy`` is two sentences; ``205.33`` is one number."""
     parts: list[str] = []
     buf: list[str] = []
     i = 0
@@ -198,7 +252,7 @@ def _prose_parts(text: str) -> list[str]:
         if ch in '。！？\n':
             parts.append(''.join(buf))
             buf = []
-        elif ch in '.!?' and (i == 0 or not text[i - 1].isdigit()):
+        elif ch in '.!?' and not (ch == '.' and _is_decimal_point(text, i)):
             if i + 1 == len(text) or text[i + 1].isspace():
                 if i + 1 < len(text) and text[i + 1].isspace():
                     buf.append(text[i + 1])

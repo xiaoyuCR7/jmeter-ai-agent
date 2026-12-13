@@ -112,13 +112,87 @@ def test_the_evidence_names_a_successful_request_and_a_public_demo():
     assert '并建议需要采集的服务端指标' not in prompt
 
 
-def test_recorded_hosts_and_jmx_hosts_are_both_kept():
-    jmx = b'''<jmeterTestPlan><hashTree>
+def test_a_different_method_or_a_longer_path_is_still_discussed():
+    users = '''<jmeterTestPlan><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="List users">
+        <stringProp name="HTTPSampler.path">/api/users</stringProp>
+        <stringProp name="HTTPSampler.method">GET</stringProp>
+      </HTTPSamplerProxy>
+      <HTTPSamplerProxy enabled="true" testname="Create user">
+        <stringProp name="HTTPSampler.path">/api/users</stringProp>
+        <stringProp name="HTTPSampler.method">POST</stringProp>
+      </HTTPSamplerProxy>
+    </hashTree></jmeterTestPlan>'''
+    found = ground.request_outcomes(
+        {'per_label': {'List users': {'count': 1, 'error_rate': 0}, 'Create user': {'count': 1, 'error_rate': 100}}},
+        users)
+    post = 'POST /api/users is misconfigured'
+    grounded = ground.ground_report(report(error_analysis=[post]), outcomes=found, hosts=['api.shop.test'], load=LOAD)
+    assert grounded.error_analysis == [post]
+    missing = '''<jmeterTestPlan><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="List users">
+        <stringProp name="HTTPSampler.path">/api/users</stringProp>
+        <stringProp name="HTTPSampler.method">GET</stringProp>
+      </HTTPSamplerProxy>
+      <HTTPSamplerProxy enabled="true" testname="Missing user">
+        <stringProp name="HTTPSampler.path">/api/users/missing</stringProp>
+        <stringProp name="HTTPSampler.method">GET</stringProp>
+      </HTTPSamplerProxy>
+    </hashTree></jmeterTestPlan>'''
+    found = ground.request_outcomes(
+        {'per_label': {'List users': {'count': 1, 'error_rate': 0},
+                       'Missing user': {'count': 1, 'error_rate': 100}}},
+        missing)
+    claim = 'GET /api/users/missing is misconfigured'
+    grounded = ground.ground_report(report(error_analysis=[claim]), outcomes=found, hosts=['api.shop.test'], load=LOAD)
+    assert grounded.error_analysis == [claim]
+    unknown = 'GET /api/unknown 路径存在但未定义语义，若为非法路径却返回2xx'
+    grounded = ground.ground_report(report(risk_areas=[unknown]), outcomes=outcomes(), hosts=['reqres.in'], load=LOAD)
+    assert unknown not in grounded.risk_areas
+
+
+def test_a_mixed_run_keeps_advice_about_the_owned_host():
+    owned = 'Collect server-side metrics for api.shop.test.'
+    text = report(recommendations=[owned, '建议把并发提高到 10'])
+    mixed = ground.ground_report(text, outcomes=outcomes(), hosts=['reqres.in', 'api.shop.test'], load=LOAD)
+    assert owned in mixed.recommendations
+    assert mixed.recommendations != [ground.plan_load_advice(LOAD, 'zh-CN')]
+    public = ground.ground_report(advice(), outcomes=outcomes(), hosts=['reqres.in', 'httpbin.org'], load=LOAD)
+    assert 'Prometheus' not in ''.join(public.recommendations)
+    assert '提高到 10' not in ''.join(public.recommendations)
+    assert not ground.is_public_demo(['reqres.in', 'api.shop.test'])
+    assert ground.is_public_demo(['reqres.in', 'httpbin.org'])
+
+
+def test_a_refusal_does_not_protect_a_later_monitoring_instruction():
+    item = 'Do not increase concurrency; deploy Prometheus to inspect the connection pool.'
+    grounded = ground.ground_report(
+        report(recommendations=[item], language='en', overall_assessment='Fine.', conclusion='Done.'),
+        outcomes=outcomes(), hosts=['reqres.in'], load=LOAD)
+    assert item not in grounded.recommendations
+    assert not any('Prometheus' in line for line in grounded.recommendations)
+
+
+def test_a_period_after_a_number_is_a_sentence_boundary():
+    parts = ground._prose_parts('The sample count is 1. Deploy Prometheus.')
+    assert [part.strip() for part in parts] == ['The sample count is 1.', 'Deploy Prometheus.']
+    assert ground._prose_parts('P95 was 205.33 ms.') == ['P95 was 205.33 ms.']
+    text = report(overall_assessment='The sample count is 1. Deploy Prometheus.', language='en', conclusion='Done.')
+    grounded = ground.ground_report(text, outcomes=outcomes(), hosts=['httpbin.org'], load=LOAD)
+    assert 'sample count is 1' in grounded.overall_assessment
+    assert 'Prometheus' not in grounded.overall_assessment
+    assert 'Successful requests' not in grounded.overall_assessment
+
+
+def test_executed_jmx_hosts_win_over_hosts_recorded_before_the_environment_rewrite():
+    executed = b'''<jmeterTestPlan><hashTree>
       <HTTPSamplerProxy enabled="true" testname="Get">
-        <stringProp name="HTTPSampler.domain">httpbin.org</stringProp>
+        <stringProp name="HTTPSampler.domain">staging.example.com</stringProp>
         <stringProp name="HTTPSampler.path">/get</stringProp>
       </HTTPSamplerProxy>
     </hashTree></jmeterTestPlan>'''
-    assert ground.target_hosts({'policy_source_hosts': ['reqres.in']}, jmx) == ['reqres.in', 'httpbin.org']
+    assert ground.target_hosts({'policy_source_hosts': ['httpbin.org']}, executed) == ['staging.example.com']
+    assert ground.target_hosts({'policy_source_hosts': ['httpbin.org']}, b'') == ['httpbin.org']
+    assert ground.target_hosts({'policy_source_hosts': ['httpbin.org']}, b'<not-xml') == ['httpbin.org']
     assert ground.is_public_demo(['https://www.reqres.in/api'])
     assert not ground.is_public_demo(['api.shop.test'])
