@@ -84,11 +84,15 @@ const kindText = (kind: string) => ({
 }[kind] ?? kind)
 
 let loadSeq = 0
+let executionGen = 0
+let actionSeq = 0
 let disposed = false
 let confirming = false
 onUnmounted(() => {
   disposed = true
   loadSeq += 1
+  executionGen += 1
+  actionSeq += 1
 })
 
 async function load() {
@@ -119,6 +123,7 @@ const router = useRouter()
 async function verify(hyp: any) {
   if (busy.value || confirming) return
   const executionId = props.executionId
+  const gen = executionGen
   confirming = true
   try {
     await ElMessageBox.confirm(
@@ -130,25 +135,27 @@ async function verify(hyp: any) {
   } finally {
     confirming = false
   }
-  if (disposed || props.executionId !== executionId || busy.value) return
+  if (disposed || gen !== executionGen || props.executionId !== executionId || busy.value) return
+  const seq = ++actionSeq
   busy.value = hyp.id
   try {
     const run = (await api.startVerificationRun(hyp.id)).data
-    if (disposed || props.executionId !== executionId) return
+    if (disposed || gen !== executionGen || seq !== actionSeq || props.executionId !== executionId) return
     ElMessage.success(L('验证运行已开始', 'The check run has started'))
     router.push(`/executions/${encodeURIComponent(run.id)}`)
   } catch (e: any) {
-    if (disposed || props.executionId !== executionId) return
+    if (disposed || gen !== executionGen || seq !== actionSeq || props.executionId !== executionId) return
     const detail = e.response?.data?.detail
     ElMessage.error((typeof detail === 'string' ? detail : detail?.message) || L('无法开始验证运行', 'Could not start the check run'))
   } finally {
-    if (!disposed && busy.value === hyp.id) busy.value = ''
+    if (!disposed && gen === executionGen && seq === actionSeq && busy.value === hyp.id) busy.value = ''
   }
 }
 
 async function decide(hyp: any, status: 'confirmed' | 'refuted' | 'deprecated') {
   if (busy.value || confirming) return
   const executionId = props.executionId
+  const gen = executionGen
   let note = ''
   confirming = true
   try {
@@ -159,23 +166,26 @@ async function decide(hyp: any, status: 'confirmed' | 'refuted' | 'deprecated') 
   } finally {
     confirming = false
   }
-  if (disposed || props.executionId !== executionId || busy.value) return
+  if (disposed || gen !== executionGen || props.executionId !== executionId || busy.value) return
+  const seq = ++actionSeq
   busy.value = hyp.id
   try {
     const updated = (await api.decideHypothesis(hyp.id, status, note)).data
-    if (disposed || props.executionId !== executionId) return
-    Object.assign(hyp, updated)
+    if (disposed || gen !== executionGen || seq !== actionSeq || props.executionId !== executionId) return
+    const current = hypotheses.value.find(item => item.id === hyp.id)
+    if (current) Object.assign(current, updated)
   } catch (e: any) {
-    if (disposed || props.executionId !== executionId) return
+    if (disposed || gen !== executionGen || seq !== actionSeq || props.executionId !== executionId) return
     ElMessage.error(e.response?.data?.detail || L('保存判定失败', 'Could not save the decision'))
   } finally {
-    if (!disposed && busy.value === hyp.id) busy.value = ''
+    if (!disposed && gen === executionGen && seq === actionSeq && busy.value === hyp.id) busy.value = ''
   }
 }
 
 async function retire(lesson: any) {
   if (busy.value || confirming) return
   const executionId = props.executionId
+  const gen = executionGen
   let reason = ''
   confirming = true
   try {
@@ -187,22 +197,25 @@ async function retire(lesson: any) {
   } finally {
     confirming = false
   }
-  if (disposed || props.executionId !== executionId || busy.value) return
+  if (disposed || gen !== executionGen || props.executionId !== executionId || busy.value) return
+  const seq = ++actionSeq
   busy.value = lesson.id
   try {
     await api.setLessonStatus(lesson.id, 'retired', reason)
-    if (disposed || props.executionId !== executionId) return
+    if (disposed || gen !== executionGen || seq !== actionSeq || props.executionId !== executionId) return
     lessons.value = lessons.value.filter(item => item.id !== lesson.id)
   } catch (e: any) {
-    if (disposed || props.executionId !== executionId) return
+    if (disposed || gen !== executionGen || seq !== actionSeq || props.executionId !== executionId) return
     ElMessage.error(e.response?.data?.detail || L('停用失败', 'Could not retire it'))
   } finally {
-    if (!disposed && busy.value === lesson.id) busy.value = ''
+    if (!disposed && gen === executionGen && seq === actionSeq && busy.value === lesson.id) busy.value = ''
   }
 }
 
 watch([() => props.executionId, () => props.refreshKey], ([newId], oldVals) => {
   if (!oldVals || newId !== oldVals[0]) {
+    executionGen += 1
+    actionSeq += 1
     hypotheses.value = []
     lessons.value = []
     busy.value = ''

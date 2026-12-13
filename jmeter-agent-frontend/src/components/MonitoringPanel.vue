@@ -120,10 +120,16 @@ function normalizeConfig(data: Partial<MonitoringConfig> | null | undefined): Mo
   }
 }
 
-async function load() {
+async function load(waitForPending = true) {
   const id = props.projectId
   const seq = ++loadSeq
   try {
+    if (waitForPending) {
+      while (saveChains.has(id)) {
+        await saveChains.get(id)
+        if (disposed || seq !== loadSeq || id !== props.projectId) return
+      }
+    }
     const res = await api.getMonitoring(id)
     if (disposed || seq !== loadSeq || id !== props.projectId) return
     draft.value = normalizeConfig(res.data)
@@ -234,8 +240,9 @@ async function remove() {
     const prev = saveChains.get(id) || Promise.resolve()
     const run = prev.then(async () => {
       await api.deleteMonitoring(id)
-      if (!isCurrent()) return
-      await load()
+      if (isCurrent() || (!disposed && id === props.projectId && !dirty.value)) {
+        await load(false)
+      }
     })
     const settled = run.then(() => {}, () => {})
     saveChains.set(id, settled)
