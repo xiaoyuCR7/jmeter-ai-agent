@@ -356,6 +356,7 @@ function removeEnvHeader(env: EnvData, index: number) {
 let disposed = false
 let projectSeq = 0
 let envSeq = 0
+let activeEnvLoad: Promise<void> | null = null
 let activeSeq = 0
 let saveInfoSeq = 0
 let saveEnvSeq = 0
@@ -435,8 +436,6 @@ function hasPendingEnvSave(id: string): boolean {
   }
   return false
 }
-
-let activeEnvLoad: Promise<void> | null = null
 
 async function loadEnvironments(): Promise<void> {
   const id = projectId.value
