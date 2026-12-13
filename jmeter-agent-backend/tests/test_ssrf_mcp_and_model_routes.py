@@ -18,7 +18,10 @@ from app.services import http_safety, mcp_benchmark
     "ip_text",
     [
         "64:ff9b::169.254.169.254",                 # RFC 6052 NAT64 -> AWS/GCP IMDS
-        "64:ff9b:1::169.254.169.254",               # RFC 8215 local-use NAT64 -> IMDS
+        "64:ff9b:1::169.254.169.254",               # RFC 8215 local-use NAT64 /96 -> IMDS
+        "64:ff9b:1:0:a9:fea9:fe00:0",               # RFC 8215 local-use NAT64 /64 -> IMDS
+        "64:ff9b:1:a9:fe:a9fe:0:0",                 # RFC 8215 local-use NAT64 /56 -> IMDS
+        "64:ff9b:1:a9fe:a9:fe00:0:0",               # RFC 8215 local-use NAT64 /48 -> IMDS
         "64:ff9b::169.254.170.2",                   # NAT64 -> AWS ECS metadata
         "64:ff9b::100.100.100.200",                 # NAT64 -> Alibaba metadata
         "::ffff:0:169.254.169.254",                 # RFC 2765 SIIT -> IMDS

@@ -55,9 +55,9 @@ def _normalize_host(host: str) -> str:
         return cleaned
 
 
-_EMBEDDED_IPV4_PREFIXES = (
+_LOCAL_NAT64_PREFIX = ipaddress.ip_network("64:ff9b:1::/48")  # RFC 8215 local-use NAT64 prefix
+_EMBEDDED_IPV4_96_PREFIXES = (
     ipaddress.ip_network("64:ff9b::/96"),      # RFC 6052 well-known NAT64 prefix
-    ipaddress.ip_network("64:ff9b:1::/48"),    # RFC 8215 local-use NAT64 prefix
     ipaddress.ip_network("::ffff:0:0:0/96"),   # RFC 2765 SIIT translated IPv4 prefix
 )
 
@@ -73,8 +73,15 @@ def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, all
             candidates.append(unscoped.sixtofour)
         if unscoped.teredo is not None:
             candidates.extend(unscoped.teredo)
-        if any(unscoped in net for net in _EMBEDDED_IPV4_PREFIXES):
+        if any(unscoped in net for net in _EMBEDDED_IPV4_96_PREFIXES):
             candidates.append(ipaddress.IPv4Address(unscoped.packed[-4:]))
+        elif unscoped in _LOCAL_NAT64_PREFIX:
+            packed = unscoped.packed
+            candidates.append(ipaddress.IPv4Address(packed[-4:]))                  # /96
+            if packed[8] == 0:
+                candidates.append(ipaddress.IPv4Address(packed[6:8] + packed[9:11]))  # /48
+                candidates.append(ipaddress.IPv4Address(packed[7:8] + packed[9:12]))  # /56
+                candidates.append(ipaddress.IPv4Address(packed[9:13]))                # /64
     for candidate in candidates:
         if isinstance(candidate, ipaddress.IPv6Address) and candidate.scope_id:
             candidate = ipaddress.IPv6Address(candidate.packed)
