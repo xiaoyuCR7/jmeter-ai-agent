@@ -69,9 +69,11 @@ async function openTrial() {
   const seq = ++openSeq
   loadingTrial.value = true
   try {
-    const all = (await api.getProjectTestPlans(targetProjectId)).data || []
+    const rawPlans = (await api.getProjectTestPlans(targetProjectId)).data
     if (disposed || seq !== openSeq || props.projectId !== targetProjectId) return
-    plans.value = all.filter((plan: any) => props.planIds?.includes(plan.id))
+    const all = Array.isArray(rawPlans) ? rawPlans : []
+    const allowedIds = Array.isArray(props.planIds) ? props.planIds : []
+    plans.value = all.filter((plan: any) => allowedIds.includes(plan?.id))
     trialOpen.value = plans.value.length > 0
   } catch {
     if (!disposed && seq === openSeq && props.projectId === targetProjectId) {

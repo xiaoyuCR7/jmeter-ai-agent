@@ -4,7 +4,7 @@
     <div v-for="(item, i) in items" :key="i" class="exchange">
       <p class="question">{{ item.question }}</p>
       <div class="answer markdown" v-html="md.render(item.answer || '')"></div>
-      <el-alert v-if="item.mismatches?.length" type="error" :closable="false" show-icon
+      <el-alert v-if="Array.isArray(item.mismatches) && item.mismatches.length" type="error" :closable="false" show-icon
         :title="L('回答里有数字与实测不符，请以指标为准', 'Some numbers in this answer do not match the measurements; trust the metrics')"
         :description="item.mismatches.map((m: any) => `${m.metric}: ${m.claimed} → ${m.actual}`).join('；')" />
       <p v-if="item.corrected_from" class="note">
@@ -39,7 +39,7 @@ const props = defineProps<{ executionId: string; followUps?: any[] }>()
 const { L, currentLang } = useI18n()
 
 const md = new MarkdownIt()  // Raw HTML stays escaped: the answer is model text.
-const items = ref<any[]>([...(props.followUps || [])])
+const items = ref<any[]>(Array.isArray(props.followUps) ? [...props.followUps] : [])
 const question = ref('')
 const asking = ref(false)
 const progress = ref('')
@@ -58,12 +58,12 @@ watch(() => props.executionId, () => {
   asking.value = false
   progress.value = ''
   question.value = ''
-  items.value = [...(props.followUps || [])]
+  items.value = Array.isArray(props.followUps) ? [...props.followUps] : []
 })
 
 watch(() => props.followUps, (next) => {
   if (!asking.value) {
-    items.value = [...(next || [])]
+    items.value = Array.isArray(next) ? [...next] : []
   }
 })
 

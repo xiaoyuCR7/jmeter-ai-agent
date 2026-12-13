@@ -132,12 +132,14 @@ const startWorkflow = async () => {
 
               // Update progress steps
               const existingIndex = workflowSteps.value.findIndex((s: any) => s.step === data.step)
+              const rawProgress = Number(data.progress)
+              const progress = Number.isFinite(rawProgress) ? rawProgress : 0
               const stepObj = {
                 step: data.step,
                 message: data.message,
-                progress: data.progress || 0,
-                done: data.step === 'complete' || data.progress >= 100,
-                active: data.step !== 'complete' && data.progress < 100 && !data.error,
+                progress,
+                done: data.step === 'complete' || progress >= 100,
+                active: data.step !== 'complete' && progress < 100 && !data.error,
                 error: !!data.error
               }
 

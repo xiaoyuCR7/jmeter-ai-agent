@@ -42,7 +42,7 @@ const { L } = useI18n()
 
 const POLL_MS = 3000
 const live = ref<Record<string, LiveRun>>({})
-const runs = computed(() => props.executions.filter(e => e.status === 'running' || e.status === 'pending'))
+const runs = computed(() => (Array.isArray(props.executions) ? props.executions : []).filter(e => e?.status === 'running' || e?.status === 'pending'))
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let pollSeq = 0
