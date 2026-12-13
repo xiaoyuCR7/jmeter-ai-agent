@@ -222,12 +222,22 @@ def _base_compatible(prediction: dict, source, run) -> bool:
             return False
     if not _same_duration_magnitude(source, run):
         return False
-    threads = (run.load or {}).get('threads')
-    if prediction.get('threads'):
-        return threads == prediction['threads']
+    threads = _number((run.load or {}).get('threads'))
+    raw_pred_threads = prediction.get('threads')
+    if raw_pred_threads is not None and raw_pred_threads != '':
+        pred_threads = _number(raw_pred_threads)
+        return threads is not None and pred_threads is not None and threads == pred_threads
     # No load stated: the prediction is about running the same load again.
-    return bool(threads) and threads == (source.load or {}).get('threads') \
-        and (run.load or {}).get('think_time_ms') == (source.load or {}).get('think_time_ms')
+    source_threads = _number((source.load or {}).get('threads'))
+    if threads is None or threads <= 0 or source_threads is None or threads != source_threads:
+        return False
+    raw_run_think = (run.load or {}).get('think_time_ms')
+    raw_src_think = (source.load or {}).get('think_time_ms')
+    if raw_run_think is None and raw_src_think is None:
+        return True
+    run_think = _number(raw_run_think)
+    src_think = _number(raw_src_think)
+    return run_think is not None and src_think is not None and run_think == src_think
 
 
 def applies(prediction: dict, source, run) -> bool:
