@@ -112,8 +112,10 @@ class MemoryDatabase:
             self._adopted = True
             return
         await db.commit()  # ATTACH cannot run inside a transaction.
-        await db.execute('ATTACH DATABASE ? AS legacy', (legacy,))
+        attached = False
         try:
+            await db.execute('ATTACH DATABASE ? AS legacy', (legacy,))
+            attached = True
             found = [row[0] async for row in await db.execute(
                 "SELECT name FROM legacy.sqlite_master WHERE type = 'table' AND name = ?", (self.TABLE,))]
             if found:
@@ -132,7 +134,7 @@ class MemoryDatabase:
                 await self.close()
             raise
         finally:
-            if self._db_conn is db:
+            if attached and self._db_conn is db:
                 try:
                     await db.execute('DETACH DATABASE legacy')
                 except Exception:

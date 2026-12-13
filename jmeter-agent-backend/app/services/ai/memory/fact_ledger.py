@@ -158,13 +158,18 @@ class FactLedger(MemoryDatabase):
         test_type: Optional[str] = None,
     ) -> FactSheet:
         """Compute a FactSheet from an already-parsed DetailedTestSummary."""
+        jtl_sha256 = ''
+        if jtl_path:
+            jtl_sha256 = FactLedger._jtl_hash(jtl_path)
+            if not jtl_sha256:
+                raise ValueError(f"Unable to hash JTL file: {jtl_path}")
         return FactSheet(
             execution_id=execution_id,
             module=module or "unknown",
             version=version or "unknown",
             test_type=test_type or "unknown",
             jtl_path=jtl_path,
-            jtl_sha256=FactLedger._jtl_hash(jtl_path) if jtl_path else '',
+            jtl_sha256=jtl_sha256,
             schema_version=FactLedger.SCHEMA_VERSION,
             computed_at=datetime.now(),
             total_requests=summary.total_requests,

@@ -121,8 +121,10 @@ async def test_memory_store_adopt_legacy_handles_empty_column_overlap(tmp_path, 
     store = DummyStore(db_path=str(main_path))
     db = await store._get_db()
     await store._ensure_schema(db)
+    store._adopted = False
     await store._adopt_legacy(db)
     assert store._adopted is True
+    assert (tmp_path / "legacy_facts.db.migrated").exists()
     await store.close()
 
 
