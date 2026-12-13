@@ -975,30 +975,31 @@ class PolicyEvaluator:
         arguments: dict[str, Any],
         details: dict[str, Any] | None = None,
     ) -> PolicyDecision:
-        # 1. Fail-closed when no valid policy is loaded
+        ctx = _inspect_plan_context(tool_name, arguments, details)
+
+        # 1. Denied host blacklist (highest priority deny, enforced even when policy fails to load).
+        # Check the plan's own hosts and the hosts traffic will actually use after an
+        # environment rewrite. A rewrite to an allowed host must not bypass denied_hosts.
+        denied_hosts = self.config.denied_hosts if self.config is not None else PolicyConfig().denied_hosts
+        seen_hosts: set[str] = set()
+        for host in (*ctx.source_hosts, *ctx.hosts):
+            if host in seen_hosts:
+                continue
+            seen_hosts.add(host)
+            if _matches_patterns(host, denied_hosts):
+                return PolicyDecision(
+                    action="deny",
+                    reason=f"Target host '{host}' matches denied_hosts policy",
+                    matched_rule="denied_host",
+                )
+
+        # 2. Fail-closed when no valid policy is loaded
         if self.config is None:
             return PolicyDecision(
                 action="require_approval",
                 reason=self.load_error or "No valid policy configured; manual approval required",
                 matched_rule="policy_unavailable",
             )
-
-        ctx = _inspect_plan_context(tool_name, arguments, details)
-
-        # 2. Denied host blacklist (highest priority deny).
-        # Check the plan's own hosts and the hosts traffic will actually use after an
-        # environment rewrite. A rewrite to an allowed host must not bypass denied_hosts.
-        seen_hosts: set[str] = set()
-        for host in (*ctx.source_hosts, *ctx.hosts):
-            if host in seen_hosts:
-                continue
-            seen_hosts.add(host)
-            if _matches_patterns(host, self.config.denied_hosts):
-                return PolicyDecision(
-                    action="deny",
-                    reason=f"Target host '{host}' matches denied_hosts policy",
-                    matched_rule="denied_host",
-                )
 
         # 2b. Maintenance / peak-traffic deny_windows (high-priority deny)
         matched_window = _matches_deny_window(self.config.deny_windows)
