@@ -954,7 +954,7 @@ async def gate(execution_id: str, strict: bool = True) -> dict:
             result['warnings'].append(nothing)
         else:
             result['warnings'].append('No performance requirements are set; only the baseline was checked')
-    if baseline.get('verdict') == 'regression':
+    if baseline.get('verdict') in ('regression', 'mixed'):
         result['reasons'].append(f"Regression against baseline {baseline.get('name')}: {baseline.get('summary')}")
     result['gate'] = 'fail' if result['reasons'] else 'pass'
     return result
