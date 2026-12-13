@@ -508,9 +508,9 @@ async def recover_interrupted():
     from app.services.execution_lifecycle import TERMINAL, persist_execution
     for execution in list(store.executions.values()):
         if execution.report_status == 'running' and execution.status in TERMINAL:
-            execution = ((await store.get_execution_full(execution.id)) or execution).model_copy(deep=True)  # Whole, to be saved.
-            execution.report_status, execution.report_error = 'failed', interrupted()
             try:
+                execution = ((await store.get_execution_full(execution.id)) or execution).model_copy(deep=True)  # Whole, to be saved.
+                execution.report_status, execution.report_error = 'failed', interrupted()
                 await persist_execution(execution)
             except Exception as error:
                 logger.warning("Could not mark %s as interrupted: %s", execution.id, error)
@@ -576,7 +576,9 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
             persisted_ok = True
             if analysis_written:
                 current = await store.get_execution_full(execution.id)
-                if current is not None:
+                if current is None:
+                    persisted_ok = False
+                else:
                     if hasattr(execution, 'storage_version') and hasattr(current, 'storage_version'):
                         execution.storage_version = current.storage_version
                     from app.services.execution_lifecycle import persist_execution
