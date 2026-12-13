@@ -196,8 +196,8 @@ async def _forget_project(project_id: str, executions: list):
 
     for name, forget in (('facts', lambda: fact_ledger.forget_project(project_id, execution_ids)),
                          ('hypotheses', lambda: hypothesis_ledger.forget_project(project_id, execution_ids)),
-                         ('lessons', lambda: asyncio.to_thread(experience.forget_project, project_id)),
-                         ('watch_goals', _forget_watch_goals)):
+                         ('watch_goals', _forget_watch_goals),
+                         ('lessons', lambda: asyncio.to_thread(experience.forget_project, project_id))):
         try:
             await forget()
         except Exception as error:

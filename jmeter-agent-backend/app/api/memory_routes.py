@@ -73,10 +73,21 @@ async def save_experience(execution_id: str, request: ExperienceRequest):
     unknown = set(request.labels) - _labels(execution)
     if unknown:
         raise HTTPException(status_code=400, detail=f"This run has no request named {sorted(unknown)[0]}")
+    project_gen = experience.project_generation(execution.project_id)
     try:
         doc = await asyncio.to_thread(
             experience.save, execution.project_id, request.kind, request.title, request.content, request.labels,
-            execution_id, execution.test_plan_id)
+            execution_id, execution.test_plan_id,
+            expected_generation=project_gen,
+            verify_exists=lambda: (
+                (cur := store.get_execution(execution_id)) is not None
+                and cur.project_id == execution.project_id
+                and cur.test_plan_id == execution.test_plan_id
+                and getattr(cur, 'start_time', None) == getattr(execution, 'start_time', None)
+            ),
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Execution not found") from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return experience.view(doc)

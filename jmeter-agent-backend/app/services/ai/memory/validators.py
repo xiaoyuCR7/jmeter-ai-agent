@@ -52,15 +52,35 @@ _COMPARISON = re.compile(
     r"|threshold|limit|expected|goal", re.IGNORECASE)
 _OVERALL = re.compile(r"整体|总体|全部请求|所有请求|全局|overall|in\s+total|all\s+requests", re.IGNORECASE)
 _SEGMENT_END = re.compile(r"[，,、]")
-_CONTINUATION_SEP = r'[\s,;:、，；：\-–—/|()（）\[\]【】]'
-_CONTINUATION_TOKEN = (
-    r'(?:\b(?:and|or|with|plus|while|whereas|then|also|vs\.?|versus|to|at|of|for|in|is|was|are|were|the|a|an)\b'
-    r'|(?:和|与|及|以及|同时|且|并|并且|而|但|但是|其中|其|为|是|的))'
+_CONTINUATION_SEP_RE = re.compile(r'[\s,;:、，；：\-–—/|()（）\[\]【】]+')
+_CONTINUATION_EN_WORDS = frozenset({
+    "and", "or", "with", "plus", "while", "whereas", "then", "also",
+    "vs", "vs.", "versus", "compared", "than", "from", "to", "at", "of",
+    "for", "in", "is", "was", "are", "were", "the", "a", "an",
+})
+_CONTINUATION_ZH_TOKENS = (
+    "以及", "同时", "并且", "但是", "其中", "对比", "相比",
+    "和", "与", "及", "且", "并", "而", "但", "其", "为", "是", "的", "较", "比",
 )
-_CONTINUATION_ONLY = re.compile(
-    rf'^{_CONTINUATION_SEP}*(?:{_CONTINUATION_TOKEN}{_CONTINUATION_SEP}*)*$',
-    re.I,
-)
+
+
+def _is_continuation_only(text: str) -> bool:
+    """Linear-time check that intervening text contains only continuation words/punctuation."""
+    for part in _CONTINUATION_SEP_RE.split(text):
+        if not part:
+            continue
+        if part.lower() in _CONTINUATION_EN_WORDS:
+            continue
+        pos = 0
+        end = len(part)
+        while pos < end:
+            for tok in _CONTINUATION_ZH_TOKENS:
+                if part.startswith(tok, pos):
+                    pos += len(tok)
+                    break
+            else:
+                return False
+    return True
 _AFTER_CONJUNCTION = re.compile(r"\b(?:and|but|while|whereas|versus|vs\.?)\b|而|但|且|以及|对比|相比", re.I)
 _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|其中|整体|总体))")
 
@@ -671,7 +691,7 @@ class FactValidator:
                     _SUBJECT_CURRENT,
                 ):
                     own_before_no_subject = _subj_pat.sub("", own_before_no_subject)
-                if not _CONTINUATION_ONLY.match(own_before_no_subject):
+                if not _is_continuation_only(own_before_no_subject):
                     # Segment introduces an unmeasured label name rather than continuing the prior label.
                     label = None
                     listed = False
@@ -721,6 +741,7 @@ class FactValidator:
             elif label is not None:
                 scope, known = label, label_vals
                 if not known and comparison_subject is None:
+                    missing_fields.append(claim.metric_name)
                     continue
             elif explicit_overall:
                 scope, known = "overall", [*actual_list, *self._overall_values(fact, claim.metric_name)]

@@ -485,3 +485,77 @@ def test_validator_retains_inherited_label_for_run_subject_and_handles_long_whit
     elapsed = time.monotonic() - t0
     assert elapsed < 1.0
     assert res_ws.is_valid is True  # unbound matches also_measured, key point is linear-time match
+
+
+def test_validator_records_missing_when_named_label_has_only_non_finite_metric():
+    from types import SimpleNamespace
+    from app.models.schemas import FactSheet
+    from app.services.ai.memory.validators import FactValidator
+
+    fact = FactSheet(
+        execution_id="exec-lbl-nan",
+        module="plan-1",
+        version="v1",
+        test_type="load",
+        total_requests=100,
+        error_rate=0.0,
+        avg_response_time=100.0,
+        min_response_time=50.0,
+        max_response_time=200.0,
+        throughput=10.0,
+        percentiles={"p95": 150.0},
+        per_label={"checkout": {"avg_response_time": 100.0}},
+    )
+    fact.streaming_metrics = SimpleNamespace(
+        ttft_avg_ms=120.0,
+        ttft_max_ms=None,
+        ttft_percentiles={},
+        tpot_avg_ms=None,
+        tpot_p95_ms=None,
+        tokens_per_sec=None,
+        stream_interruption_rate=None,
+        per_label={"checkout": {"ttft_avg_ms": float("nan")}},
+    )
+    res = FactValidator().validate("checkout TTFT 120ms", fact)
+    assert not res.is_valid
+    assert "ttft_avg" in res.missing_fields
+
+
+def test_validator_continuation_matcher_linear_on_overlapping_zh_tokens():
+    import time
+    from app.services.ai.memory.validators import _is_continuation_only
+
+    adversarial = "并且" * 2000 + "unknown_label"
+    t0 = time.monotonic()
+    assert _is_continuation_only(adversarial) is False
+    assert time.monotonic() - t0 < 0.2
+    assert _is_continuation_only("，并且同时对比") is True
+
+
+def test_experience_save_rejects_stale_generation_or_missing_project(monkeypatch, tmp_path):
+    from app.services.ai.memory import experience
+
+    store = experience.LessonStore(str(tmp_path / "lessons.db"))
+    monkeypatch.setattr(experience, "lesson_store", store)
+    gen = experience.project_generation("proj-gone")
+    experience.forget_project("proj-gone")
+
+    with pytest.raises(LookupError):
+        experience.save(
+            "proj-gone",
+            "known_issue",
+            "Stale save",
+            "Should not write after project deletion",
+            [],
+            expected_generation=gen,
+        )
+    with pytest.raises(LookupError):
+        experience.save(
+            "proj-gone",
+            "known_issue",
+            "Missing project",
+            "Should not write when verify_exists is False",
+            [],
+            verify_exists=lambda: False,
+        )
+    assert experience.for_project("proj-gone", include_retired=True) == []
