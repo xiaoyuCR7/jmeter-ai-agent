@@ -26,7 +26,10 @@ async def test_download_analysis_report_validates_id_and_blocks_symlinks(tmp_pat
     outside = tmp_path / "secret.md"
     outside.write_text("secret", encoding="utf-8")
     link = run_dir / "ai_analysis.md"
-    link.symlink_to(outside)
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
 
     monkeypatch.setattr(settings, "REPORTS_DIR_DEFAULT", str(reports_dir))
     exec_info = TestExecutionInfo(
