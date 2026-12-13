@@ -83,6 +83,69 @@ describe('usePlanTree boundary hardening', () => {
     expect(patched.properties['HTTPSampler.postBodyRaw']).toBe(true)
     expect(patched.properties.__body_data).toBe('{"ok":true}')
   })
+
+  it('does not throw when ResponseAssertion test_field is a non-string object with non-callable toString', () => {
+    const { helper } = makeTreeHelper(null)
+    const ep = helper.parseEndpoint({
+      id: 'ep-assert',
+      testname: 'AssertReq',
+      properties: {},
+      children: [{
+        id: 'ra-1',
+        testclass: 'ResponseAssertion',
+        properties: { 'Assertion.test_field': { toString: 'x' }, 'Assertion.test_type': 2 },
+      }],
+    })
+    expect(ep.assertions).toHaveLength(1)
+    expect(ep.assertions[0].type).toBe('body_contains')
+  })
+
+  it('rejects body edits when __http_params is present and not an array', () => {
+    const sampler: any = {
+      id: 's-params',
+      testclass: 'HTTPSamplerProxy',
+      testname: 'ParamsReq',
+      properties: { __http_params: { key: 'val' } },
+      children: [],
+    }
+    const tree = {
+      id: 'root',
+      testclass: 'TestPlan',
+      properties: {},
+      children: [{ id: 'tg-1', testclass: 'ThreadGroup', properties: {}, children: [sampler] }],
+    }
+    const { helper, endpoints } = makeTreeHelper(tree)
+    const ep = helper.parseEndpoint(sampler)
+    ep.bodyType = 'json'
+    ep.bodyContent = '{"a":1}'
+    endpoints.value.set(ep.id, ep)
+    expect(() => helper.buildTreeFromEndpoints()).toThrow('参数/表单请求体转换')
+  })
+
+  it('rejects header edits when HeaderManager.headers is present and not an array', () => {
+    const sampler: any = {
+      id: 's-hdr',
+      testclass: 'HTTPSamplerProxy',
+      testname: 'HdrReq',
+      properties: {},
+      children: [{
+        id: 'hm-1',
+        testclass: 'HeaderManager',
+        properties: { 'HeaderManager.headers': { 'Header.name': 'X-Test' } },
+      }],
+    }
+    const tree = {
+      id: 'root',
+      testclass: 'TestPlan',
+      properties: {},
+      children: [{ id: 'tg-1', testclass: 'ThreadGroup', properties: {}, children: [sampler] }],
+    }
+    const { helper, endpoints } = makeTreeHelper(tree)
+    const ep = helper.parseEndpoint(sampler)
+    ep.headers = [{ name: 'Authorization', value: 'Bearer token' }]
+    endpoints.value.set(ep.id, ep)
+    expect(() => helper.buildTreeFromEndpoints()).toThrow('请求头集合格式不支持')
+  })
 })
 
 describe('useEndpointList reorderEndpoint bounds check', () => {

@@ -23,7 +23,7 @@
         <div class="head-actions button-row">
           <el-button v-if="report.raw_data_path" @click="downloadJTL">{{ t('report.downloadJtl') }}</el-button>
           <el-button v-if="report.html_report_path" @click="openHtmlReport">{{ t('report.viewHtml') }}</el-button>
-          <el-button v-if="report.ai_analysis" @click="downloadAnalysis">{{ L('下载 AI 分析', 'Download AI analysis') }}</el-button>
+          <el-button v-if="report.ai_analysis" :loading="downloadingAnalysis" @click="downloadAnalysis">{{ L('下载 AI 分析', 'Download AI analysis') }}</el-button>
         </div>
       </header>
 
@@ -499,12 +499,18 @@ function openHtmlReport() {
   window.open(`/reports/${encodeURIComponent(id)}/html/index.html`, '_blank', 'noopener,noreferrer')
 }
 
+const downloadingAnalysis = ref(false)
+let downloadAnalysisSeq = 0
+
 async function downloadAnalysis() {
+  if (downloadingAnalysis.value) return
   const executionId = report.value?.execution_id
   if (!executionId) return
+  const seq = ++downloadAnalysisSeq
+  downloadingAnalysis.value = true
   try {
     const res = await api.downloadAnalysisReport(executionId)
-    if (disposed) return
+    if (disposed || seq !== downloadAnalysisSeq || String(route.params.id) !== String(executionId)) return
     const url = URL.createObjectURL(new Blob([res.data], { type: 'text/markdown' }))
     try {
       const a = document.createElement('a')
@@ -515,7 +521,11 @@ async function downloadAnalysis() {
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
   } catch {
-    if (!disposed) ElMessage.error(L('AI 分析的 Markdown 文件不存在', 'The AI analysis Markdown file is not available'))
+    if (!disposed && seq === downloadAnalysisSeq && String(route.params.id) === String(executionId)) {
+      ElMessage.error(L('AI 分析的 Markdown 文件不存在', 'The AI analysis Markdown file is not available'))
+    }
+  } finally {
+    if (!disposed && seq === downloadAnalysisSeq) downloadingAnalysis.value = false
   }
 }
 
@@ -530,6 +540,8 @@ watch(() => route.params.id, (nextId, prevId) => {
   clearTimeout(pollTimer)
   reanalyzeSeq++
   reanalyzing.value = false
+  downloadAnalysisSeq++
+  downloadingAnalysis.value = false
   report.value = null
   liveRun.value = false
   loadReport()
@@ -540,6 +552,7 @@ onUnmounted(() => {
   disposed = true
   loadSeq++
   reanalyzeSeq++
+  downloadAnalysisSeq++
   clearTimeout(pollTimer)
 })
 </script>
