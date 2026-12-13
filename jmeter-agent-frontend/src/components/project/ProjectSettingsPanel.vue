@@ -436,36 +436,53 @@ function hasPendingEnvSave(id: string): boolean {
   return false
 }
 
-async function loadEnvironments() {
+let activeEnvLoad: Promise<void> | null = null
+
+async function loadEnvironments(): Promise<void> {
   const id = projectId.value
   const seq = ++envSeq
-  try {
-    await waitPendingEnvSaves(id)
-    if (disposed || seq !== envSeq || id !== projectId.value) return
-    const saveGen = envSaveGen.get(id) || 0
-    const res = await api.getProjectEnvironments(id)
-    if (disposed || seq !== envSeq || id !== projectId.value) return
-    if (hasPendingEnvSave(id) || (envSaveGen.get(id) || 0) !== saveGen) {
-      await loadEnvironments()
-      return
+  let run!: Promise<void>
+  run = (async () => {
+    try {
+      await waitPendingEnvSaves(id)
+      if (disposed || id !== projectId.value) return
+      if (seq !== envSeq) {
+        if (activeEnvLoad && activeEnvLoad !== run) await activeEnvLoad
+        return
+      }
+      const saveGen = envSaveGen.get(id) || 0
+      const res = await api.getProjectEnvironments(id)
+      if (disposed || id !== projectId.value) return
+      if (seq !== envSeq) {
+        if (activeEnvLoad && activeEnvLoad !== run) await activeEnvLoad
+        return
+      }
+      if (hasPendingEnvSave(id) || (envSaveGen.get(id) || 0) !== saveGen) {
+        await loadEnvironments()
+        return
+      }
+      if (Array.isArray(res.data?.environments)) {
+        environments.value = res.data.environments.map((e: any) => ({
+          ...e,
+          variables: e.variables || {},
+          headers: e.headers || {},
+          kind: e.kind || 'testing',
+          secret_keys: e.secret_keys || [],
+          max_threads: e.max_threads ?? null,
+          prometheus_url: e.prometheus_url ?? null,
+          varRows: toRows(e.variables, e.secret_keys || []),
+          headerRows: toRows(e.headers, e.secret_keys || []),
+        }))
+      }
+      activeEnvId.value = res.data?.active_id || null
+    } catch {
+      if (!disposed && seq === envSeq && id === projectId.value) environments.value = []
+    } finally {
+      if (activeEnvLoad === run) activeEnvLoad = null
     }
-    if (Array.isArray(res.data?.environments)) {
-      environments.value = res.data.environments.map((e: any) => ({
-        ...e,
-        variables: e.variables || {},
-        headers: e.headers || {},
-        kind: e.kind || 'testing',
-        secret_keys: e.secret_keys || [],
-        max_threads: e.max_threads ?? null,
-        prometheus_url: e.prometheus_url ?? null,
-        varRows: toRows(e.variables, e.secret_keys || []),
-        headerRows: toRows(e.headers, e.secret_keys || []),
-      }))
-    }
-    activeEnvId.value = res.data?.active_id || null
-  } catch {
-    if (!disposed && seq === envSeq && id === projectId.value) environments.value = []
-  }
+  })()
+  activeEnvLoad = run
+  await run
 }
 
 // Actions
@@ -705,6 +722,7 @@ async function deleteEnv(env: EnvData) {
     if (disposed || id !== projectId.value) return
     await api.deleteEnvironment(id, env.id)
     if (disposed || id !== projectId.value) return
+    environments.value = environments.value.filter(item => item.id !== env.id)
     ElMessage.success(t('projectSettings.message.envDeleted'))
     await loadEnvironments()
   } catch (e: any) {

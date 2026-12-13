@@ -483,6 +483,17 @@ async function switchView(mode: string | number | boolean) {
       const tree = treeEditorRef.value
       if (tree && tree.isDirty() && !await tree.handleSave()) return
       if (disposed || planId.value !== targetPlanId) return
+      if (saving.value) {
+        await new Promise<void>((resolve) => {
+          const stop = watch([saving, planId], ([isSaving, curPlan]) => {
+            if (!isSaving || curPlan !== targetPlanId || disposed) {
+              stop()
+              resolve()
+            }
+          }, { immediate: true })
+        })
+        if (disposed || planId.value !== targetPlanId) return
+      }
       const loaded = await loadPlan({ preserveRun: true })
       if (loaded && !disposed && planId.value === targetPlanId) viewMode.value = 'form'
     }
@@ -792,7 +803,7 @@ async function handleViewSource() {
     jmxSource.value = res.data?.content || ''
     sourceDialogVisible.value = true
   } catch (e: any) {
-    if (!disposed && seq === sourceSeq && planId.value !== targetPlanId) {
+    if (!disposed && seq === sourceSeq && planId.value === targetPlanId) {
       ElMessage.error(t('editor.message.loadJmxFailed', { msg: e.response?.data?.detail || e.message }))
     }
   }
