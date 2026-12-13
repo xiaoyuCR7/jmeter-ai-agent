@@ -180,7 +180,7 @@ def reports(monkeypatch):
     monkeypatch.setattr(settings, 'AUTO_ANALYSIS_ENABLED', True)
     written = []
 
-    async def start_reanalysis(execution_id, ai_model=None, lang=None):
+    async def start_reanalysis(execution_id, ai_model=None, lang=None, **_kwargs):
         written.append(execution_id)
     monkeypatch.setattr(post_run, 'start_reanalysis', start_reanalysis)
     return written
