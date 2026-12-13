@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import socket
+import zlib
 from typing import Optional
 from urllib.parse import quote, urlsplit
 
@@ -61,13 +62,61 @@ def _validated_api_base(raw_base: str) -> str:
 
 
 async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) -> object:
-    async with client.stream('GET', url, headers=headers) as response:
+    req_headers = {**headers, 'Accept-Encoding': 'identity'}
+    async with client.stream('GET', url, headers=req_headers) as response:
         response.raise_for_status()
-        buf = bytearray()
-        async for chunk in response.aiter_bytes():
-            buf.extend(chunk)
-            if len(buf) > _MAX_RESPONSE_BYTES:
+        if response.is_stream_consumed:
+            data = response.content
+            if len(data) > _MAX_RESPONSE_BYTES:
                 raise ValueError('Model list response exceeded maximum allowed size')
+            return json.loads(data)
+        encoding = (response.headers.get('content-encoding') or '').strip().lower()
+        buf = bytearray()
+        if encoding in ('', 'identity'):
+            async for chunk in response.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > _MAX_RESPONSE_BYTES:
+                    raise ValueError('Model list response exceeded maximum allowed size')
+            return json.loads(bytes(buf))
+        if encoding not in ('gzip', 'x-gzip', 'deflate'):
+            raise ValueError(f'Unsupported Content-Encoding: {encoding}')
+        is_deflate = encoding == 'deflate'
+        wbits = 16 + zlib.MAX_WBITS if encoding in ('gzip', 'x-gzip') else zlib.MAX_WBITS
+        decomp = zlib.decompressobj(wbits)
+        raw_total = 0
+        raw_fallback_buf = bytearray() if is_deflate else None
+        format_locked = not is_deflate
+        async for chunk in response.aiter_raw():
+            if not chunk:
+                continue
+            raw_total += len(chunk)
+            if raw_total > _MAX_RESPONSE_BYTES:
+                raise ValueError('Model list response exceeded maximum allowed size')
+            if not format_locked and raw_fallback_buf is not None:
+                raw_fallback_buf.extend(chunk)
+            allowance = _MAX_RESPONSE_BYTES - len(buf) + 1
+            try:
+                decoded = decomp.decompress(chunk, allowance)
+            except zlib.error:
+                if format_locked or raw_fallback_buf is None:
+                    raise
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                buf.clear()
+                format_locked = True
+                decoded = decomp.decompress(bytes(raw_fallback_buf), _MAX_RESPONSE_BYTES + 1)
+                raw_fallback_buf.clear()
+            else:
+                if not format_locked and (decoded or len(raw_fallback_buf or b'') >= 2):
+                    format_locked = True
+                    if raw_fallback_buf is not None:
+                        raw_fallback_buf.clear()
+            buf.extend(decoded)
+            if len(buf) > _MAX_RESPONSE_BYTES or decomp.unconsumed_tail:
+                raise ValueError('Model list response exceeded maximum allowed size')
+        tail = decomp.flush(_MAX_RESPONSE_BYTES - len(buf) + 1)
+        buf.extend(tail)
+        if len(buf) > _MAX_RESPONSE_BYTES:
+            raise ValueError('Model list response exceeded maximum allowed size')
         return json.loads(bytes(buf))
 
 
