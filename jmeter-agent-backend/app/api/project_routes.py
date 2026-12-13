@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+async def _persist_project_or_404(project: ProjectInfo):
+    try:
+        await _persist_project(project)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Project not found") from error
+
+
 # ===== Project CRUD =====
 @router.post("/projects", response_model=ProjectInfo)
 async def create_project(request: CreateProjectRequest):
@@ -131,7 +138,7 @@ async def update_project(project_id: str, request: UpdateProjectRequest):
             merged_envs.append(env_copy)
         project.environments = request.environments.model_copy(update={"environments": merged_envs})
     project.updated_at = datetime.now()
-    await _persist_project(project)
+    await _persist_project_or_404(project)
     return project
 
 
@@ -187,7 +194,7 @@ async def delete_project(project_id: str):
         except ValueError:
             inside_proj = False
         if inside_proj:
-            shutil.rmtree(real_proj, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, real_proj, ignore_errors=True)
             if os.path.lexists(project_dir):
                 retained.append(project_dir)
         else:
@@ -244,7 +251,7 @@ async def _forget_project(project_id: str, executions: list):
         except ValueError:  # Another drive on Windows: certainly not ours.
             inside = False
         if inside:
-            shutil.rmtree(report_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, report_dir, ignore_errors=True)
     from app.services.ai.memory import experience, fact_ledger, hypothesis_ledger
     execution_ids = [execution.id for execution in executions]
     async def _forget_watch_goals():
@@ -320,7 +327,7 @@ async def create_environment(project_id: str, request: CreateEnvironmentRequest)
     if not project.environments.active_id:
         project.environments.active_id = env_id
     project.updated_at = datetime.now()
-    await _persist_project(project)
+    await _persist_project_or_404(project)
     return new_env
 
 
@@ -369,7 +376,7 @@ async def update_environment(project_id: str, env_id: str, request: UpdateEnviro
         env.prometheus_url = request.prometheus_url or None
     env.secret_keys = _secret_keys(env)
     project.updated_at = datetime.now()
-    await _persist_project(project)
+    await _persist_project_or_404(project)
     return env
 
 
@@ -396,7 +403,7 @@ async def delete_environment(project_id: str, env_id: str):
     if project.environments.active_id == env_id:
         project.environments.active_id = project.environments.environments[0].id if project.environments.environments else None
     project.updated_at = datetime.now()
-    await _persist_project(project)
+    await _persist_project_or_404(project)
     return {"success": True}
 
 
@@ -415,5 +422,5 @@ async def set_active_environment(project_id: str, env_id: str):
 
     project.environments.active_id = env_id
     project.updated_at = datetime.now()
-    await _persist_project(project)
+    await _persist_project_or_404(project)
     return {"success": True, "active_id": env_id}

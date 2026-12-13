@@ -26,8 +26,12 @@ RESULT_COLLECTOR_GUICLASS = {
 def parse_jmx(source: str, *, allow_file_path: bool = True) -> Dict[str, Any]:
     """将 JMX XML 字符串或文件路径解析为 JSON 树"""
     if allow_file_path and os.path.isfile(source):
-        with open(source, "r", encoding="utf-8") as f:
-            xml_content = f.read()
+        with open(source, "rb") as f:
+            raw_bytes = f.read()
+        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            xml_content = raw_bytes.decode("utf-16")
+        else:
+            xml_content = raw_bytes.decode("utf-8-sig")
     else:
         xml_content = source
 

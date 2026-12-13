@@ -50,7 +50,7 @@ async def _read_bounded_upload(file: UploadFile):
             # can be distinguished from an oversized one without an unbounded read.
             chunk = await file.read(min(UPLOAD_CHUNK_BYTES, limit - total + 1))
             if not chunk:
-                spool.seek(0)
+                await asyncio.to_thread(spool.seek, 0)
                 return spool
             total += len(chunk)
             if total > limit:
@@ -58,7 +58,7 @@ async def _read_bounded_upload(file: UploadFile):
                     status_code=413,
                     detail=f"CSV file exceeds the configured upload limit of {limit} bytes",
                 )
-            spool.write(chunk)
+            await asyncio.to_thread(spool.write, chunk)
     except BaseException:
         spool.close()
         raise
@@ -181,19 +181,14 @@ async def upload_csv(
     }
 
 
-@router.get("/data/files")
-async def list_data_files(
-    project_id: Optional[str] = Query(None, description="Filter by project"),
-):
-    """List all uploaded CSV test data files."""
+MAX_PREVIEW_BYTES = 512 * 1024
+
+
+def _scan_data_files(project_id: Optional[str]) -> list[dict]:
     files = []
     base_dir = TEST_DATA_DIR
 
     if project_id:
-        try:
-            project_id = validate_id(project_id)
-        except ValueError as error:
-            raise HTTPException(status_code=403, detail=str(error)) from error
         search_dirs = [_data_path(os.path.join(base_dir, project_id))]
     else:
         search_dirs = []
@@ -242,7 +237,33 @@ async def list_data_files(
                     "modified": stat.st_mtime,
                 })
 
-    return {"files": sorted(files, key=lambda f: f["modified"], reverse=True)}
+    return sorted(files, key=lambda f: f["modified"], reverse=True)
+
+
+def _read_csv_preview(filepath: str, rows: int, max_bytes: int = MAX_PREVIEW_BYTES) -> tuple[str, list[str]]:
+    with open(filepath, "rb") as f:
+        raw = f.read(max_bytes)
+    text = raw.decode("utf-8", errors="ignore")
+    lines = text.splitlines()
+    if not lines:
+        return "", []
+    header = lines[0].strip()
+    preview_lines = [line.strip() for line in lines[1 : 1 + rows] if line.strip()]
+    return header, preview_lines
+
+
+@router.get("/data/files")
+async def list_data_files(
+    project_id: Optional[str] = Query(None, description="Filter by project"),
+):
+    """List all uploaded CSV test data files."""
+    if project_id:
+        try:
+            project_id = validate_id(project_id)
+        except ValueError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+    files = await asyncio.to_thread(_scan_data_files, project_id)
+    return {"files": files}
 
 
 @router.get("/data/preview")
@@ -258,10 +279,7 @@ async def preview_csv(
         raise HTTPException(status_code=400, detail="Only CSV files can be previewed via this endpoint")
 
     try:
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            header = f.readline().strip()
-            preview_lines = [f.readline().strip() for _ in range(rows)]
-            preview_lines = [line for line in preview_lines if line]
+        header, preview_lines = await asyncio.to_thread(_read_csv_preview, filepath, rows)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail="File not found") from error
 
