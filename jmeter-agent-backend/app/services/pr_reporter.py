@@ -47,7 +47,8 @@ async def build_pr_comment(
     """Build an idempotent, FactValidator-verified Markdown PR comment for one finished execution."""
     validate_id(execution_id)
     custom_get = getattr(store, '__dict__', {}).get('get_execution')
-    if custom_get is not None:
+    class_get = getattr(type(store), 'get_execution', None)
+    if custom_get is not None and getattr(custom_get, '__func__', None) is not class_get:
         execution = custom_get(execution_id)
         if execution is None or not getattr(execution, 'detail_loaded', True):
             execution = await store.get_execution_full(execution_id) or execution
