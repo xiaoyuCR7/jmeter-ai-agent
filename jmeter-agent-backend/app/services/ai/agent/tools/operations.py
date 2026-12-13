@@ -156,7 +156,7 @@ async def list_capacity_searches(
                 sid = fname[:-5]
                 try:
                     s = experiments.load_search(sid)
-                except ValueError:
+                except (ValueError, OSError):
                     continue
                 if s is not None:
                     searches.append(s)

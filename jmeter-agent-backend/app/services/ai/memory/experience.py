@@ -405,7 +405,14 @@ def _score_lesson(
         base = 1.0  # Project-wide lesson
     else:
         base = 0.2  # Matched only via FTS5 query across another label
-    cited = max(0, int(doc.metadata.get('cited_count', 0) or 0))
+    raw_cited = doc.metadata.get('cited_count', 0)
+    if isinstance(raw_cited, bool) or raw_cited is None:
+        cited = 0
+    else:
+        try:
+            cited = max(0, int(raw_cited))
+        except (TypeError, ValueError):
+            cited = 0
     cite_boost = math.log1p(cited) * 0.35
     decay = 0.5 ** (_age_days(doc, now=now) / HALF_LIFE_DAYS)
     review_factor = 0.35 if needs_review(doc, now=now) else 1.0

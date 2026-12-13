@@ -90,7 +90,10 @@ async def recall_project_memory(
         return {"error": "Either execution_id or project_id is required"}
 
     if clean_exec_id:
-        execution = await store.get_execution_full(clean_exec_id)
+        try:
+            execution = await store.get_execution_full(clean_exec_id)
+        except Exception:
+            execution = store.get_execution(clean_exec_id)
         if execution is None:
             return {"error": f"Execution not found: {clean_exec_id}"}
         recalled = await analysis_context.recall(execution, query=clean_query)
