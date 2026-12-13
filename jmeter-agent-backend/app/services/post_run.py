@@ -322,6 +322,11 @@ async def record_hypotheses(execution: TestExecutionInfo, fact):
 
 
 _defer_analysis_event: contextvars.ContextVar[bool] = contextvars.ContextVar('_defer_analysis_event', default=False)
+_reanalysis_owner: contextvars.ContextVar[tuple | None] = contextvars.ContextVar('_reanalysis_owner', default=None)
+
+
+class _ReanalysisSuperseded(Exception):
+    pass
 
 
 async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None) -> bool:
@@ -357,6 +362,16 @@ async def _analyse(execution: TestExecutionInfo, ai_model, lang: str) -> ReportA
     # Runs that finish together queue here instead of all calling the model at once.
     from app.services.ai.agent.base import agent_slot
     async with agent_slot(wait_seconds=None, background=True):
+        owner = _reanalysis_owner.get()
+        if owner is not None and owner[0] == execution.id:
+            live = store.peek_execution(execution.id) if hasattr(store, 'peek_execution') else store.get_execution(execution.id)
+            if (
+                live is None
+                or live.project_id != owner[1]
+                or live.test_plan_id != owner[2]
+                or live.start_time != owner[3]
+            ):
+                raise _ReanalysisSuperseded()
         return await _analyse_now(execution, ai_model, lang)
 
 
@@ -420,11 +435,16 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
     should_emit = False
     produced = None
     try:
+        owner_token = _reanalysis_owner.set((execution.id, execution.project_id, execution.test_plan_id, execution.start_time))
         token = _defer_analysis_event.set(True)
         try:
             produced = await _write_analysis(execution, ai_model, lang)
+        except _ReanalysisSuperseded:
+            logger.info("Reanalysis aborted before model call because execution %s was deleted or replaced", execution.id)
+            return
         finally:
             _defer_analysis_event.reset(token)
+            _reanalysis_owner.reset(owner_token)
         if produced is False:
             execution.report_status = 'skipped'
             execution.report_error = tr('未配置可用 AI 模型凭据，已跳过分析', 'No usable AI model credentials configured; analysis skipped')

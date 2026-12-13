@@ -119,10 +119,27 @@ async def save_experience(execution_id: str, request: ExperienceRequest):
     unknown = set(request.labels) - _labels(execution)
     if unknown:
         raise HTTPException(status_code=400, detail=f"This run has no request named {sorted(unknown)[0]}")
+    expected_identity = (execution.project_id, execution.test_plan_id, execution.start_time)
+    cache = getattr(store, 'executions', None)
+    del_gen = cache.deletion_generation(execution_id) if hasattr(cache, 'deletion_generation') else None
+
+    def _still_owned() -> bool:
+        if del_gen is not None and cache.deletion_generation(execution_id) != del_gen:
+            return False
+        live = _peek_cached_execution(execution_id)
+        return (
+            live is not None
+            and live.project_id == expected_identity[0]
+            and live.test_plan_id == expected_identity[1]
+            and live.start_time == expected_identity[2]
+        )
+
     try:
         doc = await asyncio.to_thread(
             experience.save, execution.project_id, request.kind, request.title, request.content, request.labels,
-            execution_id, execution.test_plan_id)
+            execution_id, execution.test_plan_id, verify_owner=_still_owned)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Execution not found") from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return experience.view(doc)

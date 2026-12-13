@@ -15,7 +15,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Callable, Optional
 
 from app.core.config import settings
 from app.services.ai.memory.storage import memory_db_path, MIGRATED_SUFFIX
@@ -346,6 +346,7 @@ def _legacy_lessons() -> list[Lesson]:
 
 
 lesson_store = LessonStore()
+_project_lifecycle_lock = threading.RLock()
 
 
 def _normalized(title: str) -> str:
@@ -423,7 +424,7 @@ def view(doc: Lesson) -> dict:
 
 
 def save(project_id: str, kind: str, title: str, content: str, labels: list[str],
-         source_execution_id: Optional[str] = None, source_plan_id: Optional[str] = None) -> Lesson:
+         source_execution_id: Optional[str] = None, source_plan_id: Optional[str] = None, *, verify_owner: Optional[Callable[[], bool]] = None) -> Lesson:
     """Save a lesson. The same title of the same kind in a project updates it instead of adding a copy."""
     if kind not in KINDS:
         raise ValueError(f'Unknown kind: {kind}')
@@ -432,25 +433,28 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
         raise ValueError('A lesson needs a title')
     doc_id = hashlib.sha256(json.dumps([project_id, kind, _normalized(title)], ensure_ascii=False).encode()).hexdigest()
     labels = sorted({label.strip() for label in labels if label and label.strip()})
-    now = datetime.now().isoformat()
-    existing = lesson_store.get(doc_id)
-    if existing:
-        metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
-        metadata.pop('retired_reason', None)
-        return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
-    doc = Lesson(id=doc_id, doc_type=kind, module=project_id, title=title, content=content,
-                 keywords=labels, source_execution_id=source_execution_id, source_plan_id=source_plan_id,
-                 metadata={'status': 'active', 'cited_count': 0, 'created_by': 'user', 'reviewed_at': now})
-    try:
-        lesson_store.add(doc)
-    except sqlite3.IntegrityError:
+    with _project_lifecycle_lock:
+        if verify_owner is not None and not verify_owner():
+            raise LookupError("Execution or project no longer exists")
+        now = datetime.now().isoformat()
         existing = lesson_store.get(doc_id)
-        if existing is None:
-            raise
-        metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
-        metadata.pop('retired_reason', None)
-        return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
-    return lesson_store.get(doc_id)
+        if existing:
+            metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
+            metadata.pop('retired_reason', None)
+            return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+        doc = Lesson(id=doc_id, doc_type=kind, module=project_id, title=title, content=content,
+                     keywords=labels, source_execution_id=source_execution_id, source_plan_id=source_plan_id,
+                     metadata={'status': 'active', 'cited_count': 0, 'created_by': 'user', 'reviewed_at': now})
+        try:
+            lesson_store.add(doc)
+        except sqlite3.IntegrityError:
+            existing = lesson_store.get(doc_id)
+            if existing is None:
+                raise
+            metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
+            metadata.pop('retired_reason', None)
+            return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+        return lesson_store.get(doc_id)
 
 
 def project_ids() -> list[str]:
@@ -551,7 +555,8 @@ def set_status(doc_id: str, status: str, reason: str = '') -> Optional[Lesson]:
 
 def forget_project(project_id: str) -> int:
     """Lessons of a deleted project, retired ones included."""
-    return lesson_store.delete_project(project_id, doc_types=set(KINDS))
+    with _project_lifecycle_lock:
+        return lesson_store.delete_project(project_id, doc_types=set(KINDS))
 
 
 def format_for_prompt(docs: list[Lesson]) -> str:
