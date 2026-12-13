@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import threading
 import uuid
 import weakref
 from datetime import datetime
@@ -303,6 +304,9 @@ def refine_load(passed: int, stopped: int) -> Optional[int]:
     return (passed + stopped) // 2
 
 
+_search_file_lock = threading.RLock()
+
+
 def _searches_dir() -> str:
     return os.path.join(settings.BASE_DIR, 'capacity_searches')
 
@@ -311,24 +315,27 @@ def _save(search: CapacitySearch) -> None:
     os.makedirs(_searches_dir(), exist_ok=True)
     path = os.path.join(_searches_dir(), f'{search.id}.json')
     tmp = path + '.tmp'
-    try:
-        with open(tmp, 'w', encoding='utf-8') as stream:
-            stream.write(search.model_dump_json(indent=2))
-        os.replace(tmp, path)
-    except Exception:
+    with _search_file_lock:
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with open(tmp, 'w', encoding='utf-8') as stream:
+                stream.write(search.model_dump_json(indent=2))
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def load_search(search_id: str) -> Optional[CapacitySearch]:
     validate_id(search_id)
     path = os.path.join(_searches_dir(), f'{search_id}.json')
     try:
-        with open(path, encoding='utf-8') as stream:
-            search = CapacitySearch.model_validate_json(stream.read())
+        with _search_file_lock:
+            with open(path, encoding='utf-8') as stream:
+                raw = stream.read()
+        search = CapacitySearch.model_validate_json(raw)
     except (OSError, ValueError):
         return None
     if search.status != 'running':
