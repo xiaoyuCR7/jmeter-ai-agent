@@ -218,6 +218,7 @@
               <el-tab-pane :label="t('editor.postActions')" name="postScript">
                 <div class="tab-content">
                   <PostProcessorEditor
+                    :key="selectedEndpoint.id"
                     v-model="selectedEndpoint.postScript"
                     @add-extractor="handleAddExtractor"
                   />
@@ -431,7 +432,7 @@ const cookieProps = computed({
     if (!selectedEndpoint.value) return
     const cookiesList = val['CookieManager.cookies'] || []
     selectedEndpoint.value.cookies = cookiesList.map((c: any) => ({
-      name: c['Cookie.name'] || '',
+      name: c['Cookie.name'] || c._name || '',
       value: c['Cookie.value'] || '',
       domain: c['Cookie.domain'] || '',
       path: c['Cookie.path'] || '/',
@@ -452,6 +453,7 @@ const viewModeOptions = computed(() => [
 let disposed = false
 let planLoadSeq = 0
 let projectLoadSeq = 0
+let projectMetaSeq = 0
 let saveSeq = 0
 let sourceSeq = 0
 const copyingEnv = ref(false)
@@ -460,6 +462,7 @@ onUnmounted(() => {
   disposed = true
   planLoadSeq += 1
   projectLoadSeq += 1
+  projectMetaSeq += 1
   saveSeq += 1
   sourceSeq += 1
 })
@@ -486,7 +489,9 @@ async function switchView(mode: string | number | boolean) {
       ElMessage.error(e?.message || t('editor.message.saveFailed', { msg: '' }))
     }
   } finally {
-    switchingView.value = false
+    if (!disposed) {
+      switchingView.value = false
+    }
   }
 }
 
@@ -573,9 +578,10 @@ async function loadEnvironments() {
 async function loadProject() {
   const targetProjectId = projectId.value
   if (!targetProjectId) return
+  const seq = ++projectMetaSeq
   try {
     const res = await api.getProject(targetProjectId)
-    if (disposed || projectId.value !== targetProjectId) return
+    if (disposed || seq !== projectMetaSeq || projectId.value !== targetProjectId) return
     projectName.value = res.data?.name || ''
   } catch { /* ignore */ }
 }
@@ -648,7 +654,9 @@ async function handleCopyEnv(env: any) {
       ElMessage.error(e.response?.data?.detail || t('project.message.copyFailed'))
     }
   } finally {
-    copyingEnv.value = false
+    if (!disposed) {
+      copyingEnv.value = false
+    }
   }
 }
 
@@ -661,15 +669,22 @@ function handleAddExtractor(extractor: any) {
 async function handleFunctionInsert(funcString: string) {
   try {
     await navigator.clipboard.writeText(funcString)
-    ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    if (!disposed) {
+      ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    }
   } catch {
     const input = document.createElement('input')
     input.value = funcString
     document.body.appendChild(input)
-    input.select()
-    document.execCommand('copy')
-    document.body.removeChild(input)
-    ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    try {
+      input.select()
+      document.execCommand('copy')
+    } finally {
+      input.remove()
+    }
+    if (!disposed) {
+      ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    }
   }
 }
 
@@ -732,7 +747,9 @@ async function handleRun() {
       ElMessage.error(t('editor.message.runFailed', { msg: e.response?.data?.detail || e.message }))
     }
   } finally {
-    running.value = false
+    if (!disposed) {
+      running.value = false
+    }
   }
 }
 
@@ -754,7 +771,7 @@ async function handleViewSource() {
 
 function goBack() {
   if (projectId.value) {
-    router.push(`/projects/${projectId.value}/plans`)
+    router.push(`/projects/${encodeURIComponent(projectId.value)}/plans`)
   } else {
     router.push('/projects')
   }
@@ -762,7 +779,7 @@ function goBack() {
 
 function goToProjectSettings() {
   if (projectId.value) {
-    router.push(`/projects/${projectId.value}/settings?section=environments`)
+    router.push(`/projects/${encodeURIComponent(projectId.value)}/settings?section=environments`)
   }
 }
 </script>
