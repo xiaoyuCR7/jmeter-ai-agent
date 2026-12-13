@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import stat
 from pathlib import Path
 import re
 from typing import Any, Iterator, Literal
@@ -77,6 +78,8 @@ class _PlanContext:
     distributed_engine_count: int = 0
     has_unknown_thread_group: bool = False
     has_non_http_sampler: bool = False
+    plan_oversized: bool = False
+    plan_size_limit_bytes: int = 0
 
 
 def _try_parse_ipv6(text: str) -> str | None:
@@ -629,14 +632,17 @@ def _inspect_plan_context(
     effective_content: bytes | None = None
     if resolved_path and os.path.isfile(resolved_path):
         try:
-            _plan_p = Path(resolved_path)
             _max_plan_bytes = 20 * 1024 * 1024
-            if _plan_p.stat().st_size > _max_plan_bytes:
+            with open(resolved_path, "rb") as _fh:
+                _data = _fh.read(_max_plan_bytes + 1)
+            if len(_data) > _max_plan_bytes:
                 raw_content = None
+                ctx.plan_oversized = True
+                ctx.plan_size_limit_bytes = _max_plan_bytes
                 ctx.has_unresolved_host = True
                 ctx.has_unresolved_threads = True
             else:
-                raw_content = _plan_p.read_bytes()
+                raw_content = _data
         except OSError:
             raw_content = None
 
@@ -1000,6 +1006,18 @@ class PolicyEvaluator:
                     matched_rule="denied_host",
                 )
 
+        # 1b. Oversized plans cannot be safely inspected for denied_hosts;
+        # hard-deny before ticket creation or consumption.
+        if ctx.plan_oversized:
+            return PolicyDecision(
+                action="deny",
+                reason=(
+                    f"Test plan exceeds maximum inspectable size limit "
+                    f"({ctx.plan_size_limit_bytes} bytes)"
+                ),
+                matched_rule="plan_exceeds_size_limit",
+            )
+
         # 2. Fail-closed when no valid policy is loaded
         if self.config is None:
             return PolicyDecision(
@@ -1151,32 +1169,39 @@ def load_policy(path: str | None) -> PolicyEvaluator:
     if not path or not path.strip():
         return PolicyEvaluator(None, load_error="POLICY_FILE is not configured")
     policy_path = Path(path)
-    try:
-        st = policy_path.stat()
-    except OSError:
-        return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
-    if not policy_path.is_file():
-        return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
     max_policy_bytes = 1 * 1024 * 1024
-    if st.st_size > max_policy_bytes:
+    try:
+        with policy_path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
+            if st.st_size > max_policy_bytes:
+                return PolicyEvaluator(
+                    None,
+                    load_error=f"Policy file exceeds size limit ({st.st_size} > {max_policy_bytes} bytes)",
+                )
+            cache_key = str(policy_path.resolve())
+            cached = _POLICY_CACHE.get(cache_key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
+            raw_bytes = fh.read(max_policy_bytes + 1)
+    except OSError as exc:
+        if isinstance(exc, (FileNotFoundError, IsADirectoryError)):
+            return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
+        logger.warning("Failed to read policy file %s: %s", policy_path, exc)
+        return PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
+    if len(raw_bytes) > max_policy_bytes:
         return PolicyEvaluator(
             None,
-            load_error=f"Policy file exceeds size limit ({st.st_size} > {max_policy_bytes} bytes)",
+            load_error=f"Policy file exceeds size limit (>{max_policy_bytes} bytes)",
         )
-    cache_key = str(policy_path.resolve())
-    cached = _POLICY_CACHE.get(cache_key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
     try:
-        loaded = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+        loaded = yaml.safe_load(raw_bytes.decode("utf-8"))
         raw = {} if loaded is None else loaded
         if not isinstance(raw, dict):
             evaluator = PolicyEvaluator(None, load_error="Policy file must contain a YAML mapping")
         else:
             evaluator = PolicyEvaluator(PolicyConfig.model_validate(raw))
-    except OSError as exc:
-        logger.warning("Failed to read policy file %s: %s", policy_path, exc)
-        return PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
     except (UnicodeError, yaml.YAMLError, ValidationError) as exc:
         logger.warning("Failed to load policy file %s: %s", policy_path, exc)
         evaluator = PolicyEvaluator(None, load_error=f"Invalid policy file: {exc}")
