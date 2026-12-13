@@ -125,3 +125,41 @@ async def test_get_bounded_json_accepts_raw_deflate_and_rejects_bomb():
     async with httpx.AsyncClient(transport=httpx.MockTransport(bomb_handler)) as client:
         with pytest.raises(ValueError, match='exceeded maximum allowed size'):
             await model_limits._get_bounded_json(client, 'https://api.example.com/v1/models', {})
+
+
+@pytest.mark.asyncio
+async def test_get_bounded_json_parses_prebuffered_gzip_without_double_decompress():
+    import gzip
+    payload = b'{"data":[{"id":"custom-model","context_length":128000}]}'
+    gz = gzip.compress(payload)
+
+    class _PrebufferedClient:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def stream(self, method, url, headers=None):
+            resp = self._resp
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return resp
+                async def __aexit__(self_inner, exc_type, exc, tb):
+                    return False
+            return _Ctx()
+
+    resp = httpx.Response(
+        200,
+        headers={"Content-Encoding": "gzip"},
+        content=gz,
+        request=httpx.Request("GET", "https://example.com/v1/models"),
+    )
+    assert resp.is_stream_consumed
+    data = await model_limits._get_bounded_json(_PrebufferedClient(resp), "https://example.com/v1/models", {})
+    assert data == {"data": [{"id": "custom-model", "context_length": 128000}]}
+
+    oversized = httpx.Response(
+        200,
+        content=b"x" * (model_limits._MAX_RESPONSE_BYTES + 1),
+        request=httpx.Request("GET", "https://example.com/v1/models"),
+    )
+    with pytest.raises(ValueError, match="exceeded maximum allowed size"):
+        await model_limits._get_bounded_json(_PrebufferedClient(oversized), "https://example.com/v1/models", {})

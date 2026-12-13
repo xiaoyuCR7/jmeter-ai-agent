@@ -65,6 +65,11 @@ async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) 
     req_headers = {**headers, 'Accept-Encoding': 'identity'}
     async with client.stream('GET', url, headers=req_headers) as response:
         response.raise_for_status()
+        if response.is_stream_consumed:
+            data = response.content
+            if len(data) > _MAX_RESPONSE_BYTES:
+                raise ValueError('Model list response exceeded maximum allowed size')
+            return json.loads(data)
         encoding = (response.headers.get('content-encoding') or '').strip().lower()
         buf = bytearray()
         if encoding in ('', 'identity'):
@@ -81,15 +86,7 @@ async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) 
         raw_total = 0
         raw_fallback_buf = bytearray() if is_deflate else None
         format_locked = not is_deflate
-        if response.is_stream_consumed:
-            raw_chunks = [response.content]
-            async def _iter_raw():
-                for c in raw_chunks:
-                    yield c
-            raw_iter = _iter_raw()
-        else:
-            raw_iter = response.aiter_raw()
-        async for chunk in raw_iter:
+        async for chunk in response.aiter_raw():
             if not chunk:
                 continue
             raw_total += len(chunk)
