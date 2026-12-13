@@ -486,9 +486,14 @@ def _read_user_model_configs_file(*, strict: bool = False) -> tuple[List[Dict[st
         if not isinstance(data, list):
             logger.warning("Ignoring non-list %s", settings.AI_MODELS_CONFIG_FILE)
             return [], False
-        valid = [item for item in data if isinstance(item, dict)]
+        valid = [
+            item for item in data
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str) and item["id"].strip()
+            and isinstance(item.get("model"), str) and item["model"].strip()
+        ]
         if len(valid) != len(data):
-            logger.warning("Rejecting mixed/non-object entries in %s", settings.AI_MODELS_CONFIG_FILE)
+            logger.warning("Rejecting malformed model config entries in %s", settings.AI_MODELS_CONFIG_FILE)
             return [], False
         return valid, True
     except Exception as error:
