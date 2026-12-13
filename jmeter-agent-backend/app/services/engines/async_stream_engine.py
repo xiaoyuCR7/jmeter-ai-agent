@@ -239,10 +239,19 @@ class AsyncStreamEngine:
         if execution_id in self._running:
             raise ValueError("Execution ID is already running")
 
-        workload_path = Path(plan_path).resolve()
-        if not workload_path.is_file():
-            raise FileNotFoundError(f"Workload specification not found: {plan_path}")
-        spec = json.loads(workload_path.read_text(encoding="utf-8"))
+        def _load_workload_spec() -> tuple[Path, Any]:
+            resolved = Path(plan_path).resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(f"Workload specification not found: {plan_path}")
+            max_spec_bytes = 5 * 1024 * 1024
+            size_bytes = resolved.stat().st_size
+            if size_bytes > max_spec_bytes:
+                raise ValueError(
+                    f"Workload specification exceeds size limit ({size_bytes} > {max_spec_bytes} bytes)"
+                )
+            return resolved, json.loads(resolved.read_text(encoding="utf-8"))
+
+        workload_path, spec = await asyncio.to_thread(_load_workload_spec)
         if not isinstance(spec, dict):
             raise ValueError("Workload specification must be a JSON object")
 
@@ -321,7 +330,8 @@ class AsyncStreamEngine:
             max_connections=max_connections,
             max_keepalive_connections=max_connections,
         )
-        transport = _build_pinned_stream_transport(
+        transport = await asyncio.to_thread(
+            _build_pinned_stream_transport,
             target_host,
             pinned_ips,
             limits=limits,

@@ -569,16 +569,16 @@ def test_load_policy_does_not_cache_transient_oserror(tmp_path, monkeypatch):
     policy_file = tmp_path / "transient.yaml"
     policy_file.write_text("auto_approve_tools: ['execute_test']\n", encoding="utf-8")
 
-    orig_read_text = _Path.read_text
+    orig_open = _Path.open
     calls = {"n": 0}
 
-    def _flaky_read_text(self, *args, **kwargs):
+    def _flaky_open(self, *args, **kwargs):
         if self == policy_file and calls["n"] == 0:
             calls["n"] += 1
             raise PermissionError("transient read error")
-        return orig_read_text(self, *args, **kwargs)
+        return orig_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(_Path, "read_text", _flaky_read_text)
+    monkeypatch.setattr(_Path, "open", _flaky_open)
     ev1 = load_policy(str(policy_file))
     assert ev1.config is None
     assert ev1.load_error is not None
