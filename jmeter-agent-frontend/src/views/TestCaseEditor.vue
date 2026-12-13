@@ -458,9 +458,12 @@ let saveSeq = 0
 let sourceSeq = 0
 let runSeq = 0
 const copyingEnv = ref(false)
+let stopSwitchWait: (() => void) | null = null
 
 onUnmounted(() => {
   disposed = true
+  stopSwitchWait?.()
+  stopSwitchWait = null
   planLoadSeq += 1
   projectLoadSeq += 1
   projectMetaSeq += 1
@@ -485,12 +488,22 @@ async function switchView(mode: string | number | boolean) {
       if (disposed || planId.value !== targetPlanId) return
       if (saving.value) {
         await new Promise<void>((resolve) => {
-          const stop = watch([saving, planId], ([isSaving, curPlan]) => {
+          let settled = false
+          let stop: (() => void) | null = null
+          const finish = () => {
+            if (settled) return
+            settled = true
+            if (stopSwitchWait === finish) stopSwitchWait = null
+            stop?.()
+            resolve()
+          }
+          stopSwitchWait = finish
+          stop = watch([saving, planId], ([isSaving, curPlan]) => {
             if (!isSaving || curPlan !== targetPlanId || disposed) {
-              stop()
-              resolve()
+              finish()
             }
           }, { immediate: true })
+          if (settled) stop()
         })
         if (disposed || planId.value !== targetPlanId) return
       }
@@ -574,7 +587,7 @@ async function loadEnvironments() {
   try {
     const res = await api.getProjectEnvironments(targetProjectId)
     if (disposed || seq !== projectLoadSeq || projectId.value !== targetProjectId) return
-    envList.value = res.data?.environments || []
+    envList.value = Array.isArray(res.data?.environments) ? res.data.environments : []
     if (res.data?.active_id) {
       activeEnvId.value = res.data.active_id
       const found = envList.value.find(e => e.id === res.data.active_id)
@@ -612,6 +625,7 @@ function parseTreeToEndpoints(tree: any) {
 
   // Keep each sampler's original parent, including controllers and other groups.
   function walk(node: any, parentId?: string) {
+    if (!node) return
     const tc = node.testclass
     if (!threadGroupNode.value && isThreadGroup(node)) {
       threadGroupNode.value = node
@@ -622,7 +636,7 @@ function parseTreeToEndpoints(tree: any) {
       endpoint._parentId = parentId
       endpoints.value.set(endpoint.id, endpoint)
     }
-    if (node.children) {
+    if (Array.isArray(node.children)) {
       for (const child of node.children) {
         walk(child, node.id)
       }

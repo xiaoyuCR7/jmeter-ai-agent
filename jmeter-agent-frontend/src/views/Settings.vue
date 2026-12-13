@@ -6,7 +6,7 @@
           <template #header>
             <div class="card-header">
               <span>{{ t('settings.aiModelConfig') }}</span>
-              <el-button type="primary" size="small" @click="openAddDialog">
+              <el-button type="primary" size="small" :disabled="!modelConfigsLoaded || loading" @click="openAddDialog">
                 <el-icon><Plus /></el-icon>{{ t('settings.addModel') }}
               </el-button>
             </div>
@@ -276,6 +276,7 @@ const handleResize = () => {
 
 const systemInfo = ref<any>(null)
 const modelConfigs = ref<any[]>([])
+const modelConfigsLoaded = ref(false)
 const loading = ref(false)
 
 const customModelConfigs = computed(() => {
@@ -370,8 +371,8 @@ const keyRequired = computed(() => currentProvider.value.key_required
 
 const onProviderChange = () => {
   const provider = currentProvider.value
-  form.value.model = provider.models[0] || ''
-  form.value.api_base = provider.base_editable && !provider.api_base.includes('<') ? provider.api_base : ''
+  form.value.model = Array.isArray(provider.models) ? (provider.models[0] || '') : ''
+  form.value.api_base = provider.base_editable && typeof provider.api_base === 'string' && !provider.api_base.includes('<') ? provider.api_base : ''
   form.value.api_version = provider.api_version || ''
 }
 
@@ -414,10 +415,17 @@ const fetchData = async () => {
     ])
     if (disposed || seq !== fetchSeq) return
     systemInfo.value = sysRes.data
-    modelConfigs.value = configsRes.data
+    if (Array.isArray(configsRes.data)) {
+      modelConfigs.value = configsRes.data
+      modelConfigsLoaded.value = true
+    } else {
+      modelConfigsLoaded.value = false
+      ElMessage.error(t('settings.message.loadFailed'))
+    }
     if (Array.isArray(providersRes.data) && providersRes.data.length) providers.value = providersRes.data
   } catch (error) {
     if (disposed || seq !== fetchSeq) return
+    modelConfigsLoaded.value = false
     ElMessage.error(t('settings.message.loadFailed'))
   } finally {
     if (!disposed && seq === fetchSeq) loading.value = false
@@ -492,14 +500,18 @@ watch(dialogVisible, (open) => {
 })
 
 const openAddDialog = () => {
+  if (!modelConfigsLoaded.value) {
+    ElMessage.error(t('settings.message.loadFailed'))
+    return
+  }
   dialogSeq += 1
   submitting.value = false
   isEdit.value = false
-  const first = providers.value.find(p => p.key === 'deepseek') || providers.value[0]
+  const first = providers.value.find(p => p.key === 'deepseek') || providers.value[0] || CUSTOM
   form.value = {
     id: '',
     provider: first.key,
-    model: first.models[0] || '',
+    model: Array.isArray(first.models) ? (first.models[0] || '') : '',
     api_key: '',
     api_base: '',
     api_version: '',
@@ -530,6 +542,10 @@ const handleSubmit = async () => {
   if (submitting.value || mutatingConfig.value) return
   const seq = dialogSeq
   const editing = isEdit.value
+  if (!editing && !modelConfigsLoaded.value) {
+    ElMessage.error(t('settings.message.loadFailed'))
+    return
+  }
   const targetId = form.value.id
   submitting.value = true
   let startedMutation = false
