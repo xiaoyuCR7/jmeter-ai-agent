@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
 from app.core.config import settings
+from app.core.ids import validate_id
 from app.models.schemas import (
     TestExecutionInfo, TestReport, TestExecutionStatus, RunQuestion, ReanalyzeRequest,
 )
@@ -297,9 +298,9 @@ LIVE_PUSH_SECONDS = 2.0   # How often the stream looks for something new to send
 LIVE_KEEPALIVE_SECONDS = 15.0
 
 
-def _live_view(execution_id: str):
+async def _live_view(execution_id: str):
     """What the live panel shows for a run right now; None when the run is unknown."""
-    execution = store.executions.get(execution_id)
+    execution = await _get_execution_async(execution_id, allow_headline_fallback=True)
     if execution is None:
         return None
     live = live_stats.get(execution_id)
@@ -319,7 +320,7 @@ def _live_view(execution_id: str):
 @router.get("/executions/{execution_id}/live")
 async def get_execution_live(execution_id: str):
     """A running execution's numbers so far, in 5-second steps; ``available`` is false before and after the run."""
-    view = _live_view(execution_id)
+    view = await _live_view(execution_id)
     if view is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     return view
@@ -333,13 +334,13 @@ async def stream_execution_live(execution_id: str, request: Request):
     view only when it differs from the last one, a comment line now and then so proxies keep the
     connection, and closes after the view in which the run has ended.
     """
-    if _live_view(execution_id) is None:
+    if await _live_view(execution_id) is None:
         raise HTTPException(status_code=404, detail="Execution not found")
 
     async def events():
         sent, quiet = None, 0.0
         while True:
-            view = _live_view(execution_id)
+            view = await _live_view(execution_id)
             if view is None:
                 return  # Deleted while being watched.
             encoded = json.dumps(view, ensure_ascii=False, default=str)
@@ -615,18 +616,29 @@ async def get_execution_log(
 @router.get("/analysis/reports/{execution_id}/download")
 async def download_analysis_report(execution_id: str):
     """下载AI分析报告的Markdown文件"""
-    if execution_id not in store.executions:
+    try:
+        validate_id(execution_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    e = await _get_execution_async(execution_id, allow_headline_fallback=True)
+    if e is None:
         raise HTTPException(status_code=404, detail="Execution not found")
-    e = store.executions[execution_id]
     if not e.report_dir:
         raise HTTPException(status_code=404, detail="Report directory not found")
 
     md_path = os.path.join(e.report_dir, "ai_analysis.md")
-    if not os.path.isfile(md_path):
+    if os.path.islink(md_path) or not os.path.isfile(md_path):
         raise HTTPException(status_code=404, detail="AI analysis markdown not found")
+    reports_root = os.path.realpath(settings.REPORTS_DIR)
+    resolved_md = os.path.realpath(md_path)
+    try:
+        if os.path.commonpath([reports_root, resolved_md]) != reports_root:
+            raise HTTPException(status_code=403, detail="Access denied")
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
 
     return FileResponse(
-        md_path,
+        resolved_md,
         media_type="text/markdown",
         filename=f"ai_analysis_{execution_id}.md"
     )
