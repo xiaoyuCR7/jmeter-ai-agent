@@ -270,6 +270,7 @@ async function extract() {
     }
   }
   if (disposed || gen !== projectGen || id !== props.projectId || extracting.value) return
+  loadSeq++
   const token = ++extractToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === extractToken
   extracting.value = true
@@ -311,6 +312,7 @@ async function save() {
   }
   const id = props.projectId
   const gen = projectGen
+  loadSeq++
   const token = ++saveToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
   saving.value = true
