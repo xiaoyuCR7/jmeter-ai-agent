@@ -217,7 +217,12 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                 ref_summary = None
                 ref_exec_id = comp.get('execution_id')
                 if isinstance(ref_exec_id, str) and ref_exec_id:
-                    ref_exec = store.get_execution(ref_exec_id) or store.executions.get(ref_exec_id)
+                    try:
+                        ref_exec = await store.get_execution_full(ref_exec_id)
+                    except Exception:
+                        ref_exec = None
+                    if ref_exec is None:
+                        ref_exec = store.get_execution(ref_exec_id) or store.executions.get(ref_exec_id)
                     if ref_exec is not None and ref_exec.summary is not None and ref_exec.summary.total_requests:
                         ref_summary = ref_exec.summary
                 if ref_summary is None and subject_key == 'baseline':
