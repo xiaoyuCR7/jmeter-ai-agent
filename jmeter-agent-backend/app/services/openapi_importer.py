@@ -566,6 +566,10 @@ class OpenAPIImporter:
         paths = self._object(spec.get("paths", {}), 'paths')
 
         for path, methods in paths.items():
+            if isinstance(path, str) and path.startswith("x-"):
+                continue
+            if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+                raise ValueError(f"OpenAPI path must start with a single '/': {path!r}")
             methods = self._resolve_refs(methods, spec, budget=ref_budget)
             if not isinstance(methods, dict):
                 continue
