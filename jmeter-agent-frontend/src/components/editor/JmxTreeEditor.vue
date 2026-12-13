@@ -203,6 +203,7 @@ let loadSeq = 0
 let addChildSeq = 0
 let saveSeq = 0
 let runSeq = 0
+let sourceSeq = 0
 let componentsLoaded = false
 
 const treeData = ref<any[]>([])
@@ -311,6 +312,11 @@ function coerceValue(value: any, targetType: string): any {
     return isNaN(n) ? 0 : n
   }
   if (targetType === 'switch') {
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase()
+      if (normalized === 'false' || normalized === '0' || normalized === '') return false
+      if (normalized === 'true' || normalized === '1') return true
+    }
     return Boolean(value)
   }
   return value ?? ''
@@ -520,15 +526,15 @@ async function handleRun() {
 }
 
 async function handleViewSource() {
-  const seq = loadSeq
+  const seq = ++sourceSeq
   const targetPlanId = props.planId
   try {
     const res = await api.getJmxContent(targetPlanId)
-    if (disposed || seq !== loadSeq || props.planId !== targetPlanId) return
+    if (disposed || seq !== sourceSeq || props.planId !== targetPlanId) return
     jmxSource.value = res.data?.content || ''
     sourceDialogVisible.value = true
   } catch (e: any) {
-    if (!disposed && seq === loadSeq && props.planId === targetPlanId) {
+    if (!disposed && seq === sourceSeq && props.planId === targetPlanId) {
       ElMessage.error(t('jmxEditor.loadFailed', { msg: e.response?.data?.detail || e.message }))
     }
   }
@@ -549,6 +555,7 @@ async function loadPlan(targetPlanId: string) {
   addChildSeq += 1
   saveSeq += 1
   runSeq += 1
+  sourceSeq += 1
   saving.value = false
   running.value = pendingRuns.has(targetPlanId)
   addDialogVisible.value = false
@@ -613,6 +620,7 @@ onUnmounted(() => {
   addChildSeq += 1
   saveSeq += 1
   runSeq += 1
+  sourceSeq += 1
 })
 </script>
 
