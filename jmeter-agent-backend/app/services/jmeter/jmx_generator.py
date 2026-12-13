@@ -105,17 +105,21 @@ def normalize_scenario(endpoints: List[APIEndpoint]) -> List[APIEndpoint]:
     each time. A value nothing reads only costs the extractor.
     """
     used = json.dumps([ep.model_dump(exclude={"extractions"}) for ep in endpoints], ensure_ascii=False)
-    names, seen = {}, {}
+    resolved_names: list[str] = []
+    first_name_map: dict[str, str] = {}
+    seen: dict[str, int] = {}
     for endpoint in endpoints:
         label = static_label(f"{endpoint.method.upper()} {endpoint.path.split('?')[0]}")
         seen[label] = seen.get(label, 0) + 1
-        names[endpoint.name] = label if seen[label] == 1 else f"{label} #{seen[label]}"
+        resolved = label if seen[label] == 1 else f"{label} #{seen[label]}"
+        resolved_names.append(resolved)
+        first_name_map.setdefault(endpoint.name, resolved)
     return [endpoint.model_copy(update={
-        "name": names[endpoint.name],
-        "depends_on": [names.get(name, name) for name in endpoint.depends_on or []],
+        "name": resolved,
+        "depends_on": [first_name_map.get(name, name) for name in endpoint.depends_on or []],
         "extractions": [rule for rule in endpoint.extractions or [] if "${" + rule.ref_name + "}" in used
                         or f'"variable_name": "{rule.ref_name}"' in used],
-    }) for endpoint in endpoints]
+    }) for endpoint, resolved in zip(endpoints, resolved_names)]
 
 
 def _parse_scenario(response: str) -> Scenario:
@@ -1074,7 +1078,8 @@ class JMXGenerator:
         ET.SubElement(parent, "hashTree")
     
     def save_jmx(self, content: str, name: Optional[str] = None,
-                 project_id: Optional[str] = None, plan_id: Optional[str] = None) -> str:
+                 project_id: Optional[str] = None, plan_id: Optional[str] = None,
+                 exclusive: bool = False) -> str:
         """保存JMX文件，返回文件路径。
 
         Args:
@@ -1096,9 +1101,32 @@ class JMXGenerator:
 
         project_dir = os.path.join(settings.TEST_PLANS_DIR, project_id)
         filepath = os.path.join(project_dir, filename)
-        if os.path.dirname(os.path.realpath(filepath)) != os.path.realpath(project_dir):
+        project_root = os.path.realpath(project_dir)
+        if exclusive:
+            # Resolve the parent only. A symlink leaf must raise FileExistsError from O_EXCL so the
+            # caller can try another id, not ValueError from following that leaf out of the project.
+            parent = os.path.dirname(os.path.abspath(filepath))
+            outside = os.path.realpath(parent) != project_root
+        else:
+            outside = os.path.dirname(os.path.realpath(filepath)) != project_root
+        if outside:
             raise ValueError('JMX filename must remain within its project')
         os.makedirs(project_dir, exist_ok=True)
+
+        if exclusive:
+            # Fail if the name already exists, including a symlink, so a generated id cannot replace
+            # another plan's file. A partial write is removed because this request created it.
+            fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            except Exception:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                raise
+            return filepath
 
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(content)

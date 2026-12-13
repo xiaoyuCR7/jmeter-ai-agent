@@ -23,7 +23,7 @@
     </p>
     <div class="prune">
       <span>{{ L('清理', 'Prune runs older than') }}</span>
-      <el-input-number v-model="days" :min="1" :max="3650" size="small" controls-position="right" />
+      <el-input-number v-model="days" :min="1" :max="3650" :precision="0" :value-on-clear="1" size="small" controls-position="right" />
       <span>{{ L('天前的运行', 'days') }}</span>
       <el-checkbox v-model="includeResults">{{ L('同时删除原始结果（result.jtl）', 'Also remove raw results (result.jtl)') }}</el-checkbox>
       <el-button type="primary" plain size="small" :loading="pruning" @click="prune">{{ L('清理', 'Prune') }}</el-button>
@@ -47,7 +47,10 @@ let disposed = false
 let loadSeq = 0
 let confirmingPrune = false
 
-const size = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`
+const size = (bytes: number) => {
+  const n = Number.isFinite(bytes) && bytes > 0 ? bytes : 0
+  return n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
+}
 
 async function load() {
   const seq = ++loadSeq
@@ -66,14 +69,17 @@ async function load() {
 
 async function prune() {
   if (pruning.value || confirmingPrune) return
-  const what = includeResults.value
+  const targetDays = days.value
+  if (!Number.isInteger(targetDays) || targetDays < 1) return
+  const targetIncludeResults = includeResults.value
+  const what = targetIncludeResults
     ? L('HTML 报告和原始结果', 'HTML dashboards and raw results')
     : L('HTML 报告', 'HTML dashboards')
   confirmingPrune = true
   try {
     await ElMessageBox.confirm(
-      L(`将删除 ${days.value} 天前结束的运行的${what}。删除后无法恢复；运行的摘要和 AI 报告会保留。`,
-        `This removes the ${what} of runs that ended more than ${days.value} days ago. It cannot be undone; summaries and AI reports are kept.`),
+      L(`将删除 ${targetDays} 天前结束的运行的${what}。删除后无法恢复；运行的摘要和 AI 报告会保留。`,
+        `This removes the ${what} of runs that ended more than ${targetDays} days ago. It cannot be undone; summaries and AI reports are kept.`),
       L('清理旧报告？', 'Prune old reports?'),
       { type: 'warning', confirmButtonText: L('清理', 'Prune'), cancelButtonText: L('取消', 'Cancel') })
   } catch {
@@ -84,7 +90,7 @@ async function prune() {
   if (disposed) return
   pruning.value = true
   try {
-    const { data } = await api.pruneStorage(days.value, includeResults.value)
+    const { data } = await api.pruneStorage(targetDays, targetIncludeResults)
     if (disposed) return
     ElMessage.success(data.pruned_runs
       ? L(`已清理 ${data.pruned_runs} 次运行，释放 ${size(data.freed_bytes)}`, `Pruned ${data.pruned_runs} runs and freed ${size(data.freed_bytes)}`)

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import safe_path, settings
+from app.core.config import MAX_REPORTS_RETENTION_DAYS, safe_path, settings
 from app.services.storage import store
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,7 @@ def usage() -> dict:
         results += _size(os.path.join(run_dir, 'result.jtl')) + _size(os.path.join(run_dir, 'stream_metrics.jsonl'))
     return {'reports_dir': root, 'runs': runs, 'total_bytes': total, 'dashboard_bytes': dashboards,
             'result_bytes': results, 'retention_days': settings.REPORTS_RETENTION_DAYS,
+            'retention_scheduled': scheduled_retention_days() is not None,
             'retention_includes_results': settings.REPORTS_RETENTION_INCLUDE_JTL}
 
 
@@ -191,10 +192,25 @@ def _as_naive_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+MAX_RETENTION_DAYS = MAX_REPORTS_RETENTION_DAYS
+# Set when an over-cap REPORTS_RETENTION_DAYS has already been logged, so the daily loop does not repeat it.
+_retention_over_cap_logged = False
+
+
+def scheduled_retention_days(days: Optional[int] = None) -> Optional[int]:
+    """Days the scheduler will actually prune, or None when retention is off or not a runnable policy."""
+    value = settings.REPORTS_RETENTION_DAYS if days is None else days
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 1 or value > MAX_RETENTION_DAYS:
+        return None
+    return value
+
+
 async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = None) -> dict:
     """Remove the dashboard (and with ``include_jtl`` the raw results) of runs that ended over ``days`` ago."""
-    if days < 1:
-        raise ValueError('days must be at least 1')
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > MAX_RETENTION_DAYS:
+        raise ValueError(f'days must be an integer between 1 and {MAX_RETENTION_DAYS}')
     cutoff = _as_naive_utc(now or datetime.now(timezone.utc)) - timedelta(days=days)
     protected = await _protected()
     pruned, freed = 0, 0
@@ -250,12 +266,24 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
 
 
 async def keep_pruned() -> None:
-    """Background task: prune at startup and once a day while REPORTS_RETENTION_DAYS is set."""
+    """Background task: prune at startup and once a day while REPORTS_RETENTION_DAYS is a runnable policy."""
+    global _retention_over_cap_logged
     while True:
         days = settings.REPORTS_RETENTION_DAYS
-        if days > 0:
-            try:
-                await prune(days, settings.REPORTS_RETENTION_INCLUDE_JTL)
-            except Exception as error:
-                logger.warning('Report pruning skipped: %s', error)
+        runnable = scheduled_retention_days(days)
+        over_cap = isinstance(days, int) and not isinstance(days, bool) and days > MAX_RETENTION_DAYS
+        if over_cap:
+            if not _retention_over_cap_logged:
+                logger.error(
+                    'REPORTS_RETENTION_DAYS=%s exceeds %s; scheduled pruning is off until the setting is in range',
+                    days, MAX_RETENTION_DAYS,
+                )
+                _retention_over_cap_logged = True
+        else:
+            _retention_over_cap_logged = False
+            if runnable is not None:
+                try:
+                    await prune(runnable, settings.REPORTS_RETENTION_INCLUDE_JTL)
+                except Exception as error:
+                    logger.warning('Report pruning skipped: %s', error)
         await asyncio.sleep(CHECK_SECONDS)

@@ -95,8 +95,8 @@ const currentFunc = computed(() => {
 
 const preview = computed(() => {
   if (!currentFunc.value) return ''
-  const args = currentFunc.value.params
-    .map((p: any) => paramValues.value[p.name] !== undefined ? String(paramValues.value[p.name]) : '')
+  const args = (currentFunc.value.params || [])
+    .map((p: any) => paramValues.value[p.name] != null ? String(paramValues.value[p.name]) : '')
     .join(',')
   return `\${${currentFunc.value.name}(${args})}`
 })

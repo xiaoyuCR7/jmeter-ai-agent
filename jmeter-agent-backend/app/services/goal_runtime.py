@@ -201,6 +201,17 @@ class GoalRuntime:
             else:
                 self._lock_refs[goal_id] = remaining
 
+    async def _require_goal(self, goal_id: str) -> None:
+        """Raise before waiting when the goal row is already gone.
+
+        A watch cycle may still hold this goal's lock. Pause and status must not queue behind that
+        cycle. An idle lock left after the cycle finishes is dropped here, once nothing is waiting.
+        """
+        if await self._goal_exists(goal_id):
+            return
+        self._drop_lock_if_idle(goal_id)
+        raise LookupError(f"Watch goal not found: {goal_id}")
+
     async def _goal_exists(self, goal_id: str) -> bool:
         factory = get_session_factory()
         async with factory() as session:
@@ -436,8 +447,7 @@ class GoalRuntime:
         if act not in ("pause", "resume", "cancel"):
             raise ValueError("action must be one of: pause, resume, cancel")
 
-        if goal_id not in self._locks and not await self._goal_exists(goal_id):
-            raise LookupError(f"Watch goal not found: {goal_id}")
+        await self._require_goal(goal_id)
 
         async with self._hold_lock(goal_id), AsyncExitStack() as stack:
             if act == "resume":
@@ -641,8 +651,7 @@ class GoalRuntime:
     async def run_goal_once(self, goal_id: str, *, force: bool = False) -> dict[str, Any]:
         """Execute one strictly read-only watch cycle for ``goal_id``."""
         validate_id(goal_id)
-        if goal_id not in self._locks and not await self._goal_exists(goal_id):
-            raise LookupError(f"Watch goal not found: {goal_id}")
+        await self._require_goal(goal_id)
         async with self._hold_lock(goal_id):
             factory = get_session_factory()
             now = utc_now_naive()

@@ -27,10 +27,10 @@
     <section class="panel">
       <div class="panel-head">
         <h3>{{ L('最近执行', 'Recent runs') }}</h3>
-        <router-link :to="`/executions?projectId=${projectId}`" class="more">{{ L('全部执行记录', 'All runs') }} →</router-link>
+        <router-link :to="{ path: '/executions', query: { projectId } }" class="more">{{ L('全部执行记录', 'All runs') }} →</router-link>
       </div>
       <el-table :data="recent" :empty-text="L('还没有执行记录', 'No runs yet')" class="clickable"
-        @row-click="(row: any) => row.status === 'completed' && router.push(`/executions/${row.id}`)">
+        @row-click="(row: any) => row.status === 'completed' && router.push(`/executions/${encodeURIComponent(row.id)}`)">
         <el-table-column :label="L('开始时间', 'Started')" width="170">
           <template #default="{ row }"><span class="num">{{ formatTime(row.start_time) }}</span></template>
         </el-table-column>
@@ -100,10 +100,10 @@ watch(() => props.projectId, load, { immediate: true })
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 const steps = computed(() => {
-  const base = `/projects/${props.projectId}`
-  const reqCount = requirements.value?.items.length || 0
+  const base = `/projects/${encodeURIComponent(props.projectId)}`
+  const reqCount = requirements.value?.items?.length || 0
   const active = baselines.value.filter(b => b.is_active)
-  const queries = monitoring.value?.queries.length || 0
+  const queries = monitoring.value?.queries?.length || 0
   return [
     { key: 'requirements', title: L('性能需求', 'Performance requirements'), done: reqCount > 0, to: `${base}/requirements`,
       action: L('从文档提取', 'Extract from document'),
