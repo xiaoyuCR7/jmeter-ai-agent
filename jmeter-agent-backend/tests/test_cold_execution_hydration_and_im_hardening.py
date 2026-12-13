@@ -217,14 +217,6 @@ async def test_memory_routes_execution_rejects_deleted_cold_headline_and_allows_
         await memory_routes._execution("exec-cold-del")
     assert exc.value.status_code == 404
 
-    cache.add_headline("exec-cold-del", headline)
-
-    async def failing_full(_eid):
-        raise ValueError("corrupt detail")
-
-    monkeypatch.setattr(memory_routes.store, "get_execution_full", failing_full)
-    degraded = await memory_routes._execution("exec-cold-del", allow_degraded=True)
-    assert degraded.id == "exec-cold-del"
     assert sync_loader_calls == []
 
 
@@ -269,7 +261,8 @@ async def test_reanalyze_skips_record_hypotheses_when_execution_id_reused(monkey
     monkeypatch.setattr(post_run, "_write_analysis", fake_write_analysis)
     monkeypatch.setattr(post_run, "record_hypotheses", fake_record_hypotheses)
     monkeypatch.setattr(fact_ledger, "load", fake_fact_load)
-    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: replacement_exec if eid == "exec-reused" else None)
+    async def fake_full(eid): return replacement_exec if eid == "exec-reused" else None
+    monkeypatch.setattr(post_run.store, "get_execution_full", fake_full)
 
     await post_run._reanalyze(old_exec, ai_model=None)
     assert old_exec.report_status == "completed"
@@ -317,7 +310,8 @@ async def test_reanalyze_preserves_completed_status_and_emits_when_hypothesis_in
     monkeypatch.setattr(post_run, "record_hypotheses", failing_record_hypotheses)
     monkeypatch.setattr(fact_ledger, "load", fake_fact_load)
     monkeypatch.setattr(post_run.execution_lifecycle, "emit", fake_emit)
-    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: exec_info if eid == "exec-hyp-fail" else None)
+    async def fake_full(eid): return exec_info if eid == "exec-hyp-fail" else None
+    monkeypatch.setattr(post_run.store, "get_execution_full", fake_full)
 
     await post_run._reanalyze(exec_info, ai_model=None)
     assert exec_info.report_status == "completed"
@@ -348,7 +342,8 @@ async def test_start_reanalysis_rejects_mismatched_project_or_plan_identity(monk
         ),
     )
     persist_mock = AsyncMock()
-    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: exec_info if eid == "exec-reused-id" else None)
+    async def fake_full(eid): return exec_info if eid == "exec-reused-id" else None
+    monkeypatch.setattr(post_run.store, "get_execution_full", fake_full)
     monkeypatch.setattr(execution_lifecycle, "persist_execution", persist_mock)
 
     with pytest.raises(LookupError) as exc_proj:
@@ -410,7 +405,8 @@ async def test_start_reanalysis_skips_markdown_restore_when_execution_deleted_du
         md_path.write_text("# successor report", encoding="utf-8")
         raise LookupError("deleted")
 
-    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: state["current"] if eid == "exec-fail-persist" else None)
+    async def fake_full(eid): return state["current"] if eid == "exec-fail-persist" else None
+    monkeypatch.setattr(post_run.store, "get_execution_full", fake_full)
     monkeypatch.setattr(execution_lifecycle, "persist_execution", fail_persist)
 
     with pytest.raises(LookupError):

@@ -4,6 +4,7 @@ The lifecycle calls ``finish_run`` for runs from the Web, agents, the scheduler 
 so a run's history does not depend on the button that started it.
 """
 import asyncio
+import anyio
 import contextvars
 import hashlib
 import json
@@ -321,6 +322,11 @@ async def record_hypotheses(execution: TestExecutionInfo, fact):
 
 
 _defer_analysis_event: contextvars.ContextVar[bool] = contextvars.ContextVar('_defer_analysis_event', default=False)
+_reanalysis_owner: contextvars.ContextVar[tuple | None] = contextvars.ContextVar('_reanalysis_owner', default=None)
+
+
+class _ReanalysisSuperseded(Exception):
+    pass
 
 
 async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None) -> bool:
@@ -335,8 +341,8 @@ async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None) -> 
         )
         return False
     execution.ai_analysis = await analysis_for(execution, ai_model, lang)
-    save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
     if not _defer_analysis_event.get():
+        save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
         await execution_lifecycle.emit('analysis_completed', execution)
     return True
 
@@ -356,6 +362,16 @@ async def _analyse(execution: TestExecutionInfo, ai_model, lang: str) -> ReportA
     # Runs that finish together queue here instead of all calling the model at once.
     from app.services.ai.agent.base import agent_slot
     async with agent_slot(wait_seconds=None, background=True):
+        owner = _reanalysis_owner.get()
+        if owner is not None and owner[0] == execution.id:
+            live = store.peek_execution(execution.id) if hasattr(store, 'peek_execution') else await store.get_execution_full(execution.id)
+            if (
+                live is None
+                or live.project_id != owner[1]
+                or live.test_plan_id != owner[2]
+                or live.start_time != owner[3]
+            ):
+                raise _ReanalysisSuperseded()
         return await _analyse_now(execution, ai_model, lang)
 
 
@@ -417,28 +433,65 @@ def interrupted() -> str:
 async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
     persisted = False
     should_emit = False
+    produced = None
+    def _same_execution(candidate) -> bool:
+        return (
+            candidate is not None
+            and candidate.project_id == execution.project_id
+            and candidate.test_plan_id == execution.test_plan_id
+            and candidate.start_time == execution.start_time
+        )
+
     try:
+        owner_token = _reanalysis_owner.set((execution.id, execution.project_id, execution.test_plan_id, execution.start_time))
         token = _defer_analysis_event.set(True)
         try:
             produced = await _write_analysis(execution, ai_model, lang)
+        except _ReanalysisSuperseded:
+            logger.info("Reanalysis aborted before model call because execution %s was deleted or replaced", execution.id)
+            return
         finally:
             _defer_analysis_event.reset(token)
+            _reanalysis_owner.reset(owner_token)
         if produced is False:
             execution.report_status = 'skipped'
             execution.report_error = tr('未配置可用 AI 模型凭据，已跳过分析', 'No usable AI model credentials configured; analysis skipped')
         else:
             execution.report_status = 'completed'
-            from app.services.ai.memory import fact_ledger
-            fact = await fact_ledger.load(execution.id)
-            if fact:
-                await record_hypotheses(execution, fact)
         current = await store.get_execution_full(execution.id)
-        if current is not None:
+        same_execution = _same_execution(current)
+        if same_execution and produced is not False:
+            try:
+                from app.services.ai.memory import fact_ledger
+                fact = await fact_ledger.load(execution.id)
+                if (
+                    fact
+                    and fact.project_id == execution.project_id
+                    and fact.module == execution.test_plan_id
+                    and _same_execution(await store.get_execution_full(execution.id))
+                ):
+                    await record_hypotheses(execution, fact)
+            except Exception as error:
+                logger.warning("Hypothesis recording failed during reanalysis for %s: %s", execution.id, error)
+            current = await store.get_execution_full(execution.id)
+            same_execution = _same_execution(current)
+        if same_execution:
             execution.storage_version = current.storage_version
             from app.services.execution_lifecycle import persist_execution
             await persist_execution(execution)
             persisted = True
-        should_emit = (produced is not False) and (execution.ai_analysis is not None) and (persisted or current is None)
+            if produced is not False and execution.ai_analysis is not None:
+                save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+        elif current is not None:
+            # Execution ID was reused by a replacement run after deletion; do not overwrite its report dir or DB row.
+            persisted = True
+        should_emit = (
+            (produced is not False)
+            and (execution.ai_analysis is not None)
+            and same_execution
+            and persisted
+            and _same_execution(await store.get_execution_full(execution.id))
+        )
     except asyncio.CancelledError:
         execution.report_status, execution.report_error = 'failed', interrupted()
         raise
@@ -450,23 +503,38 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             _reanalyses.pop(execution.id, None)
         if not persisted:
             # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
-            current = await store.get_execution_full(execution.id)
-            if current is not None:
-                execution.storage_version = current.storage_version
-                from app.services.execution_lifecycle import persist_execution
-                try:
-                    await persist_execution(execution)
-                except Exception as error:
-                    logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
+            with anyio.CancelScope(shield=True):
+                current = await store.get_execution_full(execution.id)
+                if _same_execution(current):
+                    execution.storage_version = current.storage_version
+                    from app.services.execution_lifecycle import persist_execution
+                    try:
+                        await persist_execution(execution)
+                        if produced is True and execution.ai_analysis is not None:
+                            save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+                    except Exception as error:
+                        logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
     if should_emit:
         await execution_lifecycle.emit('analysis_completed', execution)
 
 
-async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestExecutionInfo:
+async def start_reanalysis(
+    execution_id: str,
+    ai_model=None,
+    lang=None,
+    *,
+    expected_project_id: str | None = None,
+    expected_test_plan_id: str | None = None,
+) -> TestExecutionInfo:
     """Write the run's AI analysis again in the background; the report page polls report_status."""
     from app.services.execution_lifecycle import persist_execution
     current = await store.get_execution_full(execution_id)
     if current is None:
+        raise LookupError(execution_id)
+    if (
+        (expected_project_id is not None and current.project_id != expected_project_id)
+        or (expected_test_plan_id is not None and current.test_plan_id != expected_test_plan_id)
+    ):
         raise LookupError(execution_id)
     if current.status != TestExecutionStatus.COMPLETED or not current.summary:
         raise ValueError(tr('只有成功完成并有结果的运行才能分析',
@@ -486,9 +554,16 @@ async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestE
             execution.ai_analysis = None
         try:
             await persist_execution(execution)
-        except Exception:
+        except BaseException:
             if clearing_failed:
-                _restore_analysis_markdown(execution, previous_markdown)
+                latest = await store.get_execution_full(execution_id)
+                if (
+                    latest is not None
+                    and latest.project_id == execution.project_id
+                    and latest.test_plan_id == execution.test_plan_id
+                    and latest.start_time == execution.start_time
+                ):
+                    _restore_analysis_markdown(execution, previous_markdown)
             raise
         _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
         return execution
@@ -594,6 +669,8 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                 elif execution.id in store.executions:
                     persisted_ok = False
             analysis_written = analysis_written and persisted_ok
+            if analysis_written:
+                save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
     try:
         await record_facts(execution)
     except Exception as error:
