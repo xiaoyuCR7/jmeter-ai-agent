@@ -107,23 +107,26 @@ class MemoryDatabase:
         """Copy the rows of this table's old file in, once; call with the table created, before commit."""
         if self._adopted:
             return
-        self._adopted = True
         legacy = os.path.join(settings.BASE_DIR, self.LEGACY_FILE)
         if not os.path.exists(legacy) or os.path.abspath(legacy) == os.path.abspath(self.db_path):
+            self._adopted = True
             return
         await db.commit()  # ATTACH cannot run inside a transaction.
-        await db.execute('ATTACH DATABASE ? AS legacy', (legacy,))
+        attached = False
         try:
+            await db.execute('ATTACH DATABASE ? AS legacy', (legacy,))
+            attached = True
             found = [row[0] async for row in await db.execute(
                 "SELECT name FROM legacy.sqlite_master WHERE type = 'table' AND name = ?", (self.TABLE,))]
             if found:
                 ours = [row[1] async for row in await db.execute(f'PRAGMA main.table_info({self.TABLE})')]
                 theirs = {row[1] async for row in await db.execute(f'PRAGMA legacy.table_info({self.TABLE})')}
                 columns = ', '.join(name for name in ours if name in theirs)
-                cursor = await db.execute(f'INSERT OR IGNORE INTO main.{self.TABLE} ({columns}) '
-                                          f'SELECT {columns} FROM legacy.{self.TABLE}')
-                await db.commit()
-                logger.info('Copied %s %s rows from %s', cursor.rowcount, self.TABLE, legacy)
+                if columns:
+                    cursor = await db.execute(f'INSERT OR IGNORE INTO main.{self.TABLE} ({columns}) '
+                                              f'SELECT {columns} FROM legacy.{self.TABLE}')
+                    await db.commit()
+                    logger.info('Copied %s %s rows from %s', cursor.rowcount, self.TABLE, legacy)
         except BaseException:
             try:
                 await db.rollback()
@@ -131,9 +134,10 @@ class MemoryDatabase:
                 await self.close()
             raise
         finally:
-            if self._db_conn is db:
+            if attached and self._db_conn is db:
                 try:
                     await db.execute('DETACH DATABASE legacy')
                 except Exception:
                     await self.close()
         retire_legacy(legacy)
+        self._adopted = True

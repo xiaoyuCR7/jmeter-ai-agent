@@ -135,11 +135,16 @@ class ToolRegistry:
             args = json.loads(json.dumps(args, allow_nan=False))
             # Checked before asking for approval. A TypeError the handler raises later is its own bug.
             try:
-                inspect.signature(tool.handler).bind(**args)
-            except TypeError as e:
-                return ToolResult(success=False, tool_name=name, error=f"Tool '{name}' argument error: {e}",
-                                  duration_ms=(time.time() - start) * 1000,
-                                  error_category=ErrorCategory.INPUT_ERROR)
+                sig = inspect.signature(tool.handler)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None:
+                try:
+                    sig.bind(**args)
+                except TypeError as e:
+                    return ToolResult(success=False, tool_name=name, error=f"Tool '{name}' argument error: {e}",
+                                      duration_ms=(time.time() - start) * 1000,
+                                      error_category=ErrorCategory.INPUT_ERROR)
             from app.services.confirmations import approved_details, confirmation_source, confirmations
             source_token = confirmation_source.set(self.source)  # also covers approvals a handler asks for itself
             details_token = approved_details.set(None)

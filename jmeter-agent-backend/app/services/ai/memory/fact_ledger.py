@@ -135,6 +135,8 @@ class FactLedger(MemoryDatabase):
 
         parser = ReportParser()
         digest = FactLedger._jtl_hash(jtl_path)
+        if not digest:
+            raise ValueError(f"Unable to hash JTL file: {jtl_path}")
         summary = parser.parse_jtl(jtl_path)
         fact = FactLedger.compute_from_summary(
             summary=summary,
@@ -187,12 +189,15 @@ class FactLedger(MemoryDatabase):
     @staticmethod
     def _jtl_hash(jtl_path: str) -> str:
         """Compute a content SHA-256 hash for a JTL or sidecar file."""
-        if not os.path.exists(jtl_path):
+        if not jtl_path or not os.path.isfile(jtl_path):
             return ""
         h = hashlib.sha256()
-        with open(jtl_path, "rb") as f:
-            for chunk in iter(lambda: f.read(8192), b""):
-                h.update(chunk)
+        try:
+            with open(jtl_path, "rb") as f:
+                for chunk in iter(lambda: f.read(8192), b""):
+                    h.update(chunk)
+        except OSError:
+            return ""
         return h.hexdigest()
 
     async def save(self, fact: FactSheet) -> bool:
