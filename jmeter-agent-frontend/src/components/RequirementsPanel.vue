@@ -209,6 +209,10 @@ watch(() => props.projectId, () => {
   saveToken++
   removeToken++
   loadedProjectId.value = null
+  draft.value = empty()
+  savedJson.value = JSON.stringify(draft.value)
+  hasSaved.value = false
+  showingDraft.value = false
   extracting.value = false
   saving.value = false
   removing = false
@@ -317,7 +321,7 @@ async function save() {
 }
 
 async function remove() {
-  if (removing || confirming) return
+  if (removing || confirming || !draftReady.value) return
   const id = props.projectId
   const gen = projectGen
   confirming = true

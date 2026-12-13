@@ -98,7 +98,7 @@ async function load() {
     const [summary, list] = await Promise.all([api.getMemoryOverview(id), api.getProjectLessons(id)])
     if (disposed || seq !== loadSeq || id !== projectId.value) return
     overview.value = summary.data
-    lessons.value = list.data
+    lessons.value = Array.isArray(list.data) ? list.data : []
     loadedProjectId.value = id
   } catch {
     if (disposed || seq !== loadSeq || id !== projectId.value) return

@@ -131,7 +131,7 @@ async function load() {
   try {
     const { data } = await api.listCapacitySearches(planId)
     if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
-    history.value = data
+    history.value = Array.isArray(data) ? data : []
     current.value = history.value[0] ?? null
   } catch {
     if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
@@ -244,11 +244,13 @@ watch(() => [props.modelValue, props.plan?.id], ([open]) => {
   cancelSeq += 1
   starting.value = false
   cancelling.value = false
-  if (open) {
+  stopPolling()
+  history.value = []
+  current.value = null
+  if (open && props.plan) {
     load()
   } else {
     requestSeq += 1
-    stopPolling()
   }
 }, { immediate: true })
 onUnmounted(() => {
