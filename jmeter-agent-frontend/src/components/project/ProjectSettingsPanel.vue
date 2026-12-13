@@ -446,7 +446,7 @@ async function loadEnvironments() {
     const res = await api.getProjectEnvironments(id)
     if (disposed || seq !== envSeq || id !== projectId.value) return
     if (hasPendingEnvSave(id) || (envSaveGen.get(id) || 0) !== saveGen) {
-      void loadEnvironments()
+      await loadEnvironments()
       return
     }
     if (Array.isArray(res.data?.environments)) {

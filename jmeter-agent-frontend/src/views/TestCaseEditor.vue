@@ -483,7 +483,7 @@ async function switchView(mode: string | number | boolean) {
       const tree = treeEditorRef.value
       if (tree && tree.isDirty() && !await tree.handleSave()) return
       if (disposed || planId.value !== targetPlanId) return
-      const loaded = await loadPlan()
+      const loaded = await loadPlan({ preserveRun: true })
       if (loaded && !disposed && planId.value === targetPlanId) viewMode.value = 'form'
     }
   } catch (e: any) {
@@ -503,6 +503,8 @@ watch([planId, projectId], async ([newPlanId, newProjectId], [oldPlanId, oldProj
     await loadPlan()
   } else if (!newPlanId) {
     loadedPlanId.value = null
+    runSeq += 1
+    running.value = false
   }
   if (newProjectId && newProjectId !== oldProjectId) {
     await Promise.all([loadEnvironments(), loadProject()])
@@ -523,7 +525,7 @@ watch([selectedEndpointId, endpoints], ([newId]) => {
 })
 
 // === Data Loading ===
-async function loadPlan(): Promise<boolean> {
+async function loadPlan(options?: { preserveRun?: boolean }): Promise<boolean> {
   const targetPlanId = planId.value
   if (!targetPlanId) {
     loadedPlanId.value = null
@@ -533,8 +535,10 @@ async function loadPlan(): Promise<boolean> {
   loadedPlanId.value = null
   saveSeq += 1
   saving.value = false
-  runSeq += 1
-  running.value = false
+  if (!options?.preserveRun) {
+    runSeq += 1
+    running.value = false
+  }
   try {
     const res = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return false
@@ -788,7 +792,7 @@ async function handleViewSource() {
     jmxSource.value = res.data?.content || ''
     sourceDialogVisible.value = true
   } catch (e: any) {
-    if (!disposed && seq === sourceSeq && planId.value === targetPlanId) {
+    if (!disposed && seq === sourceSeq && planId.value !== targetPlanId) {
       ElMessage.error(t('editor.message.loadJmxFailed', { msg: e.response?.data?.detail || e.message }))
     }
   }
