@@ -52,17 +52,24 @@ def _text(value, limit: int = 160) -> str:
     return str(value)[:limit]
 
 
+def _finite_num(value, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    num = float(value)
+    return num if math.isfinite(num) else default
+
+
 def _label_row(name: str, stats: dict, steady: Optional[dict]) -> dict:
-    success = stats.get('success') or {}
+    success = stats.get('success') if isinstance(stats.get('success'), dict) else {}
     row = {'label': _text(name), 'count': stats.get('count'), 'error_rate': stats.get('error_rate'),
            'avg_response_time': stats.get('avg_response_time'), 'p95_response_time': stats.get('p95_response_time'),
            'p99_response_time': stats.get('p99_response_time'), 'max_response_time': stats.get('max_response_time'),
            'throughput': stats.get('throughput'), 'success_p95': success.get('p95_response_time')}
-    if steady:
+    if isinstance(steady, dict) and steady:
         row['steady_p95'], row['steady_p99'] = steady.get('p95_response_time'), steady.get('p99_response_time')
     if stats.get('is_transaction'):
         row['is_transaction'] = True
-    if (stats.get('count') or 0) < MIN_LABEL_SAMPLES:
+    if _finite_num(stats.get('count'), 0.0) < MIN_LABEL_SAMPLES:
         row['percentiles_omitted'] = 'under_20_samples'
         row.update({key: None for key in ('p95_response_time', 'p99_response_time', 'success_p95',
                                           'steady_p95', 'steady_p99') if key in row})
@@ -123,8 +130,10 @@ def build(summary: DetailedTestSummary) -> dict:
     steady = diagnostics.get('steady') or {}
     steady_labels = steady.get('labels') or {}
     # Worst first, so a cut in a plan with many samplers drops the healthy ones.
-    labels = sorted((summary.per_label or {}).items(),
-                    key=lambda item: (-(item[1].get('error_rate') or 0), -(item[1].get('p95_response_time') or 0)))
+    valid_per_label = [(name, stats) for name, stats in (summary.per_label or {}).items() if isinstance(stats, dict)]
+    labels = sorted(valid_per_label,
+                    key=lambda item: (-_finite_num(item[1].get('error_rate'), 0.0),
+                                      -_finite_num(item[1].get('p95_response_time'), 0.0)))
     report = ml_detector.analyze_timeline(summary.timeline_segments)
     rows = [_label_row(name, stats, steady_labels.get(name)) for name, stats in labels[:MAX_LABELS]]
     return {

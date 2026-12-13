@@ -282,7 +282,10 @@ async def _get_bounded_json(
             chunks.extend(chunk)
             if len(chunks) > max_bytes:
                 raise ValueError(f'Prometheus response exceeds {max_bytes} bytes limit')
-    return json.loads(chunks.decode('utf-8'))
+    parsed = json.loads(chunks.decode('utf-8'))
+    if not isinstance(parsed, dict):
+        raise ValueError('Prometheus response JSON must be an object')
+    return parsed
 
 
 async def _query_range(client: httpx.AsyncClient, base: str, promql: str, start: float, end: float, step: int):
@@ -294,8 +297,14 @@ async def _query_range(client: httpx.AsyncClient, base: str, promql: str, start:
     )
     if body.get('status') != 'success':
         raise ValueError(body.get('error') or 'Prometheus query failed')
+    data = body.get('data')
+    results = data.get('result') if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        return []
     series = []
-    for item in body.get('data', {}).get('result', [])[:MAX_SERIES_PER_QUERY]:
+    for item in results[:MAX_SERIES_PER_QUERY]:
+        if not isinstance(item, dict):
+            continue
         points = []
         for entry in item.get('values', []):
             if not isinstance(entry, (list, tuple)) or len(entry) < 2:
@@ -364,7 +373,8 @@ async def probe(prometheus_url: str, *, transport=None) -> dict:
             )
         if body.get('status') != 'success':
             raise ValueError('response is not from the Prometheus HTTP API')
-        return {'reachable': True, 'version': body.get('data', {}).get('version'), 'error': None}
+        data = body.get('data') if isinstance(body.get('data'), dict) else {}
+        return {'reachable': True, 'version': data.get('version'), 'error': None}
     except Exception as error:
         return {'reachable': False, 'version': None, 'error': _describe(error)}
 
@@ -439,15 +449,25 @@ def store_cache(report_dir: Optional[str], raw: dict) -> None:
 
 # ── Analysis ─────────────────────────────────────────────────
 
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _pearson(xs: list[float], ys: list[float]) -> Optional[float]:
-    if len(xs) < 4:
+    if len(xs) < 4 or len(xs) != len(ys):
         return None
-    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
-    sx = math.sqrt(sum((x - mx) ** 2 for x in xs))
-    sy = math.sqrt(sum((y - my) ** 2 for y in ys))
-    if sx == 0 or sy == 0:
+    if not all(_is_finite_number(x) and _is_finite_number(y) for x, y in zip(xs, ys)):
         return None
-    return round(sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / (sx * sy), 2)
+    try:
+        mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+        sx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+        sy = math.sqrt(sum((y - my) ** 2 for y in ys))
+        if sx == 0 or sy == 0 or not (math.isfinite(sx) and math.isfinite(sy)):
+            return None
+        r = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / (sx * sy)
+    except OverflowError:
+        return None
+    return round(r, 2) if math.isfinite(r) else None
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -474,7 +494,7 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
     if not isinstance(raw, dict):
         return {'status': 'no_data', 'metrics': [], 'findings': [], 'chart': []}
     test_start, test_end = raw.get('test_start'), raw.get('test_end')
-    if test_start is None or test_end is None:
+    if not (_is_finite_number(test_start) and _is_finite_number(test_end) and test_end >= test_start):
         return {'status': 'no_data', 'collected_at': raw.get('collected_at'), 'prometheus_url': raw.get('prometheus_url'),
                 'step': raw.get('step'), 'metrics': [], 'findings': [], 'chart': []}
     buckets, width = _timeline_buckets(summary)
