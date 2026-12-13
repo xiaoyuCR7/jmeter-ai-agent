@@ -139,6 +139,7 @@ async def persist_execution(execution: TestExecutionInfo, *, create=False):
     data["ai_analysis_data"] = data.pop("ai_analysis")
     data["summary_data"] = data.pop("summary")
     data["storage_version"] = execution.storage_version
+    del_gen = getattr(store.executions, "deletion_generation", None)
     if create:
         persisted = await db_store.create_execution(data)
     else:
@@ -146,6 +147,14 @@ async def persist_execution(execution: TestExecutionInfo, *, create=False):
         if not persisted:
             raise LookupError(f"Execution not registered: {execution.id}")
     execution.storage_version = persisted["storage_version"]
+    if (
+        not create
+        and del_gen is not None
+        and getattr(store.executions, "deletion_generation", None) != del_gen
+        and execution.id not in store.executions
+    ):
+        # The execution was deleted and evicted while the DB update was in flight; do not republish it.
+        return
     store.set_execution(execution.id, execution.model_copy(deep=True), persisted=True)
 
 
