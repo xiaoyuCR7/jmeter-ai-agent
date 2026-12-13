@@ -578,8 +578,9 @@ class ConfirmationManager:
                     reason=policy_decision.reason,
                 )
         now = _utc_now_naive()
-        plan_sha256 = resolve_plan_sha256(arguments, details)
-        env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
+        normalized_args = normalize_arguments_for_hash(tool_name, arguments)
+        plan_sha256 = resolve_plan_sha256(normalized_args, details)
+        env_fp = resolve_active_environment_fingerprint(normalized_args, details, tool_name=tool_name)
         expected_hash = compute_request_hash(
             tool_name, arguments, details, plan_sha256=plan_sha256, env_fingerprint=env_fp
         )
