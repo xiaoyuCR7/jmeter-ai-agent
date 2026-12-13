@@ -450,13 +450,17 @@ def _load_gaps(profile: Optional[LoadProfile], summary: DetailedTestSummary,
     gaps = []
     load = (summary.diagnostics or {}).get('load') or {}
     if load:
-        measured = {'concurrency': load.get('peak_threads'), 'duration_seconds': load.get('duration_seconds'),
-                    'target_tps': _sustained_throughput(summary)}
+        measured = {
+            'concurrency': _finite_float(load.get('peak_threads')),
+            'duration_seconds': _finite_float(load.get('duration_seconds')),
+            'target_tps': _sustained_throughput(summary),
+        }
         for name, actual in measured.items():
             expected = getattr(profile, name)
             if expected and actual is not None and actual < expected * LOAD_TOLERANCE:
                 gaps.append(LoadGap(field=name, expected=expected, actual=actual))
-    if (profile.iterations and loop_limit is not _LOOP_UNKNOWN and isinstance(loop_limit, int)
+    if (profile.iterations and loop_limit is not _LOOP_UNKNOWN
+            and isinstance(loop_limit, int) and not isinstance(loop_limit, bool)
             and loop_limit < profile.iterations * LOAD_TOLERANCE):
         gaps.append(LoadGap(field='iterations', expected=profile.iterations, actual=loop_limit))
     return gaps

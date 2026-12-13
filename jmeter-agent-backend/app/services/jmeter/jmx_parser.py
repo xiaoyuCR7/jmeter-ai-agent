@@ -1,8 +1,8 @@
 """JMX XML 解析器：将 .jmx 文件解析为 JSON 树结构"""
 import copy
+import math
 import os
 import xml.etree.ElementTree as ET
-import math
 import uuid
 from typing import Any, Dict, List
 
@@ -23,9 +23,9 @@ RESULT_COLLECTOR_GUICLASS = {
 }
 
 
-def parse_jmx(source: str) -> Dict[str, Any]:
+def parse_jmx(source: str, *, allow_file_path: bool = True) -> Dict[str, Any]:
     """将 JMX XML 字符串或文件路径解析为 JSON 树"""
-    if os.path.isfile(source):
+    if allow_file_path and os.path.isfile(source):
         with open(source, "r", encoding="utf-8") as f:
             xml_content = f.read()
     else:
@@ -218,9 +218,7 @@ def _parse_property(elem: ET.Element) -> tuple:
             text = elem.text or "0"
         try:
             value = float(text)
-            if math.isfinite(value):
-                return name, value
-            return name, text
+            return name, value if math.isfinite(value) else text
         except ValueError:
             return name, text
 

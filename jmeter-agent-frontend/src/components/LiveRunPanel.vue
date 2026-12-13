@@ -127,7 +127,7 @@ const kpis = computed(() => {
     { label: L('当前 P95', 'P95 now'), value: `${w.p95} ms`, sub: L(`当前平均 ${w.avg} ms`, `avg ${w.avg} ms now`), tone: '' },
     { label: L('当前错误率', 'Errors now'), value: `${w.error_rate}%`, sub: L(`全程 ${total.error_rate}%`, `${total.error_rate}% overall`), tone: errorTone },
     { label: L('活跃线程', 'Active threads'), value: String(total.threads), sub: planned ? L(`计划 ${planned}`, `${planned} planned`) : '', tone: '' },
-    { label: L('累计请求', 'Requests'), value: total.requests.toLocaleString(), sub: L(`失败 ${total.errors.toLocaleString()}`, `${total.errors.toLocaleString()} failed`), tone: '' },
+    { label: L('累计请求', 'Requests'), value: (total.requests ?? 0).toLocaleString(), sub: L(`失败 ${(total.errors ?? 0).toLocaleString()}`, `${(total.errors ?? 0).toLocaleString()} failed`), tone: '' },
   ]
 })
 

@@ -155,6 +155,36 @@ def _build_pinned_stream_transport(
     )
 
 
+def _parse_finite_float(raw: Any, field_name: str, *, default: float) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be a finite number")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{field_name} must be a finite number") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{field_name} must be a finite number")
+    return value
+
+
+def _parse_strict_int(raw: Any, field_name: str, *, default: Optional[int] = None, zero_uses_default: bool = False) -> Optional[int]:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be an integer")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"{field_name} must be a finite integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{field_name} must be an integer") from None
+    if zero_uses_default and value == 0 and default is not None:
+        return default
+    return value
+
+
 class AsyncStreamEngine:
     """Native httpx-based async streaming load engine for LLM SSE & MCP workloads."""
 
@@ -238,17 +268,17 @@ class AsyncStreamEngine:
         target_host = (httpx_url.raw_host or b"").decode("ascii", errors="ignore").strip().lower()
         sanitized_url = sanitize_target_url(target_url)
 
-        concurrency = max(1, min(int(spec.get("concurrency") or 1), MAX_WORKLOAD_CONCURRENCY))
-        duration_seconds = float(spec.get("duration_seconds") or 0)
-        if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raw_concurrency = _parse_strict_int(
+            spec.get("concurrency"), "concurrency", default=1, zero_uses_default=True
+        )
+        concurrency = max(1, min(raw_concurrency or 1, MAX_WORKLOAD_CONCURRENCY))
+        duration_seconds = _parse_finite_float(spec.get("duration_seconds"), "duration_seconds", default=0.0)
+        if duration_seconds <= 0:
             raise ValueError("duration_seconds must be a positive finite number")
-        raw_ramp_up = float(spec.get("ramp_up_seconds") or 0.0)
-        if not math.isfinite(raw_ramp_up):
-            raise ValueError("ramp_up_seconds must be a finite number")
+        raw_ramp_up = _parse_finite_float(spec.get("ramp_up_seconds"), "ramp_up_seconds", default=0.0)
         ramp_up_seconds = max(0.0, raw_ramp_up)
-        iterations = spec.get("iterations")
-        if iterations is not None:
-            iterations = max(1, int(iterations))
+        raw_iterations = _parse_strict_int(spec.get("iterations"), "iterations", default=None)
+        iterations = max(1, raw_iterations) if raw_iterations is not None else None
 
         report_dir = Path(settings.REPORTS_DIR) / execution_id
         report_dir.mkdir(parents=True, exist_ok=True)
@@ -267,23 +297,25 @@ class AsyncStreamEngine:
         )
 
         stop_event = asyncio.Event()
-        raw_req_val = spec.get("request_timeout_seconds")
-        if isinstance(raw_req_val, bool):
-            raise ValueError("request_timeout_seconds must be a finite number")
-        raw_request_timeout = float(raw_req_val if raw_req_val is not None else 60.0)
-        if not math.isfinite(raw_request_timeout):
-            raise ValueError("request_timeout_seconds must be a finite number")
+        raw_request_timeout = _parse_finite_float(
+            spec.get("request_timeout_seconds"), "request_timeout_seconds", default=60.0
+        )
         request_timeout = max(1.0, raw_request_timeout)
-        raw_ft_val = spec.get("first_token_timeout_seconds")
-        if raw_ft_val is not None:
-            if isinstance(raw_ft_val, bool) or not math.isfinite(float(raw_ft_val)):
-                raise ValueError("first_token_timeout_seconds must be a finite number")
-        raw_max_conn = spec.get("max_connections")
-        if isinstance(raw_max_conn, bool):
-            raise ValueError("max_connections must be a positive integer")
+        if spec.get("first_token_timeout_seconds") is not None:
+            _parse_finite_float(
+                spec.get("first_token_timeout_seconds"), "first_token_timeout_seconds", default=15.0
+            )
+        if spec.get("max_tokens") is not None:
+            _parse_strict_int(spec.get("max_tokens"), "max_tokens", default=128, zero_uses_default=True)
+        parsed_max_conn = _parse_strict_int(
+            spec.get("max_connections"),
+            "max_connections",
+            default=max(concurrency * 2, 20),
+            zero_uses_default=True,
+        )
         max_connections = max(
             1,
-            min(int(raw_max_conn or max(concurrency * 2, 20)), MAX_WORKLOAD_CONCURRENCY * 4),
+            min(parsed_max_conn or max(concurrency * 2, 20), MAX_WORKLOAD_CONCURRENCY * 4),
         )
         limits = httpx.Limits(
             max_connections=max_connections,
@@ -523,10 +555,14 @@ class AsyncStreamEngine:
         prompts = [str(p) for p in (spec.get("prompts") or ["Say hello."]) if str(p).strip()]
         if not prompts:
             prompts = ["Say hello."]
-        max_tokens = int(spec.get("max_tokens") or 128)
+        max_tokens = _parse_strict_int(
+            spec.get("max_tokens"), "max_tokens", default=128, zero_uses_default=True
+        ) or 128
         include_usage = bool(spec.get("include_usage", True))
-        ft_timeout = max(0.2, float(spec.get("first_token_timeout_seconds") or 15.0))
-        req_timeout = max(ft_timeout, float(spec.get("request_timeout_seconds") or 60.0))
+        raw_ft_timeout = spec.get("first_token_timeout_seconds")
+        ft_timeout = max(0.2, float(15.0 if raw_ft_timeout is None else raw_ft_timeout))
+        raw_req_timeout = spec.get("request_timeout_seconds")
+        req_timeout = max(ft_timeout, float(60.0 if raw_req_timeout is None else raw_req_timeout))
         extra_body = spec.get("extra_body") if isinstance(spec.get("extra_body"), dict) else {}
         label = str(spec.get("label") or model)
         thread_name = f"async-vu-{vu_idx + 1}"
@@ -871,10 +907,14 @@ class AsyncStreamEngine:
             if not name:
                 continue
             args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
-            try:
-                weight = max(1, min(20, int(item.get("weight") or 1)))
-            except (TypeError, ValueError):
+            raw_weight = item.get("weight")
+            if isinstance(raw_weight, bool):
                 weight = 1
+            else:
+                try:
+                    weight = max(1, min(20, int(raw_weight or 1)))
+                except (TypeError, ValueError, OverflowError):
+                    weight = 1
             for _ in range(weight):
                 weighted_calls.append({"name": name, "arguments": args})
         if not weighted_calls:
@@ -884,7 +924,8 @@ class AsyncStreamEngine:
         if session_mode not in ("reuse_session", "new_session_per_request"):
             session_mode = "reuse_session"
         protocol_version = str(spec.get("protocol_version") or "2025-03-26").strip() or "2025-03-26"
-        req_timeout = max(1.0, float(spec.get("request_timeout_seconds") or 30.0))
+        raw_mcp_timeout = spec.get("request_timeout_seconds")
+        req_timeout = max(1.0, float(30.0 if raw_mcp_timeout is None else raw_mcp_timeout))
         max_resp_bytes = 2 * 1024 * 1024
         thread_name = f"async-mcp-vu-{vu_idx + 1}"
 

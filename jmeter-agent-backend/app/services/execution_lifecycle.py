@@ -260,13 +260,13 @@ class ExecutionLifecycle:
         async with self._registration_lock:
             known = await db_store.find_test_plan_by_path(str(path))
             if known is not None:
-                plan = TestPlanInfo(**known)
+                plan = store._plan_value(known)
                 store.set_test_plan(plan.id, plan)
                 return plan
             plans = await db_store.list_test_plans(limit=100000)
             for data in plans['test_plans']:
                 if data.get('jmx_path') and Path(data['jmx_path']).resolve() == path:
-                    plan = TestPlanInfo(**data)
+                    plan = store._plan_value(data)
                     store.set_test_plan(plan.id, plan)
                     return plan
             return await self.register_plan(TestPlanInfo(
@@ -320,7 +320,7 @@ class ExecutionLifecycle:
                 data = await db_store.get_test_plan(test_plan_id)
                 if data is None:
                     raise LookupError(f'Test plan not found: {test_plan_id}')
-                plan = TestPlanInfo(**data)
+                plan = store._plan_value(data)
             if Path(plan.jmx_path).resolve() != path:
                 raise ValueError('Execution source does not match the registered plan')
             plan = await self.register_plan(plan)

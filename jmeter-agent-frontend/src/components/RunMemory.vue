@@ -99,8 +99,8 @@ async function load() {
   try {
     const data = (await api.getRunMemory(executionId)).data
     if (disposed || seq !== loadSeq || props.executionId !== executionId) return
-    hypotheses.value = data.hypotheses
-    lessons.value = data.experiences
+    hypotheses.value = Array.isArray(data?.hypotheses) ? data.hypotheses : []
+    lessons.value = Array.isArray(data?.experiences) ? data.experiences : []
   } catch {
     if (disposed || seq !== loadSeq || props.executionId !== executionId) return
     ElMessage.error(L('读取经验与假设失败', 'Could not load lessons and hypotheses'))
@@ -133,7 +133,7 @@ async function verify(hyp: any) {
     const run = (await api.startVerificationRun(hyp.id)).data
     if (disposed || props.executionId !== executionId) return
     ElMessage.success(L('验证运行已开始', 'The check run has started'))
-    router.push(`/executions/${run.id}`)
+    router.push(`/executions/${encodeURIComponent(run.id)}`)
   } catch (e: any) {
     if (disposed || props.executionId !== executionId) return
     const detail = e.response?.data?.detail

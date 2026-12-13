@@ -314,7 +314,7 @@ function deltaFor(metric: string, format: (v: number) => string) {
   const d = reference.value?.data.deltas.find((x: any) => x.metric === metric)
   if (!d) return null
   const arrow = d.target > d.baseline ? '▲' : d.target < d.baseline ? '▼' : '='
-  const change = d.delta_pct === null ? '' : ` ${d.delta_pct > 0 ? '+' : ''}${d.delta_pct}%`
+  const change = d.delta_pct == null || !Number.isFinite(d.delta_pct) ? '' : ` ${d.delta_pct > 0 ? '+' : ''}${d.delta_pct}%`
   return {
     text: `${arrow}${change}`,
     was: `${L('原', 'was')} ${format(d.baseline)}`,
