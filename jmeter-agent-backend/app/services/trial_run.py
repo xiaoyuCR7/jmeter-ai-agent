@@ -301,7 +301,9 @@ async def run(
     if active is not None:
         revealed = active.revealed()
         others = [env.base_url for env in project.environments.environments if env.id != active.id]
-        run_content, _ = environment_for_run.apply(run_content, revealed, [*others, project.environment.base_url])
+        run_content, _ = await asyncio.to_thread(
+            environment_for_run.apply, run_content, revealed, [*others, project.environment.base_url]
+        )
         check_environment_limits(active, run_content, confirm_production)
         values = {**(revealed.get('headers') or {}), **(revealed.get('variables') or {})}
         secrets = [values[key] for key in active.secret_keys if values.get(key)]
@@ -310,9 +312,13 @@ async def run(
     run_dir = Path(settings.REPORTS_DIR) / trial_id
     started = time.monotonic()
     try:
-        run_dir.mkdir(parents=True)
         snapshot = run_dir / 'trial.jmx'
-        snapshot.write_bytes(run_content)
+
+        def _write_snapshot() -> None:
+            run_dir.mkdir(parents=True)
+            snapshot.write_bytes(run_content)
+
+        await asyncio.to_thread(_write_snapshot)
         executor = get_executor()
         result = await executor.execute(str(snapshot), trial_id, working_directory=str(source.parent), trial=True)
         if getattr(executor, 'cleanup_failed', None) and executor.cleanup_failed(trial_id):
