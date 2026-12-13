@@ -55,11 +55,26 @@ def _normalize_host(host: str) -> str:
         return cleaned
 
 
+_EMBEDDED_IPV4_PREFIXES = (
+    ipaddress.ip_network("64:ff9b::/96"),      # RFC 6052 well-known NAT64 prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),    # RFC 8215 local-use NAT64 prefix
+    ipaddress.ip_network("::ffff:0:0:0/96"),   # RFC 2765 SIIT translated IPv4 prefix
+)
+
+
 def _ip_is_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
     """Return True if ``ip_obj`` is a cloud metadata IP or (when disallowed) a non-global IP."""
-    candidates = [ip_obj]
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        candidates.append(ip_obj.ipv4_mapped)
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        unscoped = ipaddress.IPv6Address(ip_obj.packed) if ip_obj.scope_id else ip_obj
+        if unscoped.ipv4_mapped is not None:
+            candidates.append(unscoped.ipv4_mapped)
+        if unscoped.sixtofour is not None:
+            candidates.append(unscoped.sixtofour)
+        if unscoped.teredo is not None:
+            candidates.extend(unscoped.teredo)
+        if any(unscoped in net for net in _EMBEDDED_IPV4_PREFIXES):
+            candidates.append(ipaddress.IPv4Address(unscoped.packed[-4:]))
     for candidate in candidates:
         if isinstance(candidate, ipaddress.IPv6Address) and candidate.scope_id:
             candidate = ipaddress.IPv6Address(candidate.packed)
