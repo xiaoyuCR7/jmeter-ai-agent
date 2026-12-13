@@ -166,8 +166,11 @@ class ReportParser:
         import xml.etree.ElementTree as ET
 
         depth = 0
+        root = None
         try:
             for event, sample in ET.iterparse(file, events=("start", "end")):
+                if root is None and event == "start":
+                    root = sample
                 if sample.tag not in {"sample", "httpSample", "sampleResult"}:
                     continue
                 if event == "start":
@@ -193,6 +196,8 @@ class ReportParser:
                     threads=self._safe_int(sample.get("na")),
                 )
                 sample.clear()
+                if root is not None and root is not sample:
+                    root.clear()
         except ET.ParseError as exc:
             raise ValueError(f"Truncated or malformed XML JTL: {exc}") from exc
 

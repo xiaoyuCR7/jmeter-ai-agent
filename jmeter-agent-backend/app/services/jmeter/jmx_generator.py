@@ -1,5 +1,6 @@
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
+from xml.parsers.expat import ExpatError
 import hashlib
 import json
 import math
@@ -246,13 +247,18 @@ class JMXGenerator:
             if endpoint.phase == "once_per_user":
                 target = self._create_once_only_controller(target, endpoint.name)
             if endpoint.weight and endpoint.weight < 100:
-                # Adjacent requests of one weight are one branch: a purchase funnel runs whole or not at all.
-                if endpoint.weight != shared_weight or target is not parent:
-                    shared = self._create_throughput_controller(target, endpoint.name, endpoint.weight)
-                    shared_weight = endpoint.weight
-                target = shared
+                if target is not parent:
+                    # Keep weighted once_per_user controllers isolated from subsequent iteration branches.
+                    target = self._create_throughput_controller(target, endpoint.name, endpoint.weight)
+                    shared, shared_weight = None, None
+                else:
+                    # Adjacent requests of one weight are one branch: a purchase funnel runs whole or not at all.
+                    if endpoint.weight != shared_weight or shared is None:
+                        shared = self._create_throughput_controller(target, endpoint.name, endpoint.weight)
+                        shared_weight = endpoint.weight
+                    target = shared
             else:
-                shared_weight = None
+                shared, shared_weight = None, None
             self._add_endpoint(target, endpoint, base, think_time)
 
     def _add_endpoint(self, parent: ET.Element, endpoint, base, think_time: int):
@@ -318,8 +324,17 @@ class JMXGenerator:
             name = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16] + ".csv"
             path = os.path.join(data_dir, name)
             os.makedirs(data_dir, exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="") as stream:
-                stream.write(content)
+            tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8", newline="") as stream:
+                    stream.write(content)
+                os.replace(tmp_path, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
             return path
         path = safe_path(os.path.join(data_dir, csv_file.filename or ""), [data_dir])
         if not csv_file.filename or not os.path.isfile(path):
@@ -332,8 +347,11 @@ class JMXGenerator:
         self._create_listeners(test_plan_hash)
 
         # Pretty print
-        rough_string = ET.tostring(root, encoding="unicode")
-        reparsed = minidom.parseString(rough_string)
+        try:
+            rough_string = ET.tostring(root, encoding="unicode")
+            reparsed = minidom.parseString(rough_string)
+        except (ExpatError, TypeError, ValueError) as exc:
+            raise ValueError(f"Generated JMX is not valid XML: {exc}") from exc
         pretty = reparsed.toprettyxml(indent="  ")
         # Remove empty lines
         lines = [line for line in pretty.split("\n") if line.strip()]

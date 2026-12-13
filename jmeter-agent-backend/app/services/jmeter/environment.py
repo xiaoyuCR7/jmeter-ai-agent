@@ -190,7 +190,8 @@ def _sync_pinned_dns_for_retargeted_plan(
     from app.services.engines.async_stream_engine import resolve_and_validate_stream_target_url
     from app.services.jmeter.mcp_template import _add_dns_cache_manager, _is_ip_literal
 
-    _, validated_ips = resolve_and_validate_stream_target_url(raw_base_url)
+    normalized_base_url = raw_base_url if '://' in raw_base_url else f"{target['protocol']}://{raw_base_url}"
+    _, validated_ips = resolve_and_validate_stream_target_url(normalized_base_url)
     replaced_set = {h.strip().lower() for h in hosts_replaced if h}
     domain = target['domain']
     chosen_ip: Optional[str] = None
