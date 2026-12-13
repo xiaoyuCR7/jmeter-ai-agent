@@ -370,8 +370,8 @@ const keyRequired = computed(() => currentProvider.value.key_required
 
 const onProviderChange = () => {
   const provider = currentProvider.value
-  form.value.model = provider.models[0] || ''
-  form.value.api_base = provider.base_editable && !provider.api_base.includes('<') ? provider.api_base : ''
+  form.value.model = Array.isArray(provider.models) ? (provider.models[0] || '') : ''
+  form.value.api_base = provider.base_editable && typeof provider.api_base === 'string' && !provider.api_base.includes('<') ? provider.api_base : ''
   form.value.api_version = provider.api_version || ''
 }
 
@@ -414,7 +414,7 @@ const fetchData = async () => {
     ])
     if (disposed || seq !== fetchSeq) return
     systemInfo.value = sysRes.data
-    modelConfigs.value = configsRes.data
+    modelConfigs.value = Array.isArray(configsRes.data) ? configsRes.data : []
     if (Array.isArray(providersRes.data) && providersRes.data.length) providers.value = providersRes.data
   } catch (error) {
     if (disposed || seq !== fetchSeq) return
@@ -495,11 +495,11 @@ const openAddDialog = () => {
   dialogSeq += 1
   submitting.value = false
   isEdit.value = false
-  const first = providers.value.find(p => p.key === 'deepseek') || providers.value[0]
+  const first = providers.value.find(p => p.key === 'deepseek') || providers.value[0] || CUSTOM
   form.value = {
     id: '',
     provider: first.key,
-    model: first.models[0] || '',
+    model: Array.isArray(first.models) ? (first.models[0] || '') : '',
     api_key: '',
     api_base: '',
     api_version: '',

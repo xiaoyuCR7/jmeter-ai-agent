@@ -559,7 +559,16 @@ async function deleteProject() {
   }
 }
 
+watch(envDialogVisible, (open) => {
+  if (!open) {
+    saveEnvSeq++
+    savingEnv.value = false
+  }
+})
+
 function showAddEnvDialog() {
+  saveEnvSeq++
+  savingEnv.value = false
   editingEnvId.value = null
   envDialogForm.name = ''
   envDialogForm.base_url = ''
@@ -568,6 +577,8 @@ function showAddEnvDialog() {
 }
 
 function editEnv(env: EnvData) {
+  saveEnvSeq++
+  savingEnv.value = false
   editingEnvId.value = env.id
   envDialogForm.name = env.name
   envDialogForm.base_url = env.base_url
