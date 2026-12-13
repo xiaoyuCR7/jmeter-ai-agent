@@ -531,6 +531,8 @@ async function loadPlan(): Promise<boolean> {
   loadedPlanId.value = null
   saveSeq += 1
   saving.value = false
+  runSeq += 1
+  running.value = false
   try {
     const res = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return false
@@ -675,14 +677,20 @@ async function handleFunctionInsert(funcString: string) {
   } catch {
     const input = document.createElement('input')
     input.value = funcString
+    input.style.position = 'fixed'
+    input.style.opacity = '0'
+    input.style.pointerEvents = 'none'
     document.body.appendChild(input)
+    let copied = false
     try {
       input.select()
-      document.execCommand('copy')
+      copied = document.execCommand('copy')
+    } catch {
+      copied = false
     } finally {
       input.remove()
     }
-    if (!disposed) {
+    if (!disposed && copied) {
       ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
     }
   }
@@ -717,6 +725,10 @@ async function handleSave() {
     }
     // Refresh local state
     treeData.value = tree
+    if (Array.isArray(tree.children)) {
+      const nextTg = tree.children.find((child: any) => child?.type === 'ThreadGroup')
+      if (nextTg) threadGroupNode.value = nextTg
+    }
     ElMessage.success(t('editor.message.saveSuccess'))
     return true
   } catch (e: any) {
@@ -731,23 +743,25 @@ async function handleSave() {
   }
 }
 
+let runSeq = 0
 async function handleRun() {
   const targetPlanId = planId.value
   if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return
+  const currentRunSeq = ++runSeq
   running.value = true
   try {
     if (!await handleSave()) return
-    if (disposed || planId.value !== targetPlanId) return
+    if (disposed || currentRunSeq !== runSeq || planId.value !== targetPlanId) return
     await api.executeTest(targetPlanId)
-    if (disposed || planId.value !== targetPlanId) return
+    if (disposed || currentRunSeq !== runSeq || planId.value !== targetPlanId) return
     ElMessage.success(t('editor.message.runStarted'))
     router.push('/executions')
   } catch (e: any) {
-    if (!disposed && planId.value === targetPlanId) {
+    if (!disposed && currentRunSeq === runSeq && planId.value === targetPlanId) {
       ElMessage.error(t('editor.message.runFailed', { msg: e.response?.data?.detail || e.message }))
     }
   } finally {
-    if (!disposed) {
+    if (!disposed && currentRunSeq === runSeq) {
       running.value = false
     }
   }

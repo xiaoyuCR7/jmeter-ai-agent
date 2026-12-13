@@ -221,6 +221,7 @@ const projectInfoSaves = new Map<string, Promise<void>>()
 const projectInfoSaveGen = new Map<string, number>()
 // Auto-saves and edit dialog updates send environment records, so serialize per project+env.
 const envSaves = new Map<string, Promise<void>>()
+const envSaveGen = new Map<string, number>()
 </script>
 
 <script setup lang="ts">
@@ -427,15 +428,30 @@ async function loadProject() {
   }
 }
 
+function hasPendingEnvSave(id: string): boolean {
+  const prefix = `${id}:`
+  for (const key of envSaves.keys()) {
+    if (key.startsWith(prefix)) return true
+  }
+  return false
+}
+
 async function loadEnvironments() {
   const id = projectId.value
   const seq = ++envSeq
   try {
     await waitPendingEnvSaves(id)
     if (disposed || seq !== envSeq || id !== projectId.value) return
+    const saveGen = envSaveGen.get(id) || 0
     const res = await api.getProjectEnvironments(id)
-    if (disposed || seq !== envSeq || id !== projectId.value) return
-    if (res.data?.environments) {
+    if (
+      disposed ||
+      seq !== envSeq ||
+      id !== projectId.value ||
+      hasPendingEnvSave(id) ||
+      (envSaveGen.get(id) || 0) !== saveGen
+    ) return
+    if (Array.isArray(res.data?.environments)) {
       environments.value = res.data.environments.map((e: any) => ({
         ...e,
         variables: e.variables || {},
@@ -558,6 +574,7 @@ async function submitEnvDialog() {
       const prev = envSaves.get(envKey) || Promise.resolve()
       const run = prev.then(() => api.updateEnvironment(id, targetEnvId, payload))
       const settled = run.then(() => {}, () => {})
+      envSaveGen.set(id, (envSaveGen.get(id) || 0) + 1)
       envSaves.set(envKey, settled)
       settled.finally(() => {
         if (envSaves.get(envKey) === settled) envSaves.delete(envKey)
@@ -606,6 +623,7 @@ function updateEnv(env: EnvData) {
     prometheus_url: env.prometheus_url || null,
   }
   const envKey = `${id}:${env.id}`
+  envSaveGen.set(id, (envSaveGen.get(id) || 0) + 1)
   const save = (envSaves.get(envKey) || Promise.resolve()).then(async () => {
     try {
       await api.updateEnvironment(id, env.id, payload)
@@ -640,6 +658,9 @@ async function duplicateEnv(env: EnvData) {
   const id = projectId.value
   duplicatingEnvIds.add(env.id)
   try {
+    const pending = envSaves.get(`${id}:${env.id}`)
+    if (pending) await pending
+    if (disposed || id !== projectId.value) return
     await api.createEnvironment(id, {
       name: env.name + t('projectSettings.env.copySuffix'),
       base_url: env.base_url,
@@ -665,7 +686,7 @@ async function duplicateEnv(env: EnvData) {
 async function deleteEnv(env: EnvData) {
   if (deletingEnvIds.has(env.id)) return
   const id = projectId.value
-  if (environments.value.length <= 1) {
+  if (environments.value.length - deletingEnvIds.size <= 1) {
     ElMessage.warning(t('projectSettings.env.atLeastOne'))
     return
   }
@@ -676,6 +697,13 @@ async function deleteEnv(env: EnvData) {
       t('projectSettings.confirmDelete'),
       { type: 'warning', confirmButtonText: t('projectSettings.delete'), cancelButtonText: t('projectSettings.cancel') }
     )
+    if (disposed || id !== projectId.value) return
+    if (environments.value.length <= 1) {
+      ElMessage.warning(t('projectSettings.env.atLeastOne'))
+      return
+    }
+    const pending = envSaves.get(`${id}:${env.id}`)
+    if (pending) await pending
     if (disposed || id !== projectId.value) return
     await api.deleteEnvironment(id, env.id)
     if (disposed || id !== projectId.value) return
