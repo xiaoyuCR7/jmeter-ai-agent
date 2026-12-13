@@ -257,7 +257,9 @@ async def test_earlier_runs_join_project_history_once(memory, monkeypatch):
 async def api(memory, monkeypatch):
     from app.api import memory_routes
     current = run(memory.tmp_path)
-    monkeypatch.setattr(memory_routes.store, 'get_execution', lambda execution_id: current if execution_id == 'now' else None)
+    async def _get_full(execution_id):
+        return current if execution_id == 'now' else None
+    monkeypatch.setattr(memory_routes.store, 'get_execution_full', _get_full)
     app = FastAPI()
     app.include_router(memory_routes.router)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture') as client:
