@@ -107,7 +107,7 @@ def _skeleton_from_schema(schema: Any, *, depth: int = 0) -> Any:
         schema_type = schema_type[0]
     if schema_type == "object" or "properties" in schema:
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-        required = set(schema.get("required") or []) if isinstance(schema.get("required"), list) else set()
+        required = {k for k in (schema.get("required") or []) if isinstance(k, str)} if isinstance(schema.get("required"), list) else set()
         out: dict[str, Any] = {}
         for key, prop_schema in props.items():
             if not required or key in required:
@@ -191,9 +191,13 @@ async def _read_bounded_body(resp: httpx.Response, *, max_bytes: int) -> bytes:
     decompressor = _make_decompressor(resp)
 
     buf = bytearray()
+    raw_bytes = 0
     async for raw_chunk in resp.aiter_raw():
         if not raw_chunk:
             continue
+        raw_bytes += len(raw_chunk)
+        if raw_bytes > max_bytes:
+            raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
         if decompressor is not None:
             remaining = max_bytes - len(buf) + 1
             try:
@@ -321,10 +325,14 @@ async def _read_bounded_mcp_sse(
                 i = j
         return None
 
+    raw_bytes = 0
     chunk_iter = raw_iter if raw_iter is not None else resp.aiter_raw()
     async for raw_chunk in chunk_iter:
         if not raw_chunk:
             continue
+        raw_bytes += len(raw_chunk)
+        if raw_bytes > max_bytes:
+            raise _MCPResponseSizeLimitError("MCP server response exceeded maximum allowed size")
         if decompressor is not None:
             remaining = max_bytes - total_bytes + 1
             try:
