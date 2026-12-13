@@ -205,7 +205,7 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
 
         try:
             await _persist_test_plan(info)
-        except Exception:
+        except BaseException:
             _release_unregistered_jmx(jmx_path)
             raise
         return info
@@ -376,8 +376,12 @@ async def parse_test_plan(plan_id: str):
         raise HTTPException(status_code=404, detail="JMX file not found")
 
     def _read_and_parse_jmx(path: str):
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            content = raw.decode('utf-16')
+        else:
+            content = raw.decode('utf-8-sig')
         return parse_jmx(content, allow_file_path=False)
 
     try:

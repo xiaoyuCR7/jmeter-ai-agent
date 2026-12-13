@@ -94,11 +94,14 @@ class TrustedHostMiddleware:
             is_loopback_health = is_health_probe and is_loopback
             allowed = (self.allowed_hosts | _LOOPBACK_HOSTS) if is_loopback_health else self.allowed_hosts
             try:
-                parsed = urlsplit('//' + raw_hosts[0]) if len(raw_hosts) == 1 else None
-                valid = parsed is not None and parsed.hostname in allowed and not (
-                    parsed.username is not None or parsed.password is not None
-                    or parsed.path or parsed.query or parsed.fragment)
-                if parsed is not None:
+                raw_host = raw_hosts[0] if len(raw_hosts) == 1 else None
+                if not raw_host or any(ch <= ' ' or ch == '\x7f' for ch in raw_host):
+                    valid = False
+                else:
+                    parsed = urlsplit('//' + raw_host)
+                    valid = parsed.hostname in allowed and not (
+                        parsed.username is not None or parsed.password is not None
+                        or parsed.path or parsed.query or parsed.fragment)
                     parsed.port  # Reject malformed ports as well.
             except ValueError:
                 valid = False
