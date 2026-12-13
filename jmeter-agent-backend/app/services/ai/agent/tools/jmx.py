@@ -241,27 +241,49 @@ async def get_jmx_content(jmx_path: str, offset: int = 0, limit: int = 20000) ->
     except (ValueError, TypeError) as e:
         return {"error": str(e)}
 
-    if not os.path.exists(jmx_path):
+    if not os.path.isfile(jmx_path):
         return {"error": f"JMX file not found: {jmx_path}"}
 
-    try:
-        with open(jmx_path, "r", encoding="utf-8") as f:
-            content = f.read()
-    except (OSError, UnicodeDecodeError) as e:
-        return {"error": f"Failed to read JMX file: {e}"}
-
+    max_read_bytes = 20 * 1024 * 1024
     start = max(0, int(offset or 0))
     cap = max(1, min(int(limit or 20000), 100000))
-    chunk = content[start:start + cap]
-    truncated = (start + len(chunk)) < len(content)
+
+    def _read_paginated() -> tuple[str, int, int]:
+        parts: list[str] = []
+        total_chars = 0
+        end = start + cap
+        with open(jmx_path, "r", encoding="utf-8") as f:
+            size_bytes = os.fstat(f.fileno()).st_size
+            if size_bytes > max_read_bytes:
+                raise ValueError(f"JMX file exceeds size limit ({size_bytes} > {max_read_bytes} bytes)")
+            while True:
+                block = f.read(65536)
+                if not block:
+                    break
+                block_start = total_chars
+                block_end = block_start + len(block)
+                if block_end > start and block_start < end:
+                    slice_from = max(0, start - block_start)
+                    slice_to = min(len(block), end - block_start)
+                    parts.append(block[slice_from:slice_to])
+                total_chars = block_end
+        return "".join(parts), total_chars, size_bytes
+
+    try:
+        import asyncio
+        chunk, total_chars, size_bytes = await asyncio.to_thread(_read_paginated)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        return {"error": f"Failed to read JMX file: {e}"}
+
+    truncated = (start + len(chunk)) < total_chars
     return {
         "jmx_path": jmx_path,
         "content": chunk,
         "offset": start,
         "limit": cap,
-        "total_chars": len(content),
+        "total_chars": total_chars,
         "truncated": truncated,
-        "size_bytes": len(content.encode("utf-8")),
+        "size_bytes": size_bytes,
     }
 
 

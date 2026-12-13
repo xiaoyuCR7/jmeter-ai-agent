@@ -90,9 +90,13 @@ async def recall_project_memory(
         return {"error": "Either execution_id or project_id is required"}
 
     if clean_exec_id:
-        execution = await store.get_execution_full(clean_exec_id)
+        try:
+            execution = await store.get_execution_full(clean_exec_id)
+        except Exception:
+            execution = await asyncio.to_thread(store.get_execution, clean_exec_id)
         if execution is None:
             return {"error": f"Execution not found: {clean_exec_id}"}
+        detail_loaded = bool(getattr(execution, "detail_loaded", True))
         recalled = await analysis_context.recall(execution, query=clean_query)
         proj = execution.project_id or clean_proj_id or ""
         labels = set(getattr(execution.summary, "per_label", None) or {})
@@ -105,7 +109,7 @@ async def recall_project_memory(
             await asyncio.to_thread(experience.relevant, proj, labels, clean_query)
             if proj else []
         )
-        return {
+        result: dict[str, Any] = {
             "scope": "execution",
             "execution_id": execution.id,
             "project_id": proj,
@@ -114,6 +118,12 @@ async def recall_project_memory(
             "hypotheses": [_serialize_hypothesis(h) for h in relevant_hyps],
             "experiences": [experience.view(doc) for doc in lessons],
         }
+        if not detail_loaded:
+            result["incomplete"] = True
+            result["warning"] = (
+                "Execution summary details were not loaded; label-matched hypotheses and experiences may be incomplete."
+            )
+        return result
 
     # Project-level recall
     facts = await fact_ledger.get_project_facts(clean_proj_id, limit=10)

@@ -155,8 +155,9 @@ def _collect_regressions(ev: evidence_service.ExecutionEvidence) -> list[dict[st
     findings: list[dict[str, Any]] = []
     baseline_comp = (ev.baseline or {}).get('baseline') if isinstance(ev.baseline, dict) else None
     if isinstance(baseline_comp, dict):
-        for delta in baseline_comp.get('deltas') or []:
-            if delta.get('is_regression'):
+        raw_deltas = baseline_comp.get('deltas')
+        for delta in raw_deltas if isinstance(raw_deltas, list) else []:
+            if isinstance(delta, dict) and delta.get('is_regression'):
                 findings.append({
                     'kind': 'baseline_overall_regression',
                     'metric': delta.get('metric'),
@@ -164,8 +165,9 @@ def _collect_regressions(ev: evidence_service.ExecutionEvidence) -> list[dict[st
                     'target': delta.get('target'),
                     'delta_pct': delta.get('delta_pct'),
                 })
-        for txn in baseline_comp.get('transactions') or []:
-            if txn.get('is_regression'):
+        raw_txns = baseline_comp.get('transactions')
+        for txn in raw_txns if isinstance(raw_txns, list) else []:
+            if isinstance(txn, dict) and txn.get('is_regression'):
                 findings.append({
                     'kind': 'baseline_transaction_regression',
                     'label': txn.get('label'),
