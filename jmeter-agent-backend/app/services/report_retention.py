@@ -104,38 +104,48 @@ def _has_prunable_jtl(execution) -> bool:
         return False
     if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
         return False
-    return any(
-        os.path.isfile(os.path.join(run_dir, fname)) and not os.path.islink(os.path.join(run_dir, fname))
-        for fname in ('result.jtl', 'stream_metrics.jsonl')
-    )
+    paths = [os.path.join(run_dir, fname) for fname in ('result.jtl', 'stream_metrics.jsonl')]
+    if any(os.path.islink(fpath) for fpath in paths):
+        return False
+    return any(os.path.isfile(fpath) for fpath in paths)
 
 
-def _prune_run(execution, include_jtl: bool) -> int:
+def _prune_run_detailed(execution, include_jtl: bool) -> tuple[int, bool]:
     raw_dir = execution.report_dir or ''
     if _has_symlink_under_root(raw_dir, settings.REPORTS_DIR):
-        return 0
+        return 0, False
     try:
         run_dir = safe_path(raw_dir, [settings.REPORTS_DIR])
     except ValueError:
-        return 0  # A legacy run outside the reports folder is left alone.
+        return 0, False  # A legacy run outside the reports folder is left alone.
     if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
-        return 0
+        return 0, False
     freed = 0
+    jtl_removed_ok = True
     html = os.path.join(run_dir, 'html')
     if os.path.isdir(html) and not os.path.islink(html):
         size = _size(html)
         shutil.rmtree(html, ignore_errors=True)
         freed += size - _size(html)
     if include_jtl:
-        for fname in ('result.jtl', 'stream_metrics.jsonl'):
-            fpath = os.path.join(run_dir, fname)
-            if os.path.isfile(fpath) and not os.path.islink(fpath):
-                size = _size(fpath)
-                try:
-                    os.remove(fpath)
-                    freed += size
-                except OSError as error:
-                    logger.warning('Could not remove %s: %s', fpath, error)
+        raw_paths = [os.path.join(run_dir, fname) for fname in ('result.jtl', 'stream_metrics.jsonl')]
+        if any(os.path.islink(fpath) for fpath in raw_paths):
+            jtl_removed_ok = False
+        else:
+            for fpath in raw_paths:
+                if os.path.isfile(fpath):
+                    size = _size(fpath)
+                    try:
+                        os.remove(fpath)
+                        freed += size
+                    except OSError as error:
+                        jtl_removed_ok = False
+                        logger.warning('Could not remove %s: %s', fpath, error)
+    return freed, jtl_removed_ok
+
+
+def _prune_run(execution, include_jtl: bool) -> int:
+    freed, _ = _prune_run_detailed(execution, include_jtl)
     return freed
 
 
@@ -327,19 +337,26 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
             continue
         if _as_naive_utc(ended) > cutoff:
             continue
+        protected = await _protected()
+        if execution.id in protected:
+            continue
         effective_include_jtl = include_jtl
+        marked_pruned = False
         if include_jtl:
             jtl_eligible = await asyncio.to_thread(_has_prunable_jtl, execution)
             if jtl_eligible:
                 from app.services.ai.memory.fact_ledger import fact_ledger
                 try:
-                    await fact_ledger.mark_pruned(execution.id, raise_on_error=True)
+                    marked_pruned = bool(await fact_ledger.mark_pruned(execution.id, raise_on_error=True))
                 except Exception as err:
                     logger.warning('Could not mark fact %s as pruned; keeping JTL: %s', execution.id, err)
                     effective_include_jtl = False
             else:
                 effective_include_jtl = False
-        released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
+        released, jtl_removed_ok = await asyncio.to_thread(_prune_run_detailed, execution, effective_include_jtl)
+        if marked_pruned and not jtl_removed_ok:
+            from app.services.ai.memory.fact_ledger import fact_ledger
+            await fact_ledger.unmark_pruned(execution.id)
         if released:
             pruned, freed = pruned + 1, freed + released
     reports_root_resolved = Path(settings.REPORTS_DIR).resolve()
@@ -367,7 +384,7 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
     if db_execs_ok and db_plans_ok:
         orphan_pruned, orphan_freed = await asyncio.to_thread(
             _prune_orphan_dirs,
-            set(executions_by_id.keys()) | protected | plan_protected_dirs,
+            set(executions_by_id.keys()) | set(store.executions.keys()) | protected | plan_protected_dirs,
             cutoff,
             include_jtl=include_jtl,
             reports_root=str(reports_root_resolved),
