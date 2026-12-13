@@ -45,6 +45,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.core.config import settings
+from datetime import datetime, timezone
 from app.core.time import utc_now_naive
 from app.services.http_safety import (
     CLOUD_METADATA_IPS,
@@ -273,6 +274,12 @@ def _execution_callback_meta(execution) -> tuple[Optional[str], Optional[str]]:
     return url, (str(tag) if tag else None)
 
 
+def _naive_utc(dt) -> datetime:
+    if dt.tzinfo is None:
+        return dt
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 async def build_payload(event: str, execution) -> dict:
     plan = store.get_test_plan(execution.test_plan_id) if execution.test_plan_id else None
     payload = {
@@ -286,7 +293,7 @@ async def build_payload(event: str, execution) -> dict:
         'status': execution.status.value,
         'start_time': execution.start_time.isoformat() if execution.start_time else None,
         'end_time': execution.end_time.isoformat() if execution.end_time else None,
-        'duration_seconds': (round((execution.end_time - execution.start_time).total_seconds(), 1)
+        'duration_seconds': (round((_naive_utc(execution.end_time) - _naive_utc(execution.start_time)).total_seconds(), 1)
                              if execution.start_time and execution.end_time else None),
     }
     _, callback_tag = _execution_callback_meta(execution)
@@ -790,7 +797,6 @@ def config_warnings() -> list[str]:
             warnings.append(f'{env_name} is not an http(s) URL; deliveries will fail')
         elif parts.scheme == 'http' and not local:
             warnings.append(f'{env_name} sends notifications to {host} over plain http; use https')
-
     if (settings.FEISHU_WEBHOOK_URL or '').strip() and not (settings.FEISHU_WEBHOOK_SECRET or '').strip():
         warnings.append('FEISHU_WEBHOOK_SECRET is not set: Feishu custom bot signatures are disabled')
     return warnings

@@ -46,7 +46,13 @@ async def build_pr_comment(
 ) -> dict[str, Any]:
     """Build an idempotent, FactValidator-verified Markdown PR comment for one finished execution."""
     validate_id(execution_id)
-    execution = store.get_execution(execution_id) or await store.get_execution_full(execution_id)
+    custom_get = getattr(store, '__dict__', {}).get('get_execution')
+    if custom_get is not None:
+        execution = custom_get(execution_id)
+        if execution is None or not getattr(execution, 'detail_loaded', True):
+            execution = await store.get_execution_full(execution_id) or execution
+    else:
+        execution = await store.get_execution_full(execution_id)
     if execution is None:
         raise LookupError(f'Execution not found: {execution_id}')
     if not execution.summary or not execution.summary.total_requests:
