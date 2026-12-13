@@ -106,12 +106,13 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
 
     conversation = list(messages)
     results: list[ToolResult] = []
-    text, concluded, reminded, rounds = '', False, False, 0
+    text, concluded, reminded, rounds, last_reply_empty = '', False, False, 0, False
 
     def finish(success, error=None, category=None) -> LoopResult:
         return LoopResult(success, text, results, error, category, rounds)
 
     for rounds in range(1, max_rounds + 1):
+        last_reply_empty = False
         try:
             response = await adapter.chat_with_tools(
                 adapter._truncate_messages(conversation, max_tokens=input_budget), schemas,
@@ -180,6 +181,7 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
                 break
         elif not (response.text or '').strip():
             # A thinking model that ran out of budget returns nothing; that is not a conclusion.
+            last_reply_empty = True
             logger.warning('Empty model reply in round %s', rounds)
         elif require_tool and not results and not reminded and rounds < max_rounds:
             # A model often opens by saying what it will do. Asking again costs far less than failing.
@@ -210,4 +212,6 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
     last = results[unrecovered[-1]] if unrecovered else None
     if last is not None:
         return finish(False, last.error, last.error_category or ErrorCategory.TOOL_ERROR)
+    if last_reply_empty:
+        return finish(False, 'The model did not answer', ErrorCategory.TOOL_ERROR)
     return finish(False, 'Stopped before the model finished', ErrorCategory.TOOL_ERROR)
