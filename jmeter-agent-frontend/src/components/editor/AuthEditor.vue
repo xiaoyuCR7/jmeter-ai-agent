@@ -58,7 +58,8 @@ const entries = computed({
     const list = props.modelValue['AuthManager.auth_list']
     if (!Array.isArray(list)) return []
     return list.map((item: any) => ({
-      _elementType: 'Authorization',
+      ...item,
+      _elementType: item._elementType || 'Authorization',
       _name: item._name || '',
       'Authorization.url': item['Authorization.url'] || '',
       'Authorization.username': item['Authorization.username'] || '',

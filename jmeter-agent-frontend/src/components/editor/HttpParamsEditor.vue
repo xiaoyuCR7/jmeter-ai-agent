@@ -48,11 +48,12 @@ const params = computed({
     const list = props.modelValue['__http_params']
     if (!Array.isArray(list)) return []
     return list.map((item: any) => ({
-      _elementType: 'HTTPArgument',
+      ...item,
+      _elementType: item._elementType || 'HTTPArgument',
       _name: item._name || item['Argument.name'] || '',
       'Argument.name': item['Argument.name'] || '',
       'Argument.value': item['Argument.value'] || '',
-      'Argument.metadata': item['Argument.metadata'] || '=',
+      'Argument.metadata': item['Argument.metadata'] ?? '=',
       'HTTPArgument.always_encode': item['HTTPArgument.always_encode'] || false,
       'HTTPArgument.use_equals': item['HTTPArgument.use_equals'] !== false,
     }))
@@ -85,6 +86,10 @@ function removeParam(index: number) {
 
 // A cell edit replaces the list, so the change reaches the plan (editing the getter's copy did not).
 function updateCell(index: number, field: string, value: any) {
-  params.value = params.value.map((item: any, i: number) => i === index ? { ...item, [field]: value } : item)
+  params.value = params.value.map((item: any, i: number) =>
+    i === index
+      ? { ...item, [field]: value, ...(field === 'Argument.name' ? { _name: value } : {}) }
+      : item
+  )
 }
 </script>
