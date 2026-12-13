@@ -165,7 +165,7 @@ async function download(plan: any) {
       ElMessage.error(L('下载失败', 'Download failed'))
     }
   } finally {
-    downloadingIds.delete(planId)
+    if (gen === projectGen) downloadingIds.delete(planId)
   }
 }
 
