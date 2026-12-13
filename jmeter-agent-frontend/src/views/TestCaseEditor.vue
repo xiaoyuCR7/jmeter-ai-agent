@@ -670,12 +670,25 @@ function parseTreeToEndpoints(tree: any) {
 }
 
 // === Handlers ===
-function handleEnvChange(envId: string) {
+let envSwitchSeq = 0
+async function handleEnvChange(envId: string) {
+  const prevEnvId = activeEnvId.value
+  const prevEnv = activeEnv.value
+  const targetProjectId = projectId.value
+  const seq = ++envSwitchSeq
   activeEnvId.value = envId
   const found = envList.value.find(e => e.id === envId)
   activeEnv.value = found || null
-  if (projectId.value) {
-    api.setActiveEnvironment(projectId.value, envId).catch(() => {})
+  if (targetProjectId) {
+    try {
+      await api.setActiveEnvironment(targetProjectId, envId)
+    } catch (e: any) {
+      if (!disposed && seq === envSwitchSeq && projectId.value === targetProjectId) {
+        activeEnvId.value = prevEnvId
+        activeEnv.value = prevEnv
+        ElMessage.error(e?.response?.data?.detail || e?.message || t('editor.message.saveFailed', { msg: '' }))
+      }
+    }
   }
 }
 
@@ -779,6 +792,11 @@ async function handleSave() {
     }
     // Refresh local state
     treeData.value = tree
+    if (Array.isArray(tree.children) && tree.children.length > 0) {
+      for (const ep of endpoints.value.values()) {
+        ep._sourceId = ep.id
+      }
+    }
     const findThreadGroup = (nodes: any[]): any => {
       for (const node of nodes) {
         if (isThreadGroup(node)) return node
