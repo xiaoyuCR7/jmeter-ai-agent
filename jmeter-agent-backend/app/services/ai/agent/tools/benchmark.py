@@ -176,8 +176,17 @@ async def _submit_jmeter_with_production_confirmation(
     headless_or_policy = settings.DEPLOY_MODE == "headless" or bool((settings.POLICY_FILE or "").strip())
     shown = approved_details.get() or {}
     submit_kwargs["confirm_production"] = bool(shown.get("production_approved"))
+    def _file_sha256(target: Path) -> str | None:
+        if not target.is_file():
+            return None
+        digest = hashlib.sha256()
+        with target.open("rb") as fh:
+            while chunk := fh.read(65536):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     jmx_file = Path(jmx_path)
-    approved_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest() if jmx_file.is_file() else None
+    approved_digest = await asyncio.to_thread(_file_sha256, jmx_file)
     try:
         return await execution_lifecycle.submit(jmx_path, **submit_kwargs)
     except ProductionRunNeedsConfirmation as error:
@@ -214,11 +223,11 @@ async def _submit_jmeter_with_production_confirmation(
             )
             raise ValueError(f"{error} {reason}") from error
         if approved_digest is not None:
-            if not jmx_file.is_file():
+            current_digest = await asyncio.to_thread(_file_sha256, jmx_file)
+            if current_digest is None:
                 raise ValueError(
                     "Test plan file disappeared while awaiting production confirmation; re-approval is required."
                 ) from error
-            current_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest()
             if current_digest != approved_digest:
                 raise ValueError(
                     "Test plan content changed while awaiting production confirmation; re-approval is required."
@@ -461,18 +470,22 @@ async def generate_mcp_test_plan(
         pinned_ips=resolved_ips,
         test_name=plan_name,
     )
-    lint_issues = jmx_lint.lint(xml_text)
-    if lint_issues:
-        raise ValueError(f"Generated MCP JMX failed jmx_lint: {lint_issues[:3]}")
-    if script_risk.scan(xml_text.encode("utf-8")):
-        raise ValueError("Generated MCP JMX must remain zero-Groovy / zero-script")
-
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", plan_name).strip("_")[:40] or "mcp_plan"
-    plan_dir = Path(settings.TEST_PLANS_DIR).resolve() / pid
-    plan_dir.mkdir(parents=True, exist_ok=True)
     plan_id = uuid.uuid4().hex
-    jmx_path = plan_dir / f"mcp_{slug}_{plan_id[:8]}.jmx"
-    jmx_path.write_text(xml_text, encoding="utf-8")
+
+    def _validate_and_write_mcp_jmx() -> Path:
+        lint_issues = jmx_lint.lint(xml_text)
+        if lint_issues:
+            raise ValueError(f"Generated MCP JMX failed jmx_lint: {lint_issues[:3]}")
+        if script_risk.scan(xml_text.encode("utf-8")):
+            raise ValueError("Generated MCP JMX must remain zero-Groovy / zero-script")
+        plan_dir = Path(settings.TEST_PLANS_DIR).resolve() / pid
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        out_path = plan_dir / f"mcp_{slug}_{plan_id[:8]}.jmx"
+        out_path.write_text(xml_text, encoding="utf-8")
+        return out_path
+
+    jmx_path = await asyncio.to_thread(_validate_and_write_mcp_jmx)
 
     plan = await execution_lifecycle.register_plan(
         TestPlanInfo(

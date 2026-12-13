@@ -23,8 +23,15 @@ def _jtl(execution) -> str:
 
 def _rows(jtl_path: str):
     """(row, timeStamp, elapsed) for each readable sample."""
-    with open(jtl_path, encoding='utf-8', errors='replace', newline='') as file:
-        for row in csv.DictReader(file):
+    with open(jtl_path, encoding='utf-8-sig', errors='replace', newline='') as file:
+        reader = csv.DictReader(line.replace('\x00', '') for line in file)
+        while True:
+            try:
+                row = next(reader)
+            except StopIteration:
+                break
+            except csv.Error:
+                continue
             try:
                 yield row, int(row.get('timeStamp') or 0), int(row.get('elapsed') or 0)
             except ValueError:
