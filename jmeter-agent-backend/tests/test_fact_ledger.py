@@ -433,7 +433,7 @@ async def test_analysis_context_preparation_failure_stops_before_model_and_keeps
              'recall': AsyncMock(return_value=module.analysis_context.Recall())}
     calls.update({key: Mock(return_value='context') for key in ['heuristics', 'base_task']})
     monkeypatch.setattr(provenance, 'load_execution_scope', calls['scope'])
-    monkeypatch.setattr('app.services.storage.store.get_execution', lambda execution_id: SimpleNamespace())
+    monkeypatch.setattr('app.services.storage.store.peek_execution', lambda execution_id: SimpleNamespace())
     monkeypatch.setattr(module.analysis_context, 'recall', calls['recall'])
     monkeypatch.setattr(module, 'get_heuristics_prompt', calls['heuristics'])
     agent._build_base_task = calls['base_task']
