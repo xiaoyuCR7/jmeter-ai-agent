@@ -121,6 +121,11 @@ async def test_unconfigured_projects_tell_the_model_evidence_is_missing(monkeypa
     evidence = await sm.evidence_for(SimpleNamespace(project_id='p'), summary_with_timeline([1]))
     assert evidence == {'status': 'not_configured'}
     assert '【假设】' in sm.format_for_prompt(evidence)
+    owned = sm.format_for_prompt(evidence)
+    assert 'GC、连接池' in owned
+    public = sm.format_for_prompt(evidence, operator_owns_target=False)
+    assert '【假设】' in public and '公开示例' in public and '不要建议部署服务端监控' in public
+    assert '并建议需要采集的服务端指标' not in public
 
 
 def test_prompt_lists_values_saturation_and_correlation():

@@ -206,6 +206,27 @@ async def test_a_rewritten_report_replaces_what_the_earlier_one_proposed(memory,
 
 
 @pytest.mark.asyncio
+async def test_grounding_does_not_withdraw_a_hypothesis_the_model_restated(memory, monkeypatch):
+    """Hiding a restated hypothesis from the report is not the model taking it back."""
+    from app.models.schemas import ReportAnalysis
+    from app.services import post_run
+    from app.services.ai import memory as ledgers
+    monkeypatch.setattr(ledgers, 'hypothesis_ledger', memory.hypotheses)
+    await record_report('run', [{'statement': '把并发提高到 10', 'category': 'recommendation'},
+                                {'statement': '搜索在排队', 'category': 'bottleneck'}])
+    analysis = ReportAnalysis(overall_assessment='a', conclusion='b', hypotheses=[
+        {'statement': '搜索是固定开销', 'category': 'bottleneck'}])
+    object.__setattr__(analysis, '_hypotheses_hidden_by_grounding', [
+        {'statement': '把并发提高到 10', 'category': 'recommendation'}])
+    await post_run.record_hypotheses(SimpleNamespace(id='run', ai_analysis=analysis), SimpleNamespace(
+        module='plan', version='unknown', test_type='baseline', per_label={'GET /orders': {}}, project_id='p'))
+    status = {hyp.statement: hyp for hyp in await memory.hypotheses.list_for_project('p')}
+    assert status['把并发提高到 10'].status == HypothesisStatus.UNTESTED
+    assert status['搜索是固定开销'].status == HypothesisStatus.UNTESTED
+    assert status['搜索在排队'].status == HypothesisStatus.DEPRECATED
+
+
+@pytest.mark.asyncio
 async def test_a_report_retires_the_open_hypothesis_it_says_it_restates(memory, monkeypatch):
     from app.services.ai import memory as ledgers
     monkeypatch.setattr(ledgers, 'hypothesis_ledger', memory.hypotheses)

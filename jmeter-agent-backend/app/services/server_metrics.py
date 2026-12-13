@@ -646,8 +646,12 @@ async def evidence_for(execution, summary: DetailedTestSummary, *, force_refresh
     return result
 
 
-def format_for_prompt(evidence: Optional[dict]) -> str:
+def format_for_prompt(evidence: Optional[dict], *, operator_owns_target: bool = True) -> str:
     if not evidence or evidence.get('status') == 'not_configured':
+        if not operator_owns_target:
+            return ('## 服务端指标\n未配置服务端监控。目标是公开示例接口，操作者不能在对端采集 CPU、内存、GC 或连接池。'
+                    '根因只能由客户端数据推测，必须以【假设】形式给出。'
+                    '建议只谈这份计划的负载和已经测到的客户端结果，不要建议部署服务端监控或提高并发。')
         return ('## 服务端指标\n未配置服务端监控。根因只能由客户端数据推测，必须以【假设】形式给出，'
                 '并建议需要采集的服务端指标（CPU、内存、GC、连接池、慢查询等）。')
     if evidence.get('status') == 'error':

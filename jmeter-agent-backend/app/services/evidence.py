@@ -41,6 +41,9 @@ class ExecutionEvidence(BaseModel):
     throughput_cap: Optional[float] = None  # requests/s the plan's throughput timers allow
     git_context: Optional[dict[str, Any]] = None
     streaming_metrics: Optional[dict[str, Any]] = None
+    # Hosts the JMX called, and each measured sampler with whether it succeeded.
+    target_hosts: list[str] = []
+    request_outcomes: list[dict[str, Any]] = []
 
 
 CONFIGURED_LOAD_FIELDS = ('test_type', 'concurrent_users', 'ramp_up_seconds', 'duration_seconds', 'target_rps',
@@ -231,6 +234,9 @@ async def build_evidence(execution, summary: DetailedTestSummary, *, force_refre
     configured = configured_load_view(merged_load) if config or merged_load else None
     recorded = {key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config and load_note else None
     sm_dict = summary.streaming_metrics.model_dump() if summary.streaming_metrics is not None else None
+    from app.services.analysis_grounding import request_outcomes, target_hosts
+    hosts = target_hosts(snapshot if isinstance(snapshot, dict) else None, content if is_jmx else b'')
+    outcomes = request_outcomes(summary, content if is_jmx else b'')
     return ExecutionEvidence(
         unrun_requests=_unrun_requests(content, summary) if (is_jmx and summary.total_requests) else [],
         throughput_cap=requirement_service.throughput_cap(plan_path) if is_jmx else None,
@@ -239,7 +245,8 @@ async def build_evidence(execution, summary: DetailedTestSummary, *, force_refre
         configured_load=configured, recorded_load=recorded, load_note=load_note or None,
         load_generator=_load_generator(get('resource_snapshot_pre'), get('resource_snapshot_post')),
         requirements=requirement_service.evaluate_run(stored, summary, plan_path if is_jmx else None),
-        baseline=history, server_metrics=server, git_context=git_meta, streaming_metrics=sm_dict)
+        baseline=history, server_metrics=server, git_context=git_meta, streaming_metrics=sm_dict,
+        target_hosts=hosts, request_outcomes=outcomes)
 
 
 def _load_generator(before: Optional[dict], after: Optional[dict]) -> Optional[dict]:
@@ -285,11 +292,15 @@ def _format_load_generator(machine: Optional[dict]) -> str:
 
 
 def format_for_prompt(evidence: ExecutionEvidence) -> str:
+    from app.services.analysis_grounding import is_public_demo, public_demo_note, succeeded_request_note
     load = evidence.configured_load
+    owns_target = not is_public_demo(evidence.target_hosts)
     return '\n\n'.join(filter(None, [
         f'## 配置负载（这次运行的 JMX；登记值不同时以这里为准）\n{json.dumps(load, ensure_ascii=False)}' if load else '',
         evidence.load_note or '',
         _rate_limit_note(evidence.run, load, evidence.server_metrics),
+        succeeded_request_note(evidence.request_outcomes),
+        public_demo_note(evidence.target_hosts, load),
         _format_planned_load(evidence.planned_load),
         _format_pacing(evidence.throughput_cap),
         _format_unrun(evidence.unrun_requests),
@@ -299,7 +310,7 @@ def format_for_prompt(evidence: ExecutionEvidence) -> str:
         run_diagnostics.format_for_prompt(evidence.run),
         _format_streaming_metrics(evidence.streaming_metrics),
         baseline_compare.format_for_prompt(evidence.baseline),
-        server_metrics.format_for_prompt(evidence.server_metrics),
+        server_metrics.format_for_prompt(evidence.server_metrics, operator_owns_target=owns_target),
         _format_git(evidence.git_context),
     ]))
 
