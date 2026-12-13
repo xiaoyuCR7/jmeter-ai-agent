@@ -375,7 +375,10 @@ def _matching_labels(summary: DetailedTestSummary, transaction: str,
 def _finite_float(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
     return fval if math.isfinite(fval) else None
 
 
@@ -550,7 +553,12 @@ def _throughput_cap_cached(content: bytes) -> Optional[float]:
             continue
         mode = next((p.text for p in timer if p.get('name') == 'calcMode'), None) or '0'
         # Mode 0 paces each thread on its own; the others share the rate among the active threads.
-        caps.append(per_minute / 60 * (threads if mode.strip() == '0' and threads else 1))
+        try:
+            cap = per_minute / 60 * (threads if mode.strip() == '0' and threads else 1)
+        except OverflowError:
+            continue
+        if math.isfinite(cap) and cap > 0:
+            caps.append(cap)
     for timer in root.iter('PreciseThroughputTimer'):
         if timer.get('enabled') == 'false':
             continue

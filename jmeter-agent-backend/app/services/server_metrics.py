@@ -475,7 +475,12 @@ def store_cache(report_dir: Optional[str], raw: dict, *, generation: Optional[in
 # ── Analysis ─────────────────────────────────────────────────
 
 def _is_finite_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _pearson(xs: list[float], ys: list[float]) -> Optional[float]:
@@ -567,7 +572,7 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
                 'corr_points': 0, 'corr_strong': False,
             }
             sat = metric.get('saturation')
-            if isinstance(sat, (int, float)) and not isinstance(sat, bool) and math.isfinite(sat):
+            if _is_finite_number(sat):
                 row['above_saturation_pct'] = round(
                     sum(v >= sat for v in values) / len(values) * 100, 1)
             else:
