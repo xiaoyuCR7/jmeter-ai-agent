@@ -103,8 +103,9 @@ def _sampler_hosts(content) -> tuple[list[str], bool]:
     """Hosts each enabled sampler calls, and whether any of those hosts is unresolved.
 
     A defaults host counts only when a sampler leaves its domain empty and inherits it.
-    Defaults apply inside that element's following hashTree and to later siblings in the
-    same hashTree. A nested scope does not leak its defaults into a sibling scope.
+    Every defaults element in one scope is collected before samplers in that scope are
+    resolved, so a later defaults element still covers an earlier sampler. A nested scope
+    starts from its parent defaults and does not leak its own defaults to a sibling.
     An explicit sampler domain replaces the defaults. ``${host}`` is unresolved.
     A disabled element and the hashTree that follows it are skipped, matching JMeter.
     """
@@ -128,8 +129,7 @@ def _sampler_hosts(content) -> tuple[list[str], bool]:
             unresolved = True
             found.append(chosen)
 
-    def scan(element: ET.Element, inherited: str) -> None:
-        domain = inherited
+    def _pairs(element: ET.Element):
         children = list(element)
         index = 0
         while index < len(children):
@@ -138,25 +138,38 @@ def _sampler_hosts(content) -> tuple[list[str], bool]:
             if not _enabled(child):
                 index += 2 if followed else 1
                 continue
-            tag = _local_tag(child.tag)
-            if tag == 'hashTree':
-                scan(child, domain)
-                index += 1
+            tree = children[index + 1] if followed else None
+            yield child, tree
+            index += 2 if followed else 1
+
+    def scope_domain(element: ET.Element, inherited: str) -> str:
+        """Last HTTP defaults domain in this scope. Nested scopes are not included."""
+        domain = inherited
+        for child, _tree in _pairs(element):
+            if _local_tag(child.tag) == 'hashTree':
                 continue
             if _is_http_defaults(child):
                 stated = _prop_text(child, 'HTTPSampler.domain')
                 if stated:
                     domain = stated
-            elif tag in _HTTP_SAMPLERS:
+        return domain
+
+    def scan(element: ET.Element, inherited: str) -> None:
+        # JMeter applies every defaults element in a scope, including one that
+        # follows a sampler, before those samplers run.
+        domain = scope_domain(element, inherited)
+        for child, tree in _pairs(element):
+            tag = _local_tag(child.tag)
+            if tag == 'hashTree':
+                scan(child, domain)
+                continue
+            if tag in _HTTP_SAMPLERS:
                 path = _prop_text(child, 'HTTPSampler.path')
                 own = _prop_text(child, 'HTTPSampler.domain')
                 chosen = path if _absolute_url(path) else (own or domain)
                 note(chosen)
-            if followed:
-                scan(children[index + 1], domain)
-                index += 2
-            else:
-                index += 1
+            if tree is not None:
+                scan(tree, domain)
 
     scan(root, '')
     return found, unresolved
@@ -276,8 +289,9 @@ def _doubt_clauses(text: str) -> list[str]:
 def doubts_successful_request(text: str, outcomes: list[dict]) -> bool:
     """Drop only when the illegal/undefined/misconfigured wording is about a request that succeeded.
 
-    A clause that names no request continues the request named just before it
-    (``GET /api/unknown，路径未定义``). A clause that names a failed request keeps the item.
+    A clause that names no request and no method continues the request named just before it
+    (``GET /api/unknown，路径未定义``). A different method does not inherit that request
+    (``GET /api/users succeeded, POST is misconfigured``). A failed request keeps the item.
     """
     if not text or not _PATH_DOUBT.search(text):
         return False
@@ -286,8 +300,33 @@ def doubts_successful_request(text: str, outcomes: list[dict]) -> bool:
     subject: list[dict] = []
     for clause in _doubt_clauses(text):
         named = [item for item in outcomes if _mentions(clause, item)]
+        methods = list(dict.fromkeys(item.upper() for item in _METHOD_WORD.findall(clause)))
         if named:
             subject = named
+        elif methods:
+            # A different method does not continue the previous request.
+            # Bind it to the path already named, or keep the diagnosis unresolved.
+            previous_methods = {(item.get('method') or '').upper() for item in subject}
+            if subject and previous_methods and set(methods).issubset(previous_methods):
+                pass
+            else:
+                paths = []
+                for item in subject:
+                    path = (item.get('path') or '').split('?', 1)[0]
+                    if path and path not in paths:
+                        paths.append(path)
+                resolved = []
+                for method in methods:
+                    matched = False
+                    for path in paths:
+                        hits = [item for item in outcomes
+                                if (item.get('method') or '').upper() == method
+                                and (item.get('path') or '').split('?', 1)[0] == path]
+                        resolved.extend(hits)
+                        matched = matched or bool(hits)
+                    if not matched:
+                        resolved.append({'method': method, 'path': '', 'succeeded': False})
+                subject = resolved
         if not _PATH_DOUBT.search(clause):
             continue
         if any(not item.get('succeeded') for item in subject):

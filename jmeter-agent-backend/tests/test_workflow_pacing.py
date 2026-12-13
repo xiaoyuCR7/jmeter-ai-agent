@@ -121,6 +121,22 @@ def test_a_duration_after_a_response_time_goal_is_kept():
     # "运行 5 个用户" is a user count. The 10-minute gap is not the run length, so main leaves duration unset.
     paced = '响应时间小于 2 秒，运行 5 个用户，每次请求间隔 10 分钟'
     assert 'duration_seconds' not in workflow_agent.stated_load(paced)
+    assert 'duration_seconds' not in workflow_agent.stated_load(
+        'response time below 2 seconds, run for 5 users, with a 10 minute interval')
+    assert 'duration_seconds' not in workflow_agent.stated_load(
+        '响应时间小于 2 秒，持续 5 个用户，每次请求间隔 10 分钟')
+    assert 'duration_seconds' not in workflow_agent.stated_load(
+        'response time below 2 seconds, hold for 5 users, with a 10 minute interval')
+    assert workflow_agent.stated_load('持续 60 秒')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('持续运行 60 秒')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('run for 60 seconds')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('response time below 2 seconds, run for 60 seconds')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('目标响应时间小于 500ms，并且持续 60 秒')['duration_seconds'] == 60
+    assert 'duration_seconds' not in workflow_agent.stated_load('目标响应时间小于 2 秒')
+    assert 'duration_seconds' not in workflow_agent.stated_load('response time for 2 seconds')
+    assert workflow_agent.stated_load('for 1 minute, response time below 2 seconds')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('1 minute 30 seconds')['duration_seconds'] == 90
+    assert workflow_agent.stated_load('运行 60 分钟')['duration_seconds'] == 3600
     # A paraphrased quote still cannot invent a duration the goal never stated.
     invented = workflow_agent.stated_load('只测连通', {'duration_seconds': 60, 'quote': '持续 60 秒'})
     assert 'duration_seconds' not in invented

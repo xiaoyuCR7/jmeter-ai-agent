@@ -364,6 +364,52 @@ async def test_reanalyze_updates_hypotheses_only_after_the_report_is_saved(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_reanalyze_does_not_record_hypotheses_if_the_run_disappears_during_load(tmp_path, monkeypatch):
+    from datetime import datetime
+    from app.models.schemas import ReportAnalysis
+    from app.services import execution_lifecycle
+    from app.services.ai.memory import fact_ledger
+
+    exec_info = TestExecutionInfo(
+        id="exec-gone",
+        project_id="proj-1",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        report_dir=str(tmp_path),
+        status=TestExecutionStatus.COMPLETED,
+        start_time=datetime(2026, 1, 1, 10, 0, 0),
+        report_status="running",
+    )
+    loaded = {"done": False}
+    recorded = []
+
+    async def fake_write_analysis(execution, _ai_model, _lang):
+        execution.ai_analysis = ReportAnalysis(analysis_status="completed", overall_assessment="ok", conclusion="ok")
+        return True
+
+    async def fake_load(_eid):
+        loaded["done"] = True
+        return SimpleNamespace(project_id="proj-1", module="plan-1")
+
+    async def fake_full(_eid):
+        return None if loaded["done"] else exec_info
+
+    async def fake_record(_execution, _fact):
+        recorded.append("record")
+
+    monkeypatch.setattr(post_run, "_write_analysis", fake_write_analysis)
+    monkeypatch.setattr(execution_lifecycle, "persist_execution", AsyncMock())
+    monkeypatch.setattr(post_run, "record_hypotheses", fake_record)
+    monkeypatch.setattr(fact_ledger, "load", fake_load)
+    monkeypatch.setattr(post_run.store, "get_execution_full", fake_full)
+    monkeypatch.setattr(post_run.execution_lifecycle, "emit", AsyncMock())
+
+    await post_run._reanalyze(exec_info, ai_model=None)
+    assert loaded["done"] is True
+    assert recorded == []
+
+
+@pytest.mark.asyncio
 async def test_start_reanalysis_rejects_mismatched_project_or_plan_identity(monkeypatch):
     from unittest.mock import AsyncMock
     from app.services import execution_lifecycle, post_run

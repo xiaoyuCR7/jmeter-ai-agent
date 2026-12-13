@@ -502,6 +502,7 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
                         fact
                         and fact.project_id == execution.project_id
                         and fact.module == execution.test_plan_id
+                        and _same_execution(await store.get_execution_full(execution.id))
                     ):
                         await record_hypotheses(execution, fact)
                 except Exception as error:

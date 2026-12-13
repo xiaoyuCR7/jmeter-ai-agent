@@ -210,6 +210,14 @@ def test_a_failed_request_in_the_same_item_keeps_the_diagnosis():
     ]
     grounded = ground.ground_report(report(error_analysis=kept), outcomes=found, hosts=['api.shop.test'], load=LOAD)
     assert grounded.error_analysis == kept
+    method_only = [
+        'GET /api/users succeeded, POST is misconfigured',
+        'GET /api/users succeeded; POST is misconfigured',
+        'GET /api/users succeeded，POST 配错',
+        'GET /api/users succeeded，POST 路径未定义',
+    ]
+    grounded = ground.ground_report(report(error_analysis=method_only), outcomes=found, hosts=['api.shop.test'], load=LOAD)
+    assert grounded.error_analysis == method_only
     unknown = 'GET /api/unknown 路径存在但未定义语义，若为非法路径却返回2xx'
     grounded = ground.ground_report(report(risk_areas=[unknown]), outcomes=outcomes(), hosts=['reqres.in'], load=LOAD)
     assert unknown not in grounded.risk_areas
@@ -301,6 +309,25 @@ def test_thread_group_defaults_do_not_leak_into_a_sibling_group():
       </hashTree>
     </hashTree></jmeterTestPlan>'''
     assert ground.target_hosts({}, plan) == ['reqres.in', 'api.shop.test']
+    later = '''<jmeterTestPlan><hashTree>
+      <ConfigTestElement guiclass="HttpDefaultsGui" testclass="ConfigTestElement" enabled="true" testname="Outer">
+        <stringProp name="HTTPSampler.domain">reqres.in</stringProp>
+      </ConfigTestElement>
+      <hashTree/>
+      <ThreadGroup enabled="true" testname="A"/>
+      <hashTree>
+        <HTTPSamplerProxy enabled="true" testname="Early">
+          <stringProp name="HTTPSampler.domain"></stringProp>
+          <stringProp name="HTTPSampler.path">/api/unknown</stringProp>
+        </HTTPSamplerProxy>
+        <hashTree/>
+        <ConfigTestElement guiclass="HttpDefaultsGui" testclass="ConfigTestElement" enabled="true" testname="Later">
+          <stringProp name="HTTPSampler.domain">api.shop.test</stringProp>
+        </ConfigTestElement>
+        <hashTree/>
+      </hashTree>
+    </hashTree></jmeterTestPlan>'''
+    assert ground.target_hosts({}, later) == ['api.shop.test']
     query = '''<jmeterTestPlan><hashTree>
       <HTTPSamplerProxy enabled="true" testname="Get">
         <stringProp name="HTTPSampler.domain">httpbin.org</stringProp>
