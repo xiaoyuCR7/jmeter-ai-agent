@@ -147,6 +147,7 @@ async function load() {
 
 function selectSearch(item: CapacitySearch) {
   requestSeq += 1
+  loading.value = false
   stopPolling()
   current.value = item
   if (item.status === 'running') {
@@ -230,6 +231,7 @@ async function cancel() {
     if (disposed || cSeq !== cancelSeq || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
     if (data.status !== 'running') {
       requestSeq += 1
+      loading.value = false
       stopPolling()
     }
     current.value = data
@@ -243,15 +245,18 @@ async function cancel() {
   }
 }
 
-watch(() => [props.modelValue, props.plan?.id], ([open]) => {
+watch(() => [props.modelValue, props.plan?.id], ([open, nextPlanId], prev) => {
+  const prevPlanId = prev?.[1]
   startSeq += 1
   cancelSeq += 1
   loading.value = false
   starting.value = false
   cancelling.value = false
   stopPolling()
-  history.value = []
-  current.value = null
+  if (nextPlanId !== prevPlanId) {
+    history.value = []
+    current.value = null
+  }
   if (open && props.plan) {
     load()
   } else {
