@@ -367,6 +367,7 @@ def inspect_git_changes(
         )
         if names_out.endswith(_TRUNCATION_SUFFIX):
             names_out = names_out[:-len(_TRUNCATION_SUFFIX)]
+            names_out = names_out.rsplit('\n', 1)[0] if '\n' in names_out else ''
         changed_files = [line.strip() for line in names_out.splitlines() if line.strip()][:MAX_CHANGED_FILES]
         diff_stat = _clip_utf8(
             _run_git_readonly(
@@ -389,6 +390,7 @@ def inspect_git_changes(
         )
         if names_out.endswith(_TRUNCATION_SUFFIX):
             names_out = names_out[:-len(_TRUNCATION_SUFFIX)]
+            names_out = names_out.rsplit('\n', 1)[0] if '\n' in names_out else ''
         changed_files = [line.strip() for line in names_out.splitlines() if line.strip()][:MAX_CHANGED_FILES]
         diff_stat = _clip_utf8(
             _run_git_readonly(

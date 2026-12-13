@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,7 +55,7 @@ def test_git_context_inspect_passes_max_stdout_bytes_and_strips_truncation_suffi
         if args[0] == "log":
             return "test commit\n"
         if "--name-only" in args:
-            return "a.py\nb.py" + git_context._TRUNCATION_SUFFIX
+            return "a.py\nb.py\npartial_fi" + git_context._TRUNCATION_SUFFIX
         if "--stat" in args:
             return " a.py | 2 +-\n"
         return "diff --git a/a.py b/a.py\n"
@@ -72,6 +73,7 @@ def test_git_context_inspect_passes_max_stdout_bytes_and_strips_truncation_suffi
     assert stat_call[1] == git_context.MAX_DIFF_STAT_BYTES
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fchmod only")
 def test_init_env_write_secret_file_closes_fd_if_fchmod_fails(tmp_path, monkeypatch):
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "init_env.py"
     spec = importlib.util.spec_from_file_location("init_env_under_test", script_path)
@@ -100,3 +102,20 @@ def test_init_env_write_secret_file_closes_fd_if_fchmod_fails(tmp_path, monkeypa
     assert len(closed_fds) == 1
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_guard_stop_falls_back_to_cancel_when_executor_not_owning(monkeypatch):
+    from app.services.execution_lifecycle import ExecutionLifecycle
+
+    lifecycle = ExecutionLifecycle()
+    cancelled = []
+
+    async def fake_cancel(execution_id):
+        cancelled.append(execution_id)
+        return True
+
+    monkeypatch.setattr(lifecycle, "cancel", fake_cancel)
+    await lifecycle._guard_stop("exec-early", "memory limit")
+    assert cancelled == ["exec-early"]
+    assert lifecycle._guard_reasons["exec-early"] == "memory limit"

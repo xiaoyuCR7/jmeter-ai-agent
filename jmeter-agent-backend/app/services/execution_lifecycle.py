@@ -1062,6 +1062,8 @@ class ExecutionLifecycle:
             stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
             if stopper is not None:
                 await stopper(execution_id)
+                return
+        await self.cancel(execution_id)
 
     async def execute(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None,
