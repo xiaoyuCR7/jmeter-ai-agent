@@ -97,3 +97,47 @@ async def test_list_data_files_handles_concurrent_directory_removal(tmp_path, mo
     monkeypatch.setattr(data_routes.os, "listdir", disappearing_listdir)
     res = await data_routes.list_data_files(project_id=None)
     assert res == {"files": []}
+
+
+@pytest.mark.asyncio
+async def test_list_data_files_propagates_permission_error(tmp_path, monkeypatch):
+    proj_dir = tmp_path / "proj_denied"
+    proj_dir.mkdir()
+    monkeypatch.setattr(data_routes, "TEST_DATA_DIR", str(tmp_path))
+
+    orig_listdir = data_routes.os.listdir
+
+    def denied_listdir(path):
+        if str(path) == str(proj_dir):
+            raise PermissionError("access denied")
+        return orig_listdir(path)
+
+    monkeypatch.setattr(data_routes.os, "listdir", denied_listdir)
+    with pytest.raises(PermissionError):
+        await data_routes.list_data_files(project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_get_execution_log_falls_back_to_cached_metadata_when_hydration_fails(tmp_path, monkeypatch):
+    log_file = tmp_path / "run.log"
+    log_file.write_text("line1\nline2\n", encoding="utf-8")
+    headline = TestExecutionInfo(
+        id="exec-log-fallback",
+        project_id="proj-1",
+        test_plan_id="plan-1",
+        jmx_path="/tmp/plan.jmx",
+        log_path=str(log_file),
+        status=TestExecutionStatus.COMPLETED,
+        detail_loaded=False,
+    )
+    cache = ExecutionCache(loader=lambda _eid: None, hot_limit=8)
+    cache.add_headline("exec-log-fallback", headline)
+    monkeypatch.setattr(execution_routes.store, "_executions", cache)
+    monkeypatch.setattr(
+        execution_routes.store,
+        "get_execution_full",
+        AsyncMock(side_effect=RuntimeError("db unavailable")),
+    )
+
+    res = await execution_routes.get_execution_log("exec-log-fallback", lines=10)
+    assert "line2" in res["log"]

@@ -518,7 +518,18 @@ async def get_execution_log(
     lines: int = Query(100, ge=1, le=10000),
 ):
     """获取执行日志"""
-    execution = await _get_execution_async(execution_id)
+    try:
+        execution = await _get_execution_async(execution_id)
+    except Exception as error:
+        logger.warning("Full execution load failed for log %s; falling back to cached metadata: %s", execution_id, error)
+        execution = None
+    if execution is None:
+        cache = store.executions
+        light_map = getattr(cache, '_light', None)
+        if isinstance(light_map, dict):
+            execution = light_map.get(execution_id)
+        elif isinstance(cache, dict):
+            execution = cache.get(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     if not execution.log_path or not os.path.exists(execution.log_path):
