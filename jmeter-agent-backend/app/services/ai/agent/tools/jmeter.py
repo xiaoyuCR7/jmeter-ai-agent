@@ -185,7 +185,7 @@ async def get_execution_status(execution_id: str, include_details: bool = False)
     try:
         execution = await store.get_execution_full(execution_id)
     except Exception:
-        execution = store.get_execution(execution_id)
+        execution = store.peek_execution(execution_id)
     if execution is None:
         return {"error": f"Execution not found: {execution_id}", "execution_id": execution_id}
     summary_dict = execution.summary.model_dump() if execution.summary else None
