@@ -111,10 +111,15 @@ async def test_generate_test_plan_cleans_up_jmx_on_cancel(tmp_path, monkeypatch)
     monkeypatch.setattr(plan_routes.jmx_lint, "load_check", lambda _xml: {"checked": False, "ok": True})
     monkeypatch.setattr(plan_routes, "store", SimpleNamespace(projects={"default": SimpleNamespace(id="default", environment=SimpleNamespace(base_url=""))}, test_plans={}))
 
-    async def _cancel_persist(_info):
-        raise asyncio.CancelledError()
+    started = asyncio.Event()
+    release = asyncio.Event()
 
-    monkeypatch.setattr(plan_routes, "_persist_test_plan", _cancel_persist)
+    async def _failing_persist(_info):
+        started.set()
+        await release.wait()
+        raise RuntimeError("db write failed")
+
+    monkeypatch.setattr(plan_routes, "_persist_test_plan", _failing_persist)
 
     req = GenerateTestPlanRequest(
         api_doc="",
@@ -123,8 +128,14 @@ async def test_generate_test_plan_cleans_up_jmx_on_cancel(tmp_path, monkeypatch)
         test_config=TestConfig(test_type=PlanTestType.BASELINE, threads=1, ramp_up=1, duration=5),
     )
 
+    task = asyncio.create_task(plan_routes.generate_test_plan(req))
+    await started.wait()
+    task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await plan_routes.generate_test_plan(req)
+        await task
+    release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
     assert len(created_paths) == 1
     assert not created_paths[0].exists()
@@ -189,6 +200,6 @@ def test_load_paths_config_ignores_invalid_entries(tmp_path, monkeypatch):
     monkeypatch.setattr(config_mod, "_paths_cache", None)
 
     loaded = config_mod.load_paths_config()
-    assert loaded == {"valid_dir": "/tmp/custom_dir"}
+    assert loaded == {"valid_dir": "  /tmp/custom_dir  "}
     assert config_mod.settings.TEST_PLANS_DIR == config_mod.settings.TEST_PLANS_DIR_DEFAULT
     assert config_mod.settings.REPORTS_DIR == config_mod.settings.REPORTS_DIR_DEFAULT

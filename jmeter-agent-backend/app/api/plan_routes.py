@@ -208,7 +208,7 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
             await asyncio.shield(persist_task)
         except asyncio.CancelledError:
             def _cleanup_if_failed(done_task: asyncio.Task) -> None:
-                if done_task.cancelled() or done_task.exception() is not None:
+                if not done_task.cancelled() and done_task.exception() is not None:
                     _release_unregistered_jmx(jmx_path)
             if persist_task.done():
                 _cleanup_if_failed(persist_task)

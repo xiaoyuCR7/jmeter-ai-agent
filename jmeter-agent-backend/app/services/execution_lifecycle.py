@@ -210,11 +210,9 @@ class ExecutionLifecycle:
         plan = plan.model_copy(update={'jmx_path': str(path)}, deep=True)
         if not await db_store.get_project(plan.project_id):
             cached_project = store.get_project(plan.project_id)
-            if cached_project is not None:
+            if cached_project is not None or plan.project_id != 'default':
                 raise LookupError(f'Project was deleted while registering plan: {plan.project_id}')
-            await persist_project(ProjectInfo(
-                id=plan.project_id, name='Default Project' if plan.project_id == 'default' else plan.project_id),
-                create=True)
+            await persist_project(ProjectInfo(id=plan.project_id, name='Default Project'), create=True)
         data = plan.model_dump()
         data['test_type'] = plan.test_config.test_type.value
         data['storage_version'] = plan.storage_version

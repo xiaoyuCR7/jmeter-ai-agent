@@ -42,7 +42,7 @@ def load_paths_config() -> Dict[str, str]:
         cleaned: Dict[str, str] = {}
         for k, v in config.items():
             if isinstance(k, str) and isinstance(v, str) and v.strip() and "\x00" not in v:
-                cleaned[k] = v.strip()
+                cleaned[k] = v
             else:
                 logger.warning("Ignoring invalid entry %r in %s", k, PATHS_CONFIG_FILE)
         config = cleaned
