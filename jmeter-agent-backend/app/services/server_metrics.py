@@ -401,6 +401,8 @@ def load_cached(report_dir: Optional[str]) -> Optional[dict]:
 
 _CACHE_LOCKS_GUARD = threading.Lock()
 _CACHE_LOCKS: dict[str, threading.Lock] = {}
+_CACHE_NEXT_GEN: dict[str, int] = {}
+_CACHE_COMMITTED_GEN: dict[str, int] = {}
 _CACHE_REPLACE_RETRIES = 6
 
 
@@ -419,14 +421,30 @@ def _cache_lock_for(path: str) -> threading.Lock:
         return lock
 
 
-def store_cache(report_dir: Optional[str], raw: dict) -> None:
+def _next_cache_generation(report_dir: Optional[str]) -> Optional[int]:
+    if not report_dir:
+        return None
+    key = os.path.abspath(os.path.join(report_dir, CACHE_FILE))
+    with _CACHE_LOCKS_GUARD:
+        gen = _CACHE_NEXT_GEN.get(key, 0) + 1
+        _CACHE_NEXT_GEN[key] = gen
+        return gen
+
+
+def store_cache(report_dir: Optional[str], raw: dict, *, generation: Optional[int] = None) -> None:
     if not report_dir or not os.path.isdir(report_dir):
         return
     # Only complete collections are cached; a Prometheus outage is retried next time.
     if any(metric.get('error') for metric in raw.get('metrics', [])):
         return
     path = os.path.join(report_dir, CACHE_FILE)
+    key = os.path.abspath(path)
     with _cache_lock_for(path):
+        if generation is not None:
+            with _CACHE_LOCKS_GUARD:
+                committed = _CACHE_COMMITTED_GEN.get(key, 0)
+            if generation < committed:
+                return
         fd, tmp_path = tempfile.mkstemp(dir=report_dir, prefix=f'.{CACHE_FILE}.', suffix='.tmp')
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -439,6 +457,13 @@ def store_cache(report_dir: Optional[str], raw: dict) -> None:
                     if attempt == _CACHE_REPLACE_RETRIES - 1:
                         raise
                     time.sleep(0.01 * (2 ** attempt))
+            with _CACHE_LOCKS_GUARD:
+                if generation is not None:
+                    _CACHE_COMMITTED_GEN[key] = max(_CACHE_COMMITTED_GEN.get(key, 0), generation)
+                else:
+                    next_gen = _CACHE_NEXT_GEN.get(key, 0) + 1
+                    _CACHE_NEXT_GEN[key] = next_gen
+                    _CACHE_COMMITTED_GEN[key] = max(_CACHE_COMMITTED_GEN.get(key, 0), next_gen)
         except Exception:
             try:
                 os.unlink(tmp_path)
@@ -632,9 +657,10 @@ async def evidence_for(execution, summary: DetailedTestSummary, *, force_refresh
             queries=queries,
             step_seconds=step_seconds,
         )
+        cache_gen = _next_cache_generation(report_dir)
         raw = await collect(effective_config, start, end)
         try:
-            await asyncio.to_thread(store_cache, report_dir, raw)
+            await asyncio.to_thread(store_cache, report_dir, raw, generation=cache_gen)
         except OSError as error:
             logger.warning('Could not cache server metrics: %s', error)
     result = analyze(raw, summary)
