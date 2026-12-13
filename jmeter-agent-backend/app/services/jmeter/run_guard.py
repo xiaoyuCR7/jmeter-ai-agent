@@ -176,7 +176,8 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
     guarding = settings.RUN_GUARD_ENABLED
     if not guarding and live is None:
         return
-    tail, window, trips, max_ts = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0, 0
+    tail, window, max_ts = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0
+    machine_trips, sample_trips = 0, 0
     last_wall_ms = int(time.time() * 1000)
     last_mono_ms = int(time.monotonic() * 1000)
     while True:
@@ -190,6 +191,13 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
             shift_ms = wall_delta - mono_delta
             max_ts = max(0, max_ts + shift_ms)
             window.rebase(shift_ms)
+        if guarding:
+            machine_reason = judge_machine(psutil.virtual_memory().percent)
+            machine_trips = machine_trips + 1 if machine_reason else 0
+            if machine_reason and machine_trips >= TRIPS_TO_STOP:
+                logger.warning('Run guard stopping %s: %s', jtl_path, machine_reason)
+                await stop(machine_reason)
+                return
         if not os.path.exists(jtl_path):
             continue
         rows = await asyncio.to_thread(tail.read)
@@ -208,15 +216,13 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
                     max_ts = ts
             except (KeyError, TypeError, ValueError):
                 continue
-        if not guarding:
+        if not guarding or not window.samples:
             continue
-        reason = judge_machine(psutil.virtual_memory().percent)
-        if reason is None and window.samples:
-            now = max_ts or window.samples[-1][0]
-            window.trim(now)
-            reason = judge(window, now)
-        trips = trips + 1 if reason else 0
-        if reason and trips >= TRIPS_TO_STOP:
-            logger.warning('Run guard stopping %s: %s', jtl_path, reason)
-            await stop(reason)
+        now = max_ts or window.samples[-1][0]
+        window.trim(now)
+        sample_reason = judge(window, now)
+        sample_trips = sample_trips + 1 if sample_reason else 0
+        if sample_reason and sample_trips >= TRIPS_TO_STOP:
+            logger.warning('Run guard stopping %s: %s', jtl_path, sample_reason)
+            await stop(sample_reason)
             return

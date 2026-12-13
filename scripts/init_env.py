@@ -39,16 +39,24 @@ def _write_secret_file(path: Path, content: str) -> None:
     """Write sensitive file atomically with owner-only (0600) permissions before writing bytes."""
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp.")
     tmp_path = Path(tmp_name)
+    fd_owned = False
     try:
         if os.name == "posix":
             os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd_owned = True
+        with fh:
             fh.write(content)
             fh.flush()
         os.replace(tmp_path, path)
         if os.name == "posix":
             os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except Exception:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
