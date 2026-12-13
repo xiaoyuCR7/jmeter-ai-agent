@@ -287,22 +287,24 @@ const selectedTemplate = ref<any>(null)
 const aiModels = ref<any[]>([])
 const generatedPlan = ref<any>(null)
 
+const defaultTestConfig = () => ({
+  test_type: '',
+  concurrent_users: 100,
+  ramp_up_seconds: 60,
+  duration_seconds: 300,
+  target_rps: null as number | null,
+  think_time_ms: 0,
+  iterations: null as number | null,
+  step_users: 10,
+  step_duration: 60,
+  stability_hours: 1
+})
+
 const form = ref({
   base_url: '',
   api_doc: '',
   endpoints: [] as any[],
-  test_config: {
-    test_type: '',
-    concurrent_users: 100,
-    ramp_up_seconds: 60,
-    duration_seconds: 300,
-    target_rps: null as number | null,
-    think_time_ms: 0,
-    iterations: null as number | null,
-    step_users: 10,
-    step_duration: 60,
-    stability_hours: 1
-  },
+  test_config: defaultTestConfig(),
   ai_model: null as string | null
 })
 
@@ -571,6 +573,10 @@ watch(projectId, (nextProjectId, prevProjectId) => {
     generatedPlan.value = null
     generating.value = false
     executing.value = false
+    form.value.base_url = ''
+    form.value.test_config = selectedTemplate.value?.default_config
+      ? { ...defaultTestConfig(), ...selectedTemplate.value.default_config }
+      : defaultTestConfig()
     loadProjectBaseUrl()
     applyRequirementLoadProfile()
   }

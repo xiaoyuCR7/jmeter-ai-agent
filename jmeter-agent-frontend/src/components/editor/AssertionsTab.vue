@@ -28,7 +28,7 @@
           <el-row :gutter="12">
             <el-col :span="8">
               <el-form-item :label="t('editor.assertion.type')">
-                <el-select v-model="assertion.type" style="width: 100%">
+                <el-select v-model="assertion.type" style="width: 100%" @change="onTypeChange(assertion)">
                   <el-option :label="t('editor.assertion.type.statusCode')" value="status_code" />
                   <el-option :label="t('editor.assertion.type.responseTime')" value="response_time" />
                   <el-option :label="t('editor.assertion.type.bodyContains')" value="body_contains" />
@@ -171,6 +171,29 @@ function getPlaceholder(type: string): string {
     size: '1024',
   }
   return map[type] || t('editor.assertion.expected')
+}
+
+function validOperatorsForType(type: string): string[] {
+  if (type === 'response_time' || type === 'duration') {
+    return ['lt', 'lte', 'gt', 'gte']
+  }
+  if (type === 'size') {
+    return ['eq', 'neq', 'gt', 'lt', 'gte', 'lte']
+  }
+  if (type === 'jsr223') {
+    return ['custom']
+  }
+  return ['eq', 'neq', 'contains', 'not_contains', 'regex']
+}
+
+function onTypeChange(assertion: AssertionRule) {
+  const valid = validOperatorsForType(assertion.type)
+  if (!valid.includes(assertion.operator)) {
+    assertion.operator = valid[0]
+  }
+  if (assertion.type === 'jsr223' && !assertion.language) {
+    assertion.language = 'groovy'
+  }
 }
 
 function addAssertion() {
