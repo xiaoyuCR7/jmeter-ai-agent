@@ -333,19 +333,19 @@ class GoalRuntime:
             validate_id(plan_id)
 
         min_interval = max(1, int(settings.GOAL_MIN_INTERVAL_SECONDS))
-        if isinstance(interval_seconds, bool) or int(interval_seconds) < min_interval:
-            raise ValueError(f"interval_seconds must be >= {min_interval}")
+        if isinstance(interval_seconds, bool) or int(interval_seconds) < min_interval or int(interval_seconds) > 31_536_000:
+            raise ValueError(f"interval_seconds must be between {min_interval} and 31536000")
         interval_val = int(interval_seconds)
 
         if max_runs is not None:
-            if isinstance(max_runs, bool) or int(max_runs) < 1:
-                raise ValueError("max_runs must be an integer >= 1")
+            if isinstance(max_runs, bool) or int(max_runs) < 1 or int(max_runs) > 1_000_000:
+                raise ValueError("max_runs must be an integer between 1 and 1000000")
             max_runs_val: Optional[int] = int(max_runs)
         else:
             max_runs_val = None
 
-        if isinstance(cooldown_seconds, bool) or int(cooldown_seconds) < 0:
-            raise ValueError("cooldown_seconds must be an integer >= 0")
+        if isinstance(cooldown_seconds, bool) or int(cooldown_seconds) < 0 or int(cooldown_seconds) > 31_536_000:
+            raise ValueError("cooldown_seconds must be an integer between 0 and 31536000")
         cooldown_val = int(cooldown_seconds)
 
         cb_internal: Optional[str] = None

@@ -183,6 +183,13 @@ async def update_paths_config(request: dict):
     except ValueError:
         pass
     
+    for label, candidate in (("test_plans_dir", test_plans_dir), ("reports_dir", reports_dir)):
+        if os.path.exists(candidate) and not os.path.isdir(candidate):
+            raise HTTPException(
+                status_code=400,
+                detail=tr(f"{label} 指向的不是目录", f"{label} points to an existing non-directory file"),
+            )
+
     try:
         os.makedirs(test_plans_dir, exist_ok=True)
         os.makedirs(reports_dir, exist_ok=True)

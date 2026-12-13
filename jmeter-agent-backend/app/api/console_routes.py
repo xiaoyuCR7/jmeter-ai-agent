@@ -411,7 +411,7 @@ async def get_console_overview(
                 logger.warning("Console overview failed to hydrate cold execution %s: %s", eid, exc)
     executions_out = [_format_execution_row(r, plan_names) for r in sorted_execs]
 
-    pending_tickets = await confirmations.list_tickets(status="pending", limit=None)
+    pending_tickets = await confirmations.list_tickets(status="pending", limit=200)
     if clean_project:
         proj_obj = store.projects.get(clean_project)
         proj_name = getattr(proj_obj, "name", None) if proj_obj is not None else None

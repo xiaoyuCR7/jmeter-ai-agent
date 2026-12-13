@@ -17,9 +17,9 @@ class CreateWatchGoalRequest(BaseModel):
     test_plan_id: Optional[str] = Field(default=None, max_length=50)
     name: str = Field(..., min_length=1, max_length=200)
     goal_type: str = Field(default="watch_project")
-    interval_seconds: int = Field(default=300, ge=1)
-    max_runs: Optional[int] = Field(default=None, ge=1)
-    cooldown_seconds: int = Field(default=1800, ge=0)
+    interval_seconds: int = Field(default=300, ge=1, le=31_536_000)
+    max_runs: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    cooldown_seconds: int = Field(default=1800, ge=0, le=31_536_000)
     deterministic_only: bool = Field(default=True)
     callback_url: Optional[str] = Field(default=None, max_length=2048)
 
