@@ -375,6 +375,20 @@ async def _analyse(execution: TestExecutionInfo, ai_model, lang: str) -> ReportA
         return await _analyse_now(execution, ai_model, lang)
 
 
+def _ground_analysis(analysis: ReportAnalysis, execution: TestExecutionInfo, jmx_bytes: bytes,
+                     test_config: dict) -> ReportAnalysis:
+    """Drop claims that contradict succeeded planned requests or a public demo target."""
+    from app.services.analysis_grounding import ground_report, request_outcomes, target_hosts
+    try:
+        snapshot = execution.context_snapshot if isinstance(execution.context_snapshot, dict) else None
+        return ground_report(
+            analysis, outcomes=request_outcomes(execution.summary, jmx_bytes),
+            hosts=target_hosts(snapshot, jmx_bytes), load=test_config)
+    except Exception as error:
+        logger.warning("Analysis grounding skipped for %s: %s", execution.id, type(error).__name__)
+        return analysis
+
+
 async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> ReportAnalysis:
     from app.services.evidence import resolve_run_load
     snapshot_config = (execution.context_snapshot or {}).get('test_config') or {}
@@ -394,6 +408,7 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
             summary_data=execution.summary.model_dump(), test_config=test_config,
             test_type=test_config.get("test_type", "unknown"), evidence_text=evidence_text, lang=lang)
         analysis.requirements_verdict = verdict
+        analysis = _ground_analysis(analysis, execution, jmx_bytes, test_config)
         analysis = check_numbers(analysis, execution.summary, execution.id, comparison_numbers)
         if analysis.evidence_status == 'mismatch':
             # One rewrite with the wrong numbers named; kept only if it gets more of them right.
@@ -401,6 +416,7 @@ async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> Rep
             rewritten = await analyzer.correct_numbers(wrong)
             if rewritten is not None:
                 rewritten.requirements_verdict = verdict
+                rewritten = _ground_analysis(rewritten, execution, jmx_bytes, test_config)
                 rewritten = check_numbers(rewritten, execution.summary, execution.id, comparison_numbers)
                 if len((rewritten.fact_check or {}).get('mismatches', [])) < len(wrong):
                     if rewritten.fact_check is None:

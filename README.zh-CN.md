@@ -172,7 +172,7 @@ start.bat         # Windows（stop.bat 可同时关闭前后端）
 
 1. 用脚本打印的地址打开界面。地址里带本地访问令牌。
 2. 点「从文档开始」。
-3. 切到「OpenAPI 地址」。默认停着的「上传或粘贴文档」是用 AI 生成计划，需要先在设置里添加模型。
+3. 切到「OpenAPI 地址」。默认停着的「上传或粘贴文档」是用 AI 生成计划，需要先在设置里添加模型。响应时间要求写在持续时间前面，并用逗号、并且或 and 连上时，持续时间会保留。
 4. 填入这份小示例：
 
    `https://raw.githubusercontent.com/xiaoyuCR7/jmeter-ai-agent/main/examples/desktop-demo-openapi.yaml`
@@ -180,7 +180,7 @@ start.bat         # Windows（stop.bat 可同时关闭前后端）
    它只有 3 个公开的 ReqRes GET 接口，不需要 API key。
 5. 点「导入」。这一步按规范直接生成测试计划，不调用 AI。
 6. 直接运行生成的计划。导入保存的是连通试跑：1 个用户、1 次循环，不按时间无限循环。确认能通之后再提高线程数。10 个用户、300 秒的无限循环会把公开接口的限流打满。
-7. 运行结束后看应用内报告，也可以打开 JMeter HTML 报告。
+7. 运行结束后看应用内报告，也可以打开 JMeter HTML 报告。计划里已经成功的请求不会被写成非法或未定义路径。目标是 reqres.in、httpbin.org 这类公开示例时，建议只谈这份计划的负载和客户端测到的结果。
 
 仓库根目录的 `reqres-openapi.yaml` 更大，里面有需要鉴权的接口，以及 `/{resource}` 这类路径参数，不适合第一次试跑。
 

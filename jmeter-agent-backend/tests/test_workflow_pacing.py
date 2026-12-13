@@ -86,6 +86,29 @@ def test_a_response_time_in_seconds_is_not_the_run_length():
     assert stated['duration_seconds'] == 60 and stated['concurrent_users'] == 5
     assert workflow_agent.stated_load('1 minute 30 seconds')['duration_seconds'] == 90
     assert workflow_agent.stated_load('5 并发 1 分钟')['duration_seconds'] == 60
+    assert 'duration_seconds' not in workflow_agent.stated_load('目标响应时间小于 2 秒')
+
+
+def test_a_duration_after_a_response_time_goal_is_kept():
+    """A Chinese comma or 并且 used to let the latency mask delete 「持续 60 秒」."""
+    goal = '对 httpbin.org 做压测，目标响应时间小于 500ms，并且持续 60 秒，并发 5 用户，覆盖 /get 和 /status/200，断言 200。'
+    quoted = {'concurrency': 5, 'duration_seconds': 60, 'quote': '并发 5 用户，...持续 60 秒'}
+    stated = workflow_agent.stated_load(goal, quoted)
+    assert stated['duration_seconds'] == 60 and stated['concurrent_users'] == 5
+    assert stated.get('iterations') is None
+    plan, notes = workflow_agent.shape_plan(
+        {'test_type': 'baseline', 'concurrent_users': 5, 'iterations': 1, 'duration_seconds': 0, 'ramp_up_seconds': 30},
+        stated)
+    assert plan['duration_seconds'] == 60 and plan['concurrent_users'] == 5
+    assert 'iterations' not in plan and '没写持续时间' not in ''.join(notes)
+    assert workflow_agent.stated_load('持续 60 秒，目标响应时间小于 500ms，并发 5 用户')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('目标响应时间小于 500ms并且持续 60 秒，并发 5 用户')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('目标响应时间小于 500ms，持续 60 秒，并发 5 用户')['duration_seconds'] == 60
+    english = workflow_agent.stated_load('response time below 500ms and hold for 60 seconds, 5 users')
+    assert english['duration_seconds'] == 60 and english['concurrent_users'] == 5
+    # A paraphrased quote still cannot invent a duration the goal never stated.
+    invented = workflow_agent.stated_load('只测连通', {'duration_seconds': 60, 'quote': '持续 60 秒'})
+    assert 'duration_seconds' not in invented
 
 
 def test_a_named_concurrency_test_keeps_the_model_load():

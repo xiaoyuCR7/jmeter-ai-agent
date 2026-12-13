@@ -118,8 +118,14 @@ _SECONDS = re.compile(r'(?i)\b(\d+)\s*(?:seconds?|secs?)\b|(?<!毫)(\d+)\s*秒')
 _DURATION_CLOCK = re.compile(
     r'(?i)(\d+)\s*(?:minutes?|mins?|分钟)\s*(?:and\s*)?(\d+)\s*(?:seconds?|secs?|秒)'
     r'|(\d+)\s*分钟\s*(\d+)\s*秒')
-_LATENCY_CLAUSE = re.compile(
-    r'(?i)(?:response\s*times?|latency|p9[059]|p50|avg(?:erage)?(?:\s*response)?|响应时间|时延)[^。.;\n]{0,48}')
+_LATENCY_START = re.compile(
+    r'(?i)(?:response\s*times?|latency|p9[059]|p50|avg(?:erage)?(?:\s*response)?|响应时间|时延)')
+# A response-time clause must not eat a run length that follows it. Chinese commas, "并且",
+# and "and" join those clauses; "持续 60" / "for 60 seconds" is the run length itself.
+_LATENCY_STOP = re.compile(
+    r'(?i)[。.;\n，,]|并且|以及|(?<![A-Za-z])and(?![A-Za-z])|'
+    r'持续\s*\d|for\s+\d+\s*(?:minutes?|mins?|seconds?|secs?|分钟|秒)')
+_LATENCY_WINDOW = 48
 _TPS = re.compile(r'(?i)\b(\d+(?:\.\d+)?)\s*(?:tps|rps)\b|(\d+(?:\.\d+)?)\s*(?:每秒请求|请求/秒)')
 _HEAVY = re.compile(
     r'(?i)高并发|压力测试|稳定性|浸泡|并发测试|\bconcurrency\b|\bsoak\b|\bstress\b|\bspike\b|阶梯|容量测试|\bcapacity\b')
@@ -149,12 +155,36 @@ def _finite_number(value) -> Optional[float]:
     return num if math.isfinite(num) else None
 
 
+def _mask_latency(text: str) -> str:
+    """Hide response-time clauses so their seconds are not read as the run length.
+
+    The mask stops at a joiner (``，`` / ``并且`` / ``and``) or at a run-length phrase, so
+    ``响应时间小于 500ms，并且持续 60 秒`` still yields 60 seconds.
+    """
+    if not text:
+        return ''
+    parts = []
+    cursor = 0
+    for match in _LATENCY_START.finditer(text):
+        if match.start() < cursor:
+            continue
+        window = text[match.end():match.end() + _LATENCY_WINDOW]
+        stop = _LATENCY_STOP.search(window)
+        end = match.end() + (stop.start() if stop else len(window))
+        parts.append(text[cursor:match.start()])
+        parts.append(' ')
+        cursor = end
+    parts.append(text[cursor:])
+    return ''.join(parts)
+
+
 def _stated_duration(text: str) -> Optional[int]:
     """Run length in the goal, in seconds. A response-time target is not a run length.
 
     ``1 minute 30 seconds`` is 90. ``for 1 minute, response time below 2 seconds`` is 60.
+    ``响应时间小于 500ms，并且持续 60 秒`` is 60, not "no duration".
     """
-    masked = _LATENCY_CLAUSE.sub(' ', text or '')
+    masked = _mask_latency(text or '')
     clock = _DURATION_CLOCK.search(masked)
     if clock:
         minutes, seconds = next((clock.group(i), clock.group(i + 1)) for i in (1, 3) if clock.group(i))
@@ -239,6 +269,9 @@ def shape_plan(plan: dict, stated: Optional[dict], en: bool = False) -> tuple[di
             plan['think_time_ms'] = 0
     elif duration:
         plan['duration_seconds'] = int(duration)
+        # A model often fills iterations=1 when it missed the duration. One loop would end the
+        # run before the scheduler, so a stated duration and no stated loop count clears it.
+        plan.pop('iterations', None)
         kind = plan.get('test_type') or 'baseline'
         if ('think_time_ms' not in stated and not stated.get('target_tps') and kind in _PACED_TYPES
                 and not plan.get('think_time_ms')):
