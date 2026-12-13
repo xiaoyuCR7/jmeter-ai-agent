@@ -1178,6 +1178,11 @@ class ExecutionLifecycle:
             self._runtime_headers.pop(execution_id, None)
             self._runtime_target_urls.pop(execution_id, None)
             self._ticket_approved_executions.discard(execution_id)
+            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                try:
+                    await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+                except Exception as exc:
+                    logger.warning('Failed to scrub cancelled snapshot %s: %s', execution.jmx_path, exc)
         return True
 
     async def shutdown(self):
