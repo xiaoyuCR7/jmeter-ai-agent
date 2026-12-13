@@ -11,6 +11,7 @@ Hard architectural invariant:
 from __future__ import annotations
 
 import asyncio
+import anyio
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -668,10 +669,11 @@ class GoalRuntime:
             try:
                 return await self._run_goal_once_leased(goal_id, now=now, lease_token=lease_token, force=force)
             finally:
-                hb_stop.set()
-                hb_task.cancel()
-                await asyncio.gather(hb_task, return_exceptions=True)
-                await self._release_lease(goal_id, lease_token)
+                with anyio.CancelScope(shield=True):
+                    hb_stop.set()
+                    hb_task.cancel()
+                    await asyncio.gather(hb_task, return_exceptions=True)
+                    await self._release_lease(goal_id, lease_token)
 
     async def _run_goal_once_leased(
         self, goal_id: str, *, now: datetime, lease_token: str, force: bool = False
@@ -1160,7 +1162,8 @@ class GoalRuntime:
                             cancel_log.finished_at = finished
                             await cancel_session.commit()
                 try:
-                    await asyncio.shield(_mark_cancelled())
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.shield(_mark_cancelled())
                 except Exception:
                     logger.debug("Could not finalize cancelled run log %s", run_id, exc_info=True)
                 raise
