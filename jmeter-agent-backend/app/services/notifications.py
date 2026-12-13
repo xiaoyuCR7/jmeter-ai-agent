@@ -38,6 +38,7 @@ import logging
 import re
 import socket
 import time
+import zlib
 import uuid
 from typing import Optional
 from urllib.parse import urlsplit
@@ -360,29 +361,70 @@ def _log_safe(text: str) -> str:
 IM_RESPONSE_MAX_BYTES = 16384
 
 
+async def _read_bounded_reply(response, max_bytes: int) -> tuple[bytes, bool]:
+    """Read at most ``max_bytes`` of raw and decompressed reply bytes to prevent gzip/deflate bombs."""
+    headers = getattr(response, 'headers', None) or {}
+    encoding = str(headers.get('content-encoding') or '').strip().lower()
+    decompressor = None
+    if encoding in ('gzip', 'x-gzip'):
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == 'deflate':
+        decompressor = zlib.decompressobj()
+
+    chunks = bytearray()
+    raw_total = 0
+    truncated = False
+    raw_iter_fn = getattr(response, 'aiter_raw', None)
+    use_raw = callable(raw_iter_fn) and not getattr(response, 'is_stream_consumed', False)
+    if not use_raw:
+        decompressor = None
+    chunk_iter = raw_iter_fn() if use_raw else response.aiter_bytes()
+    async for raw_chunk in chunk_iter:
+        if not raw_chunk:
+            continue
+        raw_total += len(raw_chunk)
+        if decompressor is not None:
+            remaining = max_bytes - len(chunks) + 1
+            try:
+                decoded = decompressor.decompress(raw_chunk, remaining)
+            except zlib.error:
+                break
+            chunks.extend(decoded)
+            if len(chunks) > max_bytes or decompressor.unconsumed_tail or raw_total > max_bytes:
+                truncated = True
+                del chunks[max_bytes:]
+                break
+        else:
+            chunks.extend(raw_chunk)
+            if len(chunks) > max_bytes:
+                truncated = True
+                del chunks[max_bytes:]
+                break
+    if not truncated and decompressor is not None:
+        remaining = max_bytes - len(chunks) + 1
+        try:
+            tail = decompressor.flush(remaining)
+        except zlib.error:
+            tail = b''
+        chunks.extend(tail)
+        if len(chunks) > max_bytes:
+            truncated = True
+            del chunks[max_bytes:]
+    return bytes(chunks), truncated
+
+
 async def _post(client, url: str, body: bytes, headers: dict, *, max_bytes: int = 200) -> tuple[int, str]:
     """POST and read at most ``max_bytes`` of the reply."""
     async with client.stream('POST', url, content=body, headers=headers) as response:
-        snippet = b''
-        async for chunk in response.aiter_bytes():
-            snippet += chunk
-            if len(snippet) >= max_bytes:
-                break
-        return response.status_code, snippet[:max_bytes].decode('utf-8', errors='replace')
+        raw, _ = await _read_bounded_reply(response, max_bytes)
+        return response.status_code, raw.decode('utf-8', errors='replace')
 
 
 async def _post_bounded(client, url: str, body: bytes, headers: dict, *, max_bytes: int = IM_RESPONSE_MAX_BYTES) -> tuple[int, str, bool]:
     """POST and read up to ``max_bytes``, returning ``(status, text, truncated)``."""
     async with client.stream('POST', url, content=body, headers=headers) as response:
-        chunks = bytearray()
-        truncated = False
-        async for chunk in response.aiter_bytes():
-            chunks.extend(chunk)
-            if len(chunks) > max_bytes:
-                truncated = True
-                del chunks[max_bytes:]
-                break
-        return response.status_code, bytes(chunks).decode('utf-8', errors='replace'), truncated
+        raw, truncated = await _read_bounded_reply(response, max_bytes)
+        return response.status_code, raw.decode('utf-8', errors='replace'), truncated
 
 
 async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: str, validate_ssrf: bool = False):
@@ -413,7 +455,7 @@ async def _deliver_payload(url: str, event: str, payload: dict, *, subject_id: s
                 break
         # Signed afresh on every attempt, so a retry is never rejected as stale.
         timestamp = str(int(time.time()))
-        headers = {'Content-Type': 'application/json', 'X-JMeter-Agent-Event': event,
+        headers = {'Content-Type': 'application/json', 'Accept-Encoding': 'identity', 'X-JMeter-Agent-Event': event,
                    'X-JMeter-Agent-Delivery': payload['delivery_id'], 'X-JMeter-Agent-Timestamp': timestamp}
         if settings.WEBHOOK_SECRET:
             headers['X-JMeter-Agent-Signature'] = sign(timestamp, body, settings.WEBHOOK_SECRET)
@@ -471,7 +513,7 @@ async def _deliver_im_adapter(adapter, event: str, payload: dict, *, subject_id:
         # Build body fresh on each attempt so time-based signatures (e.g., Feishu timestamp+sign) stay fresh.
         body_dict = adapter.build_body(event, payload)
         body = json.dumps(body_dict, ensure_ascii=False, default=str).encode('utf-8')
-        headers = {'Content-Type': 'application/json'}
+        headers = {'Content-Type': 'application/json', 'Accept-Encoding': 'identity'}
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
                 status, reply, truncated = await _post_bounded(client, target_url, body, headers)
