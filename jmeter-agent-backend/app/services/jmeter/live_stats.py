@@ -118,11 +118,11 @@ class LiveStats:
     def add_row(self, row: dict) -> None:
         try:
             stamp, elapsed = int(row['timeStamp']), int(row.get('elapsed') or 0)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return
         try:
             threads = int(row.get('allThreads') or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             threads = 0
         self.add(stamp, elapsed, str(row.get('success', '')).lower() == 'true', row.get('label') or '', threads)
 

@@ -63,14 +63,14 @@ def build_jmx(tree: Dict[str, Any]) -> str:
     root.set("version", "1.2")
     root.set("properties", "5.0")
     root.set("jmeter", "5.6.3")
-    raw_attrs = (tree.get("properties") or {}).get(ROOT_ATTRS_KEY) or {}
-    if not isinstance(raw_attrs, dict):
-        raise ValueError("Invalid JMX tree")
-    for key, value in raw_attrs.items():
-        root.set(str(key), str(value))
-
-    hash_tree = ET.SubElement(root, "hashTree")
     try:
+        raw_attrs = (tree.get("properties") or {}).get(ROOT_ATTRS_KEY) or {}
+        if not isinstance(raw_attrs, dict):
+            raise ValueError("Invalid JMX tree")
+        for key, value in raw_attrs.items():
+            root.set(str(key), str(value))
+
+        hash_tree = ET.SubElement(root, "hashTree")
         _build_node(hash_tree, tree)
         rough_string = ET.tostring(root, encoding="unicode")
         reparsed = minidom.parseString(rough_string)

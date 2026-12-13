@@ -153,7 +153,8 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
                 "p95": round(float(p95), 2),
                 "p99": round(float(p99), 2),
             }
-            ttft_avg: Optional[float] = round(b["ttft_sum"] / b["ttft_count"], 2)
+            raw_ttft_avg = b["ttft_sum"] / b["ttft_count"]
+            ttft_avg: Optional[float] = round(raw_ttft_avg, 2) if math.isfinite(raw_ttft_avg) else None
             ttft_min: Optional[float] = round(float(b["ttft_min"] or 0.0), 2)
             ttft_max: Optional[float] = round(float(b["ttft_max"] or 0.0), 2)
         else:
@@ -161,7 +162,8 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             ttft_avg = ttft_min = ttft_max = None
 
         if b["tpot_count"] > 0:
-            tpot_avg = round(b["tpot_sum"] / b["tpot_count"], 2)
+            raw_tpot_avg = b["tpot_sum"] / b["tpot_count"]
+            tpot_avg = round(raw_tpot_avg, 2) if math.isfinite(raw_tpot_avg) else None
             tpot_p95_scaled = parser._histogram_percentiles(b["tpot_hist"], b["tpot_count"], points=(0.95,))[0]
             tpot_p95 = round(float(tpot_p95_scaled) / 10.0, 2)
         else:
@@ -178,14 +180,15 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
         if duration_s is None:
             tokens_per_sec: Optional[float] = None
         elif b["timed_tokens"] > 0:
-            tokens_per_sec = round(b["timed_tokens"] / duration_s, 2)
+            raw_tps = b["timed_tokens"] / duration_s
+            tokens_per_sec = round(raw_tps, 2) if math.isfinite(raw_tps) else None
         else:
             tokens_per_sec = 0.0
-        per_stream_tps_avg = (
-            round(b["per_stream_tps_sum"] / b["per_stream_tps_count"], 2)
-            if b["per_stream_tps_count"] > 0
-            else 0.0
-        )
+        if b["per_stream_tps_count"] > 0:
+            raw_pst = b["per_stream_tps_sum"] / b["per_stream_tps_count"]
+            per_stream_tps_avg = round(raw_pst, 2) if math.isfinite(raw_pst) else 0.0
+        else:
+            per_stream_tps_avg = 0.0
         interruption_rate = round((b["interrupted"] / total) * 100.0, 2) if total > 0 else 0.0
 
         sources = b["token_sources"]
