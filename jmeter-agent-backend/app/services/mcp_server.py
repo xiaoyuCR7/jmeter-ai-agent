@@ -458,7 +458,10 @@ class MCPServer:
         if cursor is not None:
             if not isinstance(cursor, str) or not cursor.isascii() or not cursor.isdigit():
                 raise MCPError(-32602, "Invalid cursor")
-            offset = int(cursor)
+            try:
+                offset = int(cursor)
+            except ValueError:
+                raise MCPError(-32602, "Invalid cursor") from None
         page_size = max(1, int(self.PAGE_SIZE))
         page = items[offset:offset + page_size]
         next_offset = offset + page_size

@@ -171,7 +171,7 @@ def resolve_validated_env_proxy(target_url: str) -> Optional[str]:
         return None
     host_for_bypass = f"[{host}]" if ":" in host else host
     bypass_authority = f"{host_for_bypass}:{parts.port}" if parts.port is not None else host_for_bypass
-    if proxy_bypass(bypass_authority):
+    if proxy_bypass(bypass_authority) or (":" in host and proxy_bypass(host)):
         return None
     proxies = getproxies()
     raw_proxy = proxies.get(scheme) or proxies.get("all") or ""
