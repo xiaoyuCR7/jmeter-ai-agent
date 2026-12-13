@@ -207,10 +207,12 @@ class BaseAgent:
             self._listener = None
             if not task.done():
                 task.cancel()  # The client went away: stop the model and the tools.
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            elif not task.cancelled():
+                task.exception()
 
     async def run_stream(self, task: str, context: Optional[str] = None) -> AsyncIterator[AgentEvent]:
         async with aclosing(self.stream(lambda: self.run(task, context))) as events:

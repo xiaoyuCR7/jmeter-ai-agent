@@ -63,7 +63,9 @@ async def execute_tool(tools: ToolRegistry, name: str, args: dict) -> ToolResult
     timeout = tool.timeout_seconds if tool else settings.AGENT_TOOL_TIMEOUT_SECONDS
     start = time.time()
     try:
-        result = await asyncio.wait_for(tools.execute(name, args), timeout=timeout)
+        # ToolRegistry.execute() enforces tool.timeout_seconds around tool.handler(**args)
+        # after any interactive confirmation wait, so avoid double-wrapping here.
+        result = await tools.execute(name, args)
         result.duration_ms = (time.time() - start) * 1000
         return result
     except asyncio.TimeoutError:

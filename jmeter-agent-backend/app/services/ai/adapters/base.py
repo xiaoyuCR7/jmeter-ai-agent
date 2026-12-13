@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import json
 import math
@@ -118,7 +119,11 @@ class BaseAIAdapter(ABC):
         finally:
             self._active_calls -= 1
             if getattr(self, '_retired', False) and self._active_calls == 0:
-                await self._close_client()
+                close_task = asyncio.create_task(self._close_client())
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    raise
 
     async def _close_client(self):
         if not getattr(self, '_closed', False):
