@@ -84,6 +84,7 @@ async def test_recall_project_memory_falls_back_to_sync_store_on_hydration_error
         id="exec-1",
         project_id="proj-1",
         test_plan_id="plan-1",
+        detail_loaded=False,
         summary=SimpleNamespace(per_label={"/login": {}}),
     )
     monkeypatch.setattr(memory_tools.store, "get_execution_full", AsyncMock(side_effect=RuntimeError("db locked")))
@@ -96,6 +97,8 @@ async def test_recall_project_memory_falls_back_to_sync_store_on_hydration_error
     res = await memory_tools.recall_project_memory(execution_id="exec-1")
     assert res["scope"] == "execution"
     assert res["execution_id"] == "exec-1"
+    assert res["incomplete"] is True
+    assert "warning" in res
 
 
 def test_experience_score_lesson_handles_malformed_and_bool_cited_count():
@@ -109,7 +112,7 @@ def test_experience_score_lesson_handles_malformed_and_bool_cited_count():
         metadata={"cited_count": 0},
     )
     expected = experience._score_lesson(base_doc, {"/api"})
-    for bad in ("high", [], {}, None, True, False):
+    for bad in ("high", [], {}, None, True, False, float("inf"), float("-inf"), float("nan")):
         doc = Lesson(
             id="l-bad",
             doc_type="lesson",

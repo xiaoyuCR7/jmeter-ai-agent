@@ -411,7 +411,7 @@ def _score_lesson(
     else:
         try:
             cited = max(0, int(raw_cited))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             cited = 0
     cite_boost = math.log1p(cited) * 0.35
     decay = 0.5 ** (_age_days(doc, now=now) / HALF_LIFE_DAYS)
