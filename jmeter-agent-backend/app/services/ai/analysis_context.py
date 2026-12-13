@@ -6,6 +6,7 @@ hypotheses, and lessons people confirmed. None of it may block a report.
 """
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -52,6 +53,17 @@ def run_context(execution) -> dict:
     }
 
 
+def _finite_floats(values) -> list[float]:
+    result: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        num = float(value)
+        if math.isfinite(num):
+            result.append(num)
+    return result
+
+
 def _streaming_values(fact: FactSheet) -> list[float]:
     sm = getattr(fact, 'streaming_metrics', None)
     if sm is None:
@@ -64,7 +76,7 @@ def _streaming_values(fact: FactSheet) -> list[float]:
         sm.tokens_per_sec,
         sm.stream_interruption_rate,
     ]
-    return [float(v) for v in raw if isinstance(v, (int, float))]
+    return _finite_floats(raw)
 
 
 def _streaming_suffix(fact: FactSheet) -> str:
@@ -98,7 +110,7 @@ def _totals(fact: FactSheet) -> list[float]:
 
 def fact_values(facts: list[FactSheet]) -> list[float]:
     values = [value for fact in facts[:MAX_RECENT_RUNS] for value in _totals(fact)]
-    return [float(value) for value in values if isinstance(value, (int, float))]
+    return _finite_floats(values)
 
 
 async def recent_facts(module: str, version: Optional[str], scope, execution_id: str, **read_options) -> list[FactSheet]:
@@ -135,7 +147,7 @@ def previous_requests(fact: FactSheet, labels: set[str]) -> tuple[str, list[floa
     if not lines:
         return '', []
     return (f'## 上一次同样配置的运行 [{fact.execution_id[:8]}] 各接口\n' + '\n'.join(lines),
-            [float(value) for value in numbers if isinstance(value, (int, float))])
+            _finite_floats(numbers))
 
 
 def _load_text(load: dict) -> str:
@@ -159,7 +171,11 @@ def format_other_loads(facts: list[FactSheet], load: dict) -> str:
     return '\n'.join(lines)
 
 
-def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) -> tuple[str, list[float]]:
+def _same_requests_with_count(
+    facts: list[FactSheet],
+    labels: set[str],
+    plan_names: dict,
+) -> tuple[str, list[float], int]:
     """The same requests measured in other plans of the project, newest first."""
     lines, numbers = [], []
     for label in sorted(labels):
@@ -173,9 +189,15 @@ def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) ->
                          f"平均={row.get('avg_response_time')}ms，错误率={row.get('error_rate')}%")
             numbers += [row.get(key) for key in ('p95_response_time', 'avg_response_time', 'error_rate', 'throughput')]
     if not lines:
-        return '', []
+        return '', [], 0
     return ('## 同一项目其它计划里的相同接口（环境或负载可能不同，只作参照）\n' + '\n'.join(lines),
-            [float(value) for value in numbers if isinstance(value, (int, float))])
+            _finite_floats(numbers), len(lines))
+
+
+def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) -> tuple[str, list[float]]:
+    """The same requests measured in other plans of the project, newest first."""
+    text, numbers, _ = _same_requests_with_count(facts, labels, plan_names)
+    return text, numbers
 
 
 def relevant_hypotheses(hypotheses: list, plan_id: str, labels: set[str], execution_id: str = '') -> list:
@@ -249,8 +271,8 @@ async def _recall(execution, *, query: str = '') -> Recall:
         project_facts = [fact for fact in await fact_ledger.get_project_facts(project_id, limit=PROJECT_FACTS)
                          if fact.module != plan_id]
         names = {fact.module: getattr(store.get_test_plan(fact.module), 'name', fact.module) for fact in project_facts}
-        text, request_numbers = same_requests(project_facts, labels, names)
-        counts['other_plans'] = len(request_numbers) // 4
+        text, request_numbers, other_plan_rows = _same_requests_with_count(project_facts, labels, names)
+        counts['other_plans'] = other_plan_rows
         parts.append(text)
         numbers += request_numbers
     except Exception as error:
