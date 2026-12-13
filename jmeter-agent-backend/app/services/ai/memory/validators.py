@@ -4,6 +4,7 @@ The rule is simple: LLM is allowed to make numeric statements, but every stateme
 must be re-derivable from the FactSheet. If it cannot be re-derived, it is rejected.
 """
 
+import math
 import re
 import logging
 from typing import Iterable, Optional
@@ -51,14 +52,47 @@ _COMPARISON = re.compile(
     r"|threshold|limit|expected|goal", re.IGNORECASE)
 _OVERALL = re.compile(r"整体|总体|全部请求|所有请求|全局|overall|in\s+total|all\s+requests", re.IGNORECASE)
 _SEGMENT_END = re.compile(r"[，,、]")
+_CONTINUATION_SEP_RE = re.compile(r'[\s,;:、，；：\-–—/|()（）\[\]【】]+')
+_CONTINUATION_EN_WORDS = frozenset({
+    "and", "or", "but", "with", "plus", "while", "whereas", "then", "also",
+    "vs", "vs.", "versus", "compared", "than", "from", "to", "at", "of",
+    "for", "in", "is", "was", "are", "were", "the", "a", "an",
+})
+_CONTINUATION_ZH_TOKENS = (
+    "以及", "同时", "并且", "但是", "其中", "对比", "相比",
+    "和", "与", "及", "且", "并", "而", "但", "其", "为", "是", "的", "较", "比",
+)
+
+
+_MARKDOWN_EMPHASIS_RE = re.compile(r'(?<!\w)[*_]+|[*_]+(?!\w)')
+
+
+def _is_continuation_only(text: str) -> bool:
+    """Linear-time check that intervening text contains only continuation words/punctuation."""
+    normalized = _MARKDOWN_EMPHASIS_RE.sub(' ', text)
+    for part in _CONTINUATION_SEP_RE.split(normalized):
+        if not part:
+            continue
+        if part.lower() in _CONTINUATION_EN_WORDS:
+            continue
+        pos = 0
+        end = len(part)
+        while pos < end:
+            for tok in _CONTINUATION_ZH_TOKENS:
+                if part.startswith(tok, pos):
+                    pos += len(tok)
+                    break
+            else:
+                return False
+    return True
 _AFTER_CONJUNCTION = re.compile(r"\b(?:and|but|while|whereas|versus|vs\.?)\b|而|但|且|以及|对比|相比", re.I)
 _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|其中|整体|总体))")
 
 
-_SUBJECT_BASELINE = re.compile(r"基线|\bbaseline\b", re.I)
-_SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:previous|prior|earlier|last\s+run|history)\b", re.I)
+_SUBJECT_BASELINE = re.compile(r"基线|\bbaseline(?:\s+(?:run|test|execution|result|value)s?)?\b", re.I)
+_SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:(?:previous|prior|earlier)(?:\s+(?:run|test|execution|result|value)s?)?|last\s+run|history)\b", re.I)
 _SUBJECT_REQUIREMENT = re.compile(r"需求|目标|阈值|要求|限值|上限|预期|\b(?:target|requirement|threshold|limit|expected|goal|sla)\b", re.I)
-_SUBJECT_CURRENT = re.compile(r"本次|当前|\b(?:current|this\s+run)\b", re.I)
+_SUBJECT_CURRENT = re.compile(r"本次|当前|\b(?:current(?:\s+(?:run|test|execution|result|value)s?)?|this\s+run)\b", re.I)
 _COMPARISON_INTRO = re.compile(
     r"(?:(?:对比|相比|compared\s+(?:with|to))\s+(?:the\s+)?(?:基线|上次|baseline|previous))"
     r"|(?:(?:较|比|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)"
@@ -222,7 +256,7 @@ class MetricClaimExtractor:
         (re.compile(r"^(?:(?:average|avg|mean)[\s_\-]*ttft|ttft[\s_\-]*(?:average|avg|mean)|平均首字(?:延迟|耗时)|ttft)$", re.I), "ttft_avg", "ms"),
         (re.compile(r"^(?:(?:tpot|单\s*token\s*(?:延迟|耗时)(?:\s*[（(]\s*tpot\s*[）)])?)[\s_/\-]*[（(]?\s*p95[）)]?)$", re.I), "tpot_p95", "ms"),
         (re.compile(r"^(?:(?:average|avg|mean)[\s_\-]*tpot|tpot[\s_\-]*(?:average|avg|mean)|平均\s*tpot|tpot)$", re.I), "tpot_avg", "ms"),
-        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s*second|throughput|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
+        (re.compile(r"^(?:tokens?\s*(?:/\s*s(?:ec)?|per\s+second|throughput|吞吐量?)|tok/s)$", re.I), "tokens_per_sec", "tok/s"),
         (re.compile(r"^(?:流中断率|断流率|stream\s*interruption\s*rate|interruption\s*rate)$", re.I), "stream_interruption_rate", "%"),
         (re.compile(r"^(?:p99(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p99", "ms"),
         (re.compile(r"^(?:p95(?:\s*(?:latency|response\s*time|延迟|耗时|响应时间))?)$", re.I), "p95", "ms"),
@@ -465,7 +499,7 @@ class FactValidator:
         if sm is not None:
             if metric_name in ("ttft_p50", "ttft_p90", "ttft_p95", "ttft_p99"):
                 val = (sm.ttft_percentiles or {}).get(metric_name.split("_", 1)[1])
-                return float(val) if isinstance(val, (int, float)) else None
+                return FactValidator._finite_float(val)
             sm_map = {
                 "ttft_avg": sm.ttft_avg_ms,
                 "ttft_max": sm.ttft_max_ms,
@@ -476,14 +510,29 @@ class FactValidator:
             }
             if metric_name in sm_map:
                 val = sm_map[metric_name]
-                return float(val) if isinstance(val, (int, float)) else None
+                return FactValidator._finite_float(val)
         return None
+
+    @staticmethod
+    def _finite_float(val: object) -> Optional[float]:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None
+        return fval if math.isfinite(fval) else None
 
     @staticmethod
     def _values(scopes: list, metric_name: str) -> list[float]:
         key = _SCOPE_KEYS.get(metric_name, metric_name)
-        return [float(scope[key]) for scope in scopes
-                if isinstance(scope, dict) and isinstance(scope.get(key), (int, float))]
+        out: list[float] = []
+        for scope in scopes:
+            if isinstance(scope, dict):
+                fval = FactValidator._finite_float(scope.get(key))
+                if fval is not None:
+                    out.append(fval)
+        return out
 
     @classmethod
     def _label_values(cls, fact: FactSheet, label: str, metric_name: str) -> list[float]:
@@ -508,10 +557,16 @@ class FactValidator:
             if metric_name == "avg_response_time":
                 # "新建连接平均耗时 933ms" is an average too, of one phase of the request.
                 timing = (summary.diagnostics or {}).get("timing") or {}
-                values += [float(value) for value in timing.values() if isinstance(value, (int, float))]
+                values += [
+                    fval
+                    for value in timing.values()
+                    if (fval := cls._finite_float(value)) is not None
+                ]
         sm = fact.streaming_metrics or (summary.streaming_metrics if summary is not None else None)
-        if sm is not None and metric_name == "tokens_per_sec" and isinstance(sm.per_stream_tokens_per_sec_avg, (int, float)):
-            values.append(float(sm.per_stream_tokens_per_sec_avg))
+        if sm is not None and metric_name == "tokens_per_sec":
+            per_stream = cls._finite_float(sm.per_stream_tokens_per_sec_avg)
+            if per_stream is not None:
+                values.append(per_stream)
         return values
 
     @classmethod
@@ -527,6 +582,8 @@ class FactValidator:
     @staticmethod
     def _matches(claimed: float, actual: float, metric_name: str, absolute_ms: float, tolerance: float) -> bool:
         """Compare claimed vs actual with domain-aware tolerance."""
+        if not (math.isfinite(claimed) and math.isfinite(actual)):
+            return False
         diff = abs(claimed - actual)
         if metric_name in RESPONSE_TIME_METRICS:
             # Rounding to a coarser unit is fine; the allowance shrinks with the value.
@@ -628,6 +685,20 @@ class FactValidator:
             own_before_start = max(clause_start + seg_rel_start, prev_span_end)
             own_before = analysis_text[own_before_start:span.start]
             listed = label is not None and self._named_label(fact, segment) is None
+            if listed:
+                own_before_no_subject = own_before
+                for _subj_pat in (
+                    _COMPARISON_INTRO,
+                    _SUBJECT_BASELINE,
+                    _SUBJECT_PREVIOUS,
+                    _SUBJECT_REQUIREMENT,
+                    _SUBJECT_CURRENT,
+                ):
+                    own_before_no_subject = _subj_pat.sub("", own_before_no_subject)
+                if not _is_continuation_only(own_before_no_subject):
+                    # Segment introduces an unmeasured label name rather than continuing the prior label.
+                    label = None
+                    listed = False
             explicit_overall = bool(_OVERALL.search(before)) or span.table_overall
 
             # Resolve run subject separately from metric scope (overall vs label) before deciding whether to skip.
@@ -661,18 +732,20 @@ class FactValidator:
                         comparison_subject = after_subj
                         strict_comparison = True
 
-            if comparison_subject is None and actual is None:
+            label_vals = self._label_values(fact, label, claim.metric_name) if label is not None else []
+            if comparison_subject is None and actual is None and (explicit_overall or not label_vals):
                 missing_fields.append(claim.metric_name)
                 continue
 
             actual_list = [actual] if actual is not None else []
             if label is not None and listed:
                 scope = label
-                known = [*self._label_values(fact, label, claim.metric_name), *actual_list,
+                known = [*label_vals, *actual_list,
                          *self._also_measured(fact, claim.metric_name)]
             elif label is not None:
-                scope, known = label, self._label_values(fact, label, claim.metric_name)
+                scope, known = label, label_vals
                 if not known and comparison_subject is None:
+                    missing_fields.append(claim.metric_name)
                     continue
             elif explicit_overall:
                 scope, known = "overall", [*actual_list, *self._overall_values(fact, claim.metric_name)]
