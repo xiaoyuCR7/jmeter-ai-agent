@@ -36,6 +36,7 @@ router = APIRouter()
 # One save of a plan at a time: its file swap, the stored load, and a rollback stay in that order.
 _plan_save_guard = asyncio.Lock()
 _plan_save_locks: dict[str, asyncio.Lock] = {}
+_MAX_JMX_READ_BYTES = 10 * 1024 * 1024
 
 
 async def _plan_save_lock(plan_id: str) -> asyncio.Lock:
@@ -260,12 +261,16 @@ async def delete_test_plan(plan_id: str):
     if plan_id not in store.test_plans:
         raise HTTPException(status_code=404, detail="Test plan not found")
     
-    async with await _plan_save_lock(plan_id):
+    lock = await _plan_save_lock(plan_id)
+    async with lock:
         plan = store.test_plans.get(plan_id)
         if plan is None:
             raise HTTPException(status_code=404, detail="Test plan not found")
         await _delete_test_plan_from_db(plan_id)
         retained = dispose_contained_jmx(plan.jmx_path)
+    async with _plan_save_guard:
+        if _plan_save_locks.get(plan_id) is lock and not lock.locked():
+            _plan_save_locks.pop(plan_id, None)
     result = {"success": True}
     if retained:
         result["retained_paths"] = [retained]
@@ -387,7 +392,9 @@ async def parse_test_plan(plan_id: str):
 
     def _read_and_parse_jmx(path: str):
         with open(path, "rb") as f:
-            raw = f.read()
+            raw = f.read(_MAX_JMX_READ_BYTES + 1)
+        if len(raw) > _MAX_JMX_READ_BYTES:
+            raise HTTPException(status_code=413, detail="JMX file exceeds 10 MiB limit")
         if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
             content = raw.decode('utf-16')
         else:
@@ -396,6 +403,8 @@ async def parse_test_plan(plan_id: str):
 
     try:
         return await asyncio.to_thread(_read_and_parse_jmx, plan.jmx_path)
+    except HTTPException:
+        raise
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail="JMX file not found") from e
     except (ET.ParseError, ValueError) as e:
@@ -417,7 +426,9 @@ async def get_jmx_content(plan_id: str):
 
     def _read_jmx(path: str) -> str:
         with open(path, "rb") as f:
-            raw = f.read()
+            raw = f.read(_MAX_JMX_READ_BYTES + 1)
+        if len(raw) > _MAX_JMX_READ_BYTES:
+            raise HTTPException(status_code=413, detail="JMX file exceeds 10 MiB limit")
         if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
             return raw.decode('utf-16', errors='replace')
         return raw.decode('utf-8-sig', errors='replace')

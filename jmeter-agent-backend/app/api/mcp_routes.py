@@ -7,6 +7,7 @@ replies arrive only on that SSE connection.
 """
 
 import json
+import math
 import asyncio
 import logging
 import secrets
@@ -18,6 +19,17 @@ from fastapi.responses import StreamingResponse
 from app.services.mcp_server import mcp_server, MCPTransportError, SUPPORTED_PROTOCOL_VERSIONS
 
 logger = logging.getLogger(__name__)
+def _sanitize_json_value(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
 router = APIRouter(tags=["mcp"])
 
 
@@ -133,7 +145,7 @@ async def mcp_streamable_http(request: Request):
     result = response.get("result")
     initialized = isinstance(result, dict) and "protocolVersion" in result
     headers = {"Mcp-Session-Id": secrets.token_urlsafe(16)} if initialized else None
-    return JSONResponse(response, headers=headers)
+    return JSONResponse(_sanitize_json_value(response), headers=headers)
 
 
 @router.get("/mcp")
@@ -191,7 +203,7 @@ async def mcp_sse(request: Request):
                     break
                 try:
                     response = await asyncio.wait_for(session.queue.get(), timeout=15.0)
-                    yield f"event: message\ndata: {json.dumps(response, ensure_ascii=False)}\n\n"
+                    yield f"event: message\ndata: {json.dumps(_sanitize_json_value(response), ensure_ascii=False, allow_nan=False)}\n\n"
                 except asyncio.TimeoutError:
                     if asyncio.get_running_loop().time() - last_heartbeat >= 15:
                         last_heartbeat = asyncio.get_running_loop().time()

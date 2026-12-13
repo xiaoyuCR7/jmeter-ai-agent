@@ -2,7 +2,7 @@
 
 import math
 from typing import Any, Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Path as FastAPIPath, Query
 
 from app.services import baseline_compare
 from app.services.db_store import db_store
@@ -66,7 +66,7 @@ async def get_active_baseline(
 
 @router.post("/baselines/{baseline_id}/activate")
 async def activate_baseline(
-    baseline_id: int,
+    baseline_id: int = FastAPIPath(..., ge=1, le=(1 << 63) - 1),
 ):
     """Activate a baseline; other baselines in the same scope are deactivated."""
     baseline = await db_store.set_active_baseline(baseline_id)
@@ -77,7 +77,7 @@ async def activate_baseline(
 
 @router.delete("/baselines/{baseline_id}")
 async def delete_baseline(
-    baseline_id: int,
+    baseline_id: int = FastAPIPath(..., ge=1, le=(1 << 63) - 1),
 ):
     """Delete a performance baseline."""
     deleted = await db_store.delete_baseline(baseline_id)
