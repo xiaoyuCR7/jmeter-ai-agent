@@ -258,7 +258,13 @@ class MCPServer:
             return await task
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
-                raise  # the caller left; awaiting the task has already cancelled it
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await asyncio.gather(task, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        pass
+                raise  # the caller left; task cancellation and cleanup have been awaited
             return self._error_response(body["id"], -32800, "Request cancelled")
 
     async def _execute_request(self, body: dict) -> dict:

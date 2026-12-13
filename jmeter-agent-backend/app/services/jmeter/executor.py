@@ -357,7 +357,11 @@ class JMeterExecutor:
                         info.status = TestExecutionStatus.COMPLETED
                     info.progress = 100
                 except asyncio.CancelledError:
-                    await asyncio.to_thread(self._kill_process, execution_id)
+                    try:
+                        await asyncio.shield(asyncio.to_thread(self._kill_process, execution_id))
+                    except asyncio.CancelledError:
+                        entry['cleanup_failed'] = True
+                        raise
                     info.status = TestExecutionStatus.CANCELLED
                     raise
                 except asyncio.TimeoutError:
