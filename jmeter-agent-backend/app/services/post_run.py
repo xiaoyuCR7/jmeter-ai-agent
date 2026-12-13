@@ -432,7 +432,7 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             fact = await fact_ledger.load(execution.id)
             if fact:
                 await record_hypotheses(execution, fact)
-        current = store.get_execution(execution.id)
+        current = await store.get_execution_full(execution.id)
         if current is not None:
             execution.storage_version = current.storage_version
             from app.services.execution_lifecycle import persist_execution
@@ -450,7 +450,7 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             _reanalyses.pop(execution.id, None)
         if not persisted:
             # Read the version again: follow-up questions are not allowed meanwhile, but a delete is.
-            current = store.get_execution(execution.id)
+            current = await store.get_execution_full(execution.id)
             if current is not None:
                 execution.storage_version = current.storage_version
                 from app.services.execution_lifecycle import persist_execution
@@ -465,7 +465,7 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
 async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestExecutionInfo:
     """Write the run's AI analysis again in the background; the report page polls report_status."""
     from app.services.execution_lifecycle import persist_execution
-    current = store.get_execution(execution_id)
+    current = await store.get_execution_full(execution_id)
     if current is None:
         raise LookupError(execution_id)
     if current.status != TestExecutionStatus.COMPLETED or not current.summary:
@@ -508,7 +508,7 @@ async def recover_interrupted():
     from app.services.execution_lifecycle import TERMINAL, persist_execution
     for execution in list(store.executions.values()):
         if execution.report_status == 'running' and execution.status in TERMINAL:
-            execution = (store.get_execution(execution.id) or execution).model_copy(deep=True)  # Whole, to be saved.
+            execution = ((await store.get_execution_full(execution.id)) or execution).model_copy(deep=True)  # Whole, to be saved.
             execution.report_status, execution.report_error = 'failed', interrupted()
             try:
                 await persist_execution(execution)
@@ -575,7 +575,7 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
             )
             persisted_ok = True
             if analysis_written:
-                current = store.get_execution(execution.id)
+                current = await store.get_execution_full(execution.id)
                 if current is not None:
                     if hasattr(execution, 'storage_version') and hasattr(current, 'storage_version'):
                         execution.storage_version = current.storage_version
