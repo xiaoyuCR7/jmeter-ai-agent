@@ -184,6 +184,12 @@ const startWorkflow = async () => {
     }
   } catch (e: any) {
     if (runId !== workflowRunId || e?.name === 'AbortError') return
+    workflowSteps.value.forEach((s: any) => {
+      if (s.active) {
+        s.active = false
+        s.error = true
+      }
+    })
     ElMessage.error(t('aiChat.workflowFailed', { message: e.message || 'Unknown error' }))
     workflowRunning.value = false
   } finally {
