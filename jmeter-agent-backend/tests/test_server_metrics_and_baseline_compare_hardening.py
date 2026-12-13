@@ -98,3 +98,37 @@ def test_compare_transactions_handles_none_and_bool_counts():
     rows = baseline_compare.compare_transactions(base, target)
     labels = {r["label"] for r in rows}
     assert labels == {"GET /ok"}
+
+
+def test_analyze_skips_oversized_int_timestamp_without_dropping_other_series():
+    raw = {
+        "test_start": 1000.0,
+        "test_end": 1060.0,
+        "metrics": [
+            {
+                "name": "CPU",
+                "unit": "%",
+                "series": [
+                    {
+                        "labels": "bad-series",
+                        "points": [
+                            [10**400, 99.0],
+                        ],
+                    },
+                    {
+                        "labels": "good-series",
+                        "points": [
+                            [1020.0, 35.0],
+                            [1040.0, 45.0],
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    summary = _summary({})
+    result = server_metrics.analyze(raw, summary)
+    assert result["status"] == "ok"
+    assert len(result["metrics"]) == 1
+    assert result["metrics"][0]["series"] == "good-series"
+    assert result["metrics"][0]["avg"] == 40.0

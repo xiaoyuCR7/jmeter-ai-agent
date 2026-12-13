@@ -306,7 +306,7 @@ async def _query_range(client: httpx.AsyncClient, base: str, promql: str, start:
             try:
                 ts = float(timestamp)
                 number = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if math.isfinite(ts) and math.isfinite(number):
                 points.append([ts, number])
@@ -498,7 +498,7 @@ def analyze(raw: dict, summary: DetailedTestSummary) -> dict:
                     continue
                 try:
                     t_val, v_val = float(raw_t), float(raw_v)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
                 if math.isfinite(t_val) and math.isfinite(v_val):
                     pts.append((t_val, v_val))
