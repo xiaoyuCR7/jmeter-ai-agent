@@ -137,7 +137,7 @@ onMounted(async () => {
   try {
     const res = await api.getModels()
     if (disposed) return
-    models.value = res.data
+    models.value = Array.isArray(res.data) ? res.data : []
     if (models.value.length && !model.value) model.value = models.value[0].id
   } catch {
     if (!disposed) models.value = []

@@ -16,8 +16,9 @@ export const findingLabel = (item: ScriptFinding) => item.name === item.kind ? i
 // outside file access (409 scripts_need_approval) until the user has seen exactly what it does.
 export async function confirmScripts(findings: ScriptFinding[]): Promise<boolean> {
   const en = english()
-  const items = findings.slice(0, 15).map(item => h('li', findingLabel(item)))
-  if (findings.length > 15) items.push(h('li', en ? `…and ${findings.length - 15} more` : `……另有 ${findings.length - 15} 项`))
+  const list = Array.isArray(findings) ? findings : []
+  const items = list.slice(0, 15).map(item => h('li', findingLabel(item)))
+  if (list.length > 15) items.push(h('li', en ? `…and ${list.length - 15} more` : `……另有 ${list.length - 15} 项`))
   const message = h('div', [
     h('p', en
       ? 'This plan runs scripts or commands, or reaches files outside the app, on this machine with your privileges:'

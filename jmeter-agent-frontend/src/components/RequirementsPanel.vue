@@ -151,7 +151,13 @@ let draftOffered = false
 function normalize(data: PerformanceRequirements | null): PerformanceRequirements {
   const base = empty()
   if (!data) return base
-  return { ...base, ...data, load_profile: { ...base.load_profile, ...(data.load_profile || {}) } }
+  return {
+    ...base,
+    ...data,
+    items: Array.isArray(data.items) ? data.items : [],
+    assumptions: Array.isArray(data.assumptions) ? data.assumptions : [],
+    load_profile: { ...base.load_profile, ...(data.load_profile || {}) },
+  }
 }
 
 let disposed = false
@@ -160,6 +166,7 @@ let projectGen = 0
 let extractToken = 0
 let saveToken = 0
 let removeToken = 0
+let fileReadSeq = 0
 onUnmounted(() => {
   disposed = true
   loadSeq++
@@ -167,6 +174,7 @@ onUnmounted(() => {
   extractToken++
   saveToken++
   removeToken++
+  fileReadSeq++
 })
 
 async function load() {
@@ -196,7 +204,7 @@ async function loadModels() {
   try {
     const res = await api.getModels()
     if (disposed) return
-    models.value = (res.data || []).filter((m: any) => m.enabled !== false)
+    models.value = (Array.isArray(res.data) ? res.data : []).filter((m: any) => m.enabled !== false)
     if (!model.value && models.value.length) model.value = models.value[0].id
   } catch { /* the extract button stays disabled */ }
 }
@@ -208,6 +216,7 @@ watch(() => props.projectId, () => {
   extractToken++
   saveToken++
   removeToken++
+  fileReadSeq++
   loadedProjectId.value = null
   draft.value = empty()
   savedJson.value = JSON.stringify(draft.value)
@@ -229,17 +238,19 @@ async function onFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  const seq = ++fileReadSeq
+  const gen = projectGen
   try {
     if (file.size > 2 * 1024 * 1024) {
       ElMessage.error(L('文件超过 2MB，请只粘贴性能相关段落', 'File exceeds 2 MB; paste only the performance section'))
     } else {
       const text = await file.text()
-      if (disposed) return
+      if (disposed || seq !== fileReadSeq || gen !== projectGen) return
       docText.value = text
       sourceName.value = file.name
     }
   } catch {
-    if (!disposed) ElMessage.error(L('读取文件失败', 'Failed to read file'))
+    if (!disposed && seq === fileReadSeq && gen === projectGen) ElMessage.error(L('读取文件失败', 'Failed to read file'))
   } finally {
     input.value = ''
   }
