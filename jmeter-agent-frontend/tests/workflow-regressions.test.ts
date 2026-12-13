@@ -32,7 +32,7 @@ describe('save before run', () => {
       router: { push: vi.fn() } }
     const { handleRun } = setupFunctions(
       'TestCaseEditor',
-      ['disposed', 'planLoadSeq', 'saveSeq', 'handleSave', 'handleRun'],
+      ['disposed', 'planLoadSeq', 'saveSeq', 'runSeq', 'handleSave', 'handleRun'],
       context,
     )
     await handleRun()
