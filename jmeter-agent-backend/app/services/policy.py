@@ -395,6 +395,15 @@ def _extract_jmx_hosts(root: ET.Element) -> tuple[list[str], bool]:
     return list(dict.fromkeys(hosts)), unresolved
 
 
+def _parse_nonneg_int(text: str) -> int | None:
+    if not text.isascii() or not text.isdigit():
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, bool, int]:
     """Return (total_threads, has_unresolved_threads, max_scheduled_seconds, has_unbounded_duration, enabled_group_count)."""
     total_threads = 0
@@ -410,8 +419,9 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
         if tag == "ThreadGroup":
             enabled_groups += 1
         threads_text = _prop_text(group, "ThreadGroup.num_threads")
-        if threads_text.isascii() and threads_text.isdigit():
-            total_threads += int(threads_text)
+        threads_val = _parse_nonneg_int(threads_text)
+        if threads_val is not None:
+            total_threads += threads_val
         else:
             has_unresolved_threads = True
 
@@ -419,14 +429,10 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
         if scheduler == "true":
             duration_text = _prop_text(group, "ThreadGroup.duration")
             delay_text = _prop_text(group, "ThreadGroup.delay") or "0"
-            if (
-                duration_text.isascii()
-                and duration_text.isdigit()
-                and int(duration_text) > 0
-                and delay_text.isascii()
-                and delay_text.isdigit()
-            ):
-                group_seconds = int(delay_text) + int(duration_text)
+            duration_val = _parse_nonneg_int(duration_text)
+            delay_val = _parse_nonneg_int(delay_text)
+            if duration_val is not None and duration_val > 0 and delay_val is not None:
+                group_seconds = delay_val + duration_val
                 max_scheduled = max(max_scheduled or 0, group_seconds)
             else:
                 has_unbounded_duration = True
@@ -434,7 +440,8 @@ def _inspect_thread_groups(root: ET.Element) -> tuple[int, bool, int | None, boo
             for sub in group.iter():
                 if sub.get("name") == "LoopController.loops":
                     val = (sub.text or "").strip()
-                    if not (val.isascii() and val.isdigit()) or int(val) <= 0:
+                    loops_val = _parse_nonneg_int(val)
+                    if loops_val is None or loops_val <= 0:
                         has_unbounded_duration = True
                 if sub.get("name") == "LoopController.continue_forever":
                     val = (sub.text or "").strip().lower()
@@ -829,7 +836,7 @@ def _inspect_plan_context(
                 try:
                     from app.services.experiments import capacity_steps
                     num_steps = len(capacity_steps(start_t, max_t, factor_val))
-                except ValueError:
+                except (ValueError, OverflowError):
                     ctx.has_unbounded_duration = True
                     num_steps = 0
         else:

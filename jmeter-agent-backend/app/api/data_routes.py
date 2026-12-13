@@ -144,12 +144,12 @@ async def upload_csv(
         ext != ".csv"
         or not stem.strip(". ")
         or any(ord(ch) < 32 for ch in safe_name)
+        or len(safe_name.encode("utf-8")) > 200
     ):
         raise HTTPException(status_code=400, detail="Invalid CSV filename")
     filepath = _data_path(os.path.join(project_dir, safe_name), write=True)
     if os.path.exists(filepath):
-        base, ext = os.path.splitext(safe_name)
-        safe_name = f"{base}_{str(uuid.uuid4())[:6]}{ext}"
+        safe_name = f"{stem}_{str(uuid.uuid4())[:6]}{ext}"
         filepath = _data_path(os.path.join(project_dir, safe_name), write=True)
 
     spool = await _read_bounded_upload(file)
@@ -163,8 +163,7 @@ async def upload_csv(
                 await _copy_upload_cancellable(spool, filepath)
                 break
             except FileExistsError:
-                base, ext = os.path.splitext(safe_name)
-                safe_name = f"{base}_{str(uuid.uuid4())[:6]}{ext}"
+                safe_name = f"{stem}_{str(uuid.uuid4())[:6]}{ext}"
 
         columns, row_count, size_bytes = await asyncio.to_thread(_inspect_csv, filepath)
     finally:
