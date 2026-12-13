@@ -578,7 +578,7 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                 try:
                     current = await store.get_execution_full(execution.id)
                 except Exception as error:
-                    current = store.get_execution(execution.id)
+                    current = await asyncio.to_thread(store.get_execution, execution.id)
                     if current is None and execution.id in store.executions:
                         persisted_ok = False
                     logger.warning("Post-run analysis lookup skipped for %s: %s", execution.id, error)
