@@ -1,5 +1,6 @@
 """JMX XML 解析器：将 .jmx 文件解析为 JSON 树结构"""
 import copy
+import math
 import os
 import xml.etree.ElementTree as ET
 import uuid
@@ -216,7 +217,8 @@ def _parse_property(elem: ET.Element) -> tuple:
         if text is None:
             text = elem.text or "0"
         try:
-            return name, float(text)
+            value = float(text)
+            return name, value if math.isfinite(value) else text
         except ValueError:
             return name, text
 
