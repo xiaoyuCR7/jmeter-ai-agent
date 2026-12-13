@@ -1062,6 +1062,12 @@ class ExecutionLifecycle:
             stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
             if stopper is not None:
                 await stopper(execution_id)
+                return
+        # Signal cancellation without awaiting the run task: run()'s finally awaits this guard task,
+        # so awaiting the run task here would create a cancellation cycle.
+        task = self._tasks.get(execution_id)
+        if task is not None and not task.done():
+            task.cancel()
 
     async def execute(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None,

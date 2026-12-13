@@ -24,6 +24,7 @@ _SHA_RE = re.compile(r'^[0-9a-fA-F]{7,40}$')
 _SAFE_SLUG_RE = re.compile(r'^[A-Za-z0-9._/@:-]{1,200}$')
 MAX_DIFF_EXCERPT_BYTES = 16 * 1024
 MAX_DIFF_STAT_BYTES = 4 * 1024
+MAX_NAME_ONLY_BYTES = 64 * 1024
 MAX_CHANGED_FILES = 200
 MAX_COMMIT_MESSAGE_LEN = 500
 GIT_SUBPROCESS_TIMEOUT_SECONDS = 10
@@ -359,10 +360,21 @@ def inspect_git_changes(
 
     if safe_base:
         rev_range = f'{safe_base}..{safe_head}'
-        names_out = _run_git_readonly(repo_path, ['diff', '--name-only', rev_range, '--'])
+        names_out = _run_git_readonly(
+            repo_path,
+            ['diff', '--name-only', rev_range, '--'],
+            max_stdout_bytes=MAX_NAME_ONLY_BYTES,
+        )
+        if names_out.endswith(_TRUNCATION_SUFFIX):
+            names_out = names_out[:-len(_TRUNCATION_SUFFIX)]
+            names_out = names_out.rsplit('\n', 1)[0] if '\n' in names_out else ''
         changed_files = [line.strip() for line in names_out.splitlines() if line.strip()][:MAX_CHANGED_FILES]
         diff_stat = _clip_utf8(
-            _run_git_readonly(repo_path, ['diff', '--stat', rev_range, '--']).strip(),
+            _run_git_readonly(
+                repo_path,
+                ['diff', '--stat', rev_range, '--'],
+                max_stdout_bytes=MAX_DIFF_STAT_BYTES,
+            ).strip(),
             MAX_DIFF_STAT_BYTES,
         )
         diff_excerpt = _run_git_readonly(
@@ -372,11 +384,20 @@ def inspect_git_changes(
         )
     else:
         names_out = _run_git_readonly(
-            repo_path, ['diff-tree', '--no-commit-id', '--name-only', '-r', safe_head]
+            repo_path,
+            ['diff-tree', '--no-commit-id', '--name-only', '-r', safe_head],
+            max_stdout_bytes=MAX_NAME_ONLY_BYTES,
         )
+        if names_out.endswith(_TRUNCATION_SUFFIX):
+            names_out = names_out[:-len(_TRUNCATION_SUFFIX)]
+            names_out = names_out.rsplit('\n', 1)[0] if '\n' in names_out else ''
         changed_files = [line.strip() for line in names_out.splitlines() if line.strip()][:MAX_CHANGED_FILES]
         diff_stat = _clip_utf8(
-            _run_git_readonly(repo_path, ['show', '--stat', '--format=', safe_head]).strip(),
+            _run_git_readonly(
+                repo_path,
+                ['show', '--stat', '--format=', safe_head],
+                max_stdout_bytes=MAX_DIFF_STAT_BYTES,
+            ).strip(),
             MAX_DIFF_STAT_BYTES,
         )
         diff_excerpt = _run_git_readonly(
