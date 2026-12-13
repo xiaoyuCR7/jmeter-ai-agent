@@ -225,6 +225,8 @@ class MetricClaimExtractor:
                 if unit == "s" and canonical_name in RESPONSE_TIME_METRICS:
                     value *= 1000
                     unit = "ms"
+                if not math.isfinite(value):
+                    continue
 
                 claimed_ranges.append((match.start(), match.end()))
                 out.append(_Span(MetricClaim(
@@ -395,11 +397,16 @@ class MetricClaimExtractor:
                     if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
                         continue
                     col_subj, col_unit, col_overall = col_meta.get(val_idx, (None, None, False))
-                    value = float(m.group(1).replace(",", ""))
+                    try:
+                        value = float(m.group(1).replace(",", ""))
+                    except ValueError:
+                        continue
                     unit = self._normalize_unit(m.group(2)) if m.group(2) else (col_unit or metric_unit)
                     if unit == "s" and canonical in RESPONSE_TIME_METRICS:
                         value *= 1000
                         unit = "ms"
+                    if not math.isfinite(value):
+                        continue
                     existing_ranges.append((val_start, val_end))
                     row_emitted_cols.add(val_idx)
                     spans.append(_Span(MetricClaim(
@@ -424,11 +431,16 @@ class MetricClaimExtractor:
                     if any(s <= val_start < e for s, e in code) or _overlaps(val_start, val_end):
                         continue
                     col_subj, col_unit, col_overall = col_meta.get(col_idx, (None, None, False))
-                    value = float(m.group(1).replace(",", ""))
+                    try:
+                        value = float(m.group(1).replace(",", ""))
+                    except ValueError:
+                        continue
                     unit = self._normalize_unit(m.group(2)) if m.group(2) else (col_unit or metric_unit)
                     if unit == "s" and canonical in RESPONSE_TIME_METRICS:
                         value *= 1000
                         unit = "ms"
+                    if not math.isfinite(value):
+                        continue
                     existing_ranges.append((val_start, val_end))
                     spans.append(_Span(MetricClaim(
                         metric_name=canonical,
@@ -582,7 +594,13 @@ class FactValidator:
     @staticmethod
     def _matches(claimed: float, actual: float, metric_name: str, absolute_ms: float, tolerance: float) -> bool:
         """Compare claimed vs actual with domain-aware tolerance."""
-        if not (math.isfinite(claimed) and math.isfinite(actual)):
+        if (
+            isinstance(claimed, bool)
+            or isinstance(actual, bool)
+            or not isinstance(claimed, (int, float))
+            or not isinstance(actual, (int, float))
+            or not (math.isfinite(claimed) and math.isfinite(actual))
+        ):
             return False
         diff = abs(claimed - actual)
         if metric_name in RESPONSE_TIME_METRICS:
@@ -627,23 +645,32 @@ class FactValidator:
         structured_extra: dict[str, dict] | None = None
         extra_by_metric: dict[str, list[float]] | None = None
         flat_extra: list[float] = []
+        def _clean_floats(values: object) -> list[float]:
+            if values is None or isinstance(values, (str, bytes, dict)):
+                return []
+            try:
+                seq = list(values)
+            except TypeError:
+                return []
+            return [fval for v in seq if (fval := self._finite_float(v)) is not None]
+
         if isinstance(extra_values, dict):
             if any(k in extra_values for k in ("baseline", "previous", "requirement")) and all(
                 isinstance(v, dict) for v in extra_values.values()
             ):
                 structured_extra = extra_values
             else:
-                extra_by_metric = {k: list(v) for k, v in extra_values.items()}
+                extra_by_metric = {k: _clean_floats(v) for k, v in extra_values.items()}
         else:
-            flat_extra = list(extra_values)
+            flat_extra = _clean_floats(extra_values)
 
         def _comparison_candidates(subject: str, metric_name: str, lbl: Optional[str], is_overall_scope: bool) -> list[float]:
             alt_key = _SCOPE_KEYS.get(metric_name)
 
             def _lookup(bucket: dict) -> list[float]:
-                vals = list(bucket.get(metric_name) or [])
+                vals = _clean_floats(bucket.get(metric_name))
                 if alt_key and alt_key != metric_name:
-                    for v in bucket.get(alt_key) or []:
+                    for v in _clean_floats(bucket.get(alt_key)):
                         if v not in vals:
                             vals.append(v)
                 return vals
@@ -803,9 +830,17 @@ class FactValidator:
 
 def correction_request(mismatches: list[dict], output_shape: str, lang: str = 'zh-CN') -> str:
     """Ask the model to fix the numbers the validator could not find in the facts, once."""
-    lines = [f"- {m['metric']} 写成了 {m['claimed']}{m.get('unit', '')}"
-             f"（{m.get('scope') or '整体'}实测 {m['actual']}{m.get('unit', '')}），"
-             f"原文：「{m.get('context', '').strip()}」" for m in mismatches]
+    lines = []
+    for m in mismatches:
+        unit = m.get('unit', '')
+        scope = m.get('scope') or '整体'
+        actual = m.get('actual')
+        actual_text = f"{scope}未找到对应参考实测值" if actual is None else f"{scope}实测 {actual}{unit}"
+        lines.append(
+            f"- {m['metric']} 写成了 {m['claimed']}{unit}"
+            f"（{actual_text}），"
+            f"原文：「{m.get('context', '').strip()}」"
+        )
     return ("程序核对了你写的数字，下面这些在事实表和证据里都找不到对应的值：\n" + "\n".join(lines) +
             "\n\n逐个改正：换成事实表或证据里对应范围的值；找不到依据的就删掉这个数字。"
             f"其它内容保持不变。{output_shape}"

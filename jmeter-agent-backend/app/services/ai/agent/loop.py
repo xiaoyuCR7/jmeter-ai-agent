@@ -132,9 +132,15 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
             if any(not isinstance(i, str) or not i.strip() for i in ids) or len(set(ids)) != len(ids):
                 return finish(False, 'Tool call IDs must be nonempty and unique within a response',
                               ErrorCategory.INPUT_ERROR)
+            def _safe_tool_args_json(arguments: object) -> str:
+                try:
+                    return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError):
+                    return '{}'
+
             request = AIChatMessage(role='assistant', content=response.text or '', tool_calls=[
                 {'id': call.id, 'type': 'function',
-                 'function': {'name': call.name, 'arguments': json.dumps(call.arguments, ensure_ascii=False)}}
+                 'function': {'name': call.name, 'arguments': _safe_tool_args_json(call.arguments)}}
                 for call in calls])
             conversation.append(request)
             record(request)
