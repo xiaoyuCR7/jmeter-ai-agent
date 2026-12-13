@@ -229,7 +229,7 @@
       
       <template #footer>
         <el-button @click="dialogVisible = false">{{ t('settings.cancel') }}</el-button>
-        <el-button type="primary" @click="handleSubmit" :loading="submitting">
+        <el-button type="primary" @click="handleSubmit" :loading="submitting || mutatingConfig" :disabled="mutatingConfig">
           {{ isEdit ? t('settings.save') : t('settings.add') }}
         </el-button>
       </template>
@@ -285,10 +285,12 @@ const customModelConfigs = computed(() => {
 const dialogVisible = ref(false)
 const isEdit = ref(false)
 const submitting = ref(false)
+const mutatingConfig = ref(false)
 const testing = ref(false)
 const formRef = ref<any>(null)
 let disposed = false
 let fetchSeq = 0
+let dialogSeq = 0
 let confirmingPaths = false
 const deletingIds = new Set<string>()
 const appStore = useAppStore()
@@ -482,7 +484,16 @@ const savePaths = async () => {
   }
 }
 
+watch(dialogVisible, (open) => {
+  if (!open) {
+    dialogSeq += 1
+    submitting.value = false
+  }
+})
+
 const openAddDialog = () => {
+  dialogSeq += 1
+  submitting.value = false
   isEdit.value = false
   const first = providers.value.find(p => p.key === 'deepseek') || providers.value[0]
   form.value = {
@@ -499,6 +510,8 @@ const openAddDialog = () => {
 }
 
 const openEditDialog = (row: any) => {
+  dialogSeq += 1
+  submitting.value = false
   isEdit.value = true
   form.value = {
     id: row.id,
@@ -514,17 +527,22 @@ const openEditDialog = (row: any) => {
 }
 
 const handleSubmit = async () => {
-  if (submitting.value) return
+  if (submitting.value || mutatingConfig.value) return
+  const seq = dialogSeq
   const editing = isEdit.value
+  const targetId = form.value.id
   submitting.value = true
+  let startedMutation = false
   try {
     const valid = await formRef.value?.validate().catch(() => false)
-    if (!valid || disposed) return
+    if (!valid || disposed || seq !== dialogSeq) return
+    mutatingConfig.value = true
+    startedMutation = true
 
     const provider = currentProvider.value
     const model = form.value.model.trim()
     const payload = {
-      id: editing ? form.value.id : generateId(model),
+      id: editing ? targetId : generateId(model),
       name: `${providerLabel(provider)} ${model}`,
       model,
       // 编辑时留空：后端把 "***" 识别为保留原 Key；本机服务可以没有 Key
@@ -539,7 +557,7 @@ const handleSubmit = async () => {
     }
 
     if (editing) {
-      await api.updateModelConfig(form.value.id, payload)
+      await api.updateModelConfig(targetId, payload)
       if (disposed) return
       ElMessage.success(t('settings.message.updateSuccess'))
     } else {
@@ -548,14 +566,15 @@ const handleSubmit = async () => {
       ElMessage.success(t('settings.message.addSuccess'))
     }
 
-    dialogVisible.value = false
+    if (seq === dialogSeq) dialogVisible.value = false
     await fetchData()
   } catch (error: any) {
-    if (disposed) return
+    if (disposed || seq !== dialogSeq) return
     const msg = error.response?.data?.detail || (editing ? t('settings.message.updateFailed') : t('settings.message.addFailed'))
     ElMessage.error(msg)
   } finally {
-    if (!disposed) submitting.value = false
+    if (startedMutation) mutatingConfig.value = false
+    if (!disposed && seq === dialogSeq) submitting.value = false
   }
 }
 
@@ -613,6 +632,7 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true
   fetchSeq += 1
+  dialogSeq += 1
   window.removeEventListener('resize', handleResize)
 })
 </script>
