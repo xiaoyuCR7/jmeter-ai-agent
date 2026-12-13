@@ -602,7 +602,7 @@ async def evidence_for(execution, summary: DetailedTestSummary, *, force_refresh
     if not queries:
         return {'status': 'not_configured'}
 
-    environment_url = run_environment(report_dir).get('prometheus_url')
+    environment_url = (await asyncio.to_thread(run_environment, report_dir)).get('prometheus_url')
     target_url = str(environment_url).strip().rstrip('/') if environment_url else raw_project_url
 
     start, end = get('start_time'), get('end_time')
@@ -620,7 +620,7 @@ async def evidence_for(execution, summary: DetailedTestSummary, *, force_refresh
     if end <= start:
         return {'status': 'error', 'error': 'Execution has no usable start/end time'}
 
-    raw = None if force_refresh else load_cached(report_dir)
+    raw = None if force_refresh else await asyncio.to_thread(load_cached, report_dir)
     cached_url = str(raw.get('prometheus_url') or '').strip().rstrip('/') if isinstance(raw, dict) else None
     if raw is None or cached_url != target_url:
         try:
@@ -634,7 +634,7 @@ async def evidence_for(execution, summary: DetailedTestSummary, *, force_refresh
         )
         raw = await collect(effective_config, start, end)
         try:
-            store_cache(report_dir, raw)
+            await asyncio.to_thread(store_cache, report_dir, raw)
         except OSError as error:
             logger.warning('Could not cache server metrics: %s', error)
     result = analyze(raw, summary)

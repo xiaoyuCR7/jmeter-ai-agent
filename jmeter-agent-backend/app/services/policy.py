@@ -629,7 +629,14 @@ def _inspect_plan_context(
     effective_content: bytes | None = None
     if resolved_path and os.path.isfile(resolved_path):
         try:
-            raw_content = Path(resolved_path).read_bytes()
+            _plan_p = Path(resolved_path)
+            _max_plan_bytes = 20 * 1024 * 1024
+            if _plan_p.stat().st_size > _max_plan_bytes:
+                raw_content = None
+                ctx.has_unresolved_host = True
+                ctx.has_unresolved_threads = True
+            else:
+                raw_content = _plan_p.read_bytes()
         except OSError:
             raw_content = None
 
@@ -1150,6 +1157,12 @@ def load_policy(path: str | None) -> PolicyEvaluator:
         return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
     if not policy_path.is_file():
         return PolicyEvaluator(None, load_error=f"Policy file not found: {policy_path}")
+    max_policy_bytes = 1 * 1024 * 1024
+    if st.st_size > max_policy_bytes:
+        return PolicyEvaluator(
+            None,
+            load_error=f"Policy file exceeds size limit ({st.st_size} > {max_policy_bytes} bytes)",
+        )
     cache_key = str(policy_path.resolve())
     cached = _POLICY_CACHE.get(cache_key)
     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
