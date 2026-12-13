@@ -153,7 +153,7 @@ def lint(content) -> list[dict]:
     """Problems with a plan. Errors mean it must not run; warnings mean it may mislead."""
     try:
         root = ET.fromstring(content)
-    except ET.ParseError as error:
+    except (ET.ParseError, TypeError) as error:
         return [_issue('error', 'invalid_xml', tr(f'计划不是有效的 XML：{error}', f'The plan is not valid XML: {error}'))]
     outer = root.find('hashTree')
     if root.tag != 'jmeterTestPlan' or outer is None:
@@ -480,7 +480,7 @@ def load_check(content: str, *, allow_risky: bool = False) -> dict:
         return {'checked': False, 'ok': None, 'error': str(error)[:200]}
     try:
         zeroed = _without_threads(content)
-    except ET.ParseError as error:
+    except (ET.ParseError, TypeError) as error:
         return {'checked': True, 'ok': False, 'error': str(error)[:300]}
     if not allow_risky:
         from app.services.jmeter import script_risk

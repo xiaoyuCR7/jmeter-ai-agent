@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import socket
+import zlib
 from typing import Optional
 from urllib.parse import quote, urlsplit
 
@@ -61,13 +62,35 @@ def _validated_api_base(raw_base: str) -> str:
 
 
 async def _get_bounded_json(client: httpx.AsyncClient, url: str, headers: dict) -> object:
-    async with client.stream('GET', url, headers=headers) as response:
+    req_headers = {**headers, 'Accept-Encoding': 'identity'}
+    async with client.stream('GET', url, headers=req_headers) as response:
         response.raise_for_status()
+        encoding = (response.headers.get('content-encoding') or '').strip().lower()
         buf = bytearray()
-        async for chunk in response.aiter_bytes():
-            buf.extend(chunk)
-            if len(buf) > _MAX_RESPONSE_BYTES:
+        if encoding in ('', 'identity'):
+            async for chunk in response.aiter_raw():
+                buf.extend(chunk)
+                if len(buf) > _MAX_RESPONSE_BYTES:
+                    raise ValueError('Model list response exceeded maximum allowed size')
+            return json.loads(bytes(buf))
+        if encoding not in ('gzip', 'x-gzip', 'deflate'):
+            raise ValueError(f'Unsupported Content-Encoding: {encoding}')
+        wbits = 16 + zlib.MAX_WBITS if encoding in ('gzip', 'x-gzip') else zlib.MAX_WBITS
+        decomp = zlib.decompressobj(wbits)
+        raw_total = 0
+        async for chunk in response.aiter_raw():
+            raw_total += len(chunk)
+            if raw_total > _MAX_RESPONSE_BYTES:
                 raise ValueError('Model list response exceeded maximum allowed size')
+            allowance = _MAX_RESPONSE_BYTES - len(buf) + 1
+            decoded = decomp.decompress(chunk, allowance)
+            buf.extend(decoded)
+            if len(buf) > _MAX_RESPONSE_BYTES or decomp.unconsumed_tail:
+                raise ValueError('Model list response exceeded maximum allowed size')
+        tail = decomp.flush(_MAX_RESPONSE_BYTES - len(buf) + 1)
+        buf.extend(tail)
+        if len(buf) > _MAX_RESPONSE_BYTES:
+            raise ValueError('Model list response exceeded maximum allowed size')
         return json.loads(bytes(buf))
 
 
