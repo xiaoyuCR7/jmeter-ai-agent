@@ -201,18 +201,28 @@ def _sync_pinned_dns_for_retargeted_plan(
 
     top_level_dns = {el for el in list(tree) if el.tag == 'DNSCacheManager'}
     has_top_level_pin = False
+    has_scoped_enabled_dns = False
+    top_level_non_custom: list[ET.Element] = []
     for dns in dns_managers:
         if (dns.get('enabled') or '').strip().lower() == 'false':
             continue
+        is_custom = _text(dns, 'DNSCacheManager.isCustomResolver').lower() == 'true'
+        if dns not in top_level_dns:
+            has_scoped_enabled_dns = True
+        elif not is_custom:
+            top_level_non_custom.append(dns)
+            continue
         hosts_coll = dns.find("collectionProp[@name='DNSCacheManager.hosts']")
         if hosts_coll is None:
-            continue
+            if not is_custom:
+                continue
+            hosts_coll = ET.SubElement(dns, 'collectionProp', {'name': 'DNSCacheManager.hosts'})
         # Remove only entries for replaced hosts (or an existing stale entry for target domain).
         for entry in list(hosts_coll):
             name = _text(entry, 'StaticHost.Name').lower()
             if name in replaced_set or name == domain.lower():
                 hosts_coll.remove(entry)
-        if chosen_ip is not None:
+        if chosen_ip is not None and is_custom:
             entry = ET.SubElement(hosts_coll, 'elementProp', {'name': domain, 'elementType': 'StaticHost'})
             n_prop = ET.SubElement(entry, 'stringProp', {'name': 'StaticHost.Name'})
             n_prop.text = domain
@@ -222,10 +232,48 @@ def _sync_pinned_dns_for_retargeted_plan(
                 has_top_level_pin = True
 
     if chosen_ip is not None and not has_top_level_pin:
-        holder = ET.Element('hashTree')
-        _add_dns_cache_manager(holder, domain, chosen_ip)
-        for offset, node in enumerate(list(holder)):
-            tree.insert(offset, node)
+        if has_scoped_enabled_dns:
+            # Do not insert a plan-level manager over ThreadGroup-local managers (JMeter applies outer
+            # managers last and replaces the resolver). Pin only ThreadGroups lacking an enabled custom manager.
+            children = list(tree)
+            for idx, child in enumerate(children):
+                if child.tag.endswith('ThreadGroup') and idx + 1 < len(children) and children[idx + 1].tag == 'hashTree':
+                    tg_tree = children[idx + 1]
+                    tg_has_pin = any(
+                        el.tag == 'DNSCacheManager'
+                        and (el.get('enabled') or '').strip().lower() != 'false'
+                        and _text(el, 'DNSCacheManager.isCustomResolver').lower() == 'true'
+                        for el in list(tg_tree)
+                    )
+                    if not tg_has_pin:
+                        holder = ET.Element('hashTree')
+                        _add_dns_cache_manager(holder, domain, chosen_ip)
+                        for offset, node in enumerate(list(holder)):
+                            tg_tree.insert(offset, node)
+        elif top_level_non_custom:
+            # Promote the existing enabled top-level manager to custom resolver so it actually honors the pin.
+            dns = top_level_non_custom[0]
+            custom_prop = dns.find("boolProp[@name='DNSCacheManager.isCustomResolver']")
+            if custom_prop is None:
+                custom_prop = ET.SubElement(dns, 'boolProp', {'name': 'DNSCacheManager.isCustomResolver'})
+            custom_prop.text = 'true'
+            hosts_coll = dns.find("collectionProp[@name='DNSCacheManager.hosts']")
+            if hosts_coll is None:
+                hosts_coll = ET.SubElement(dns, 'collectionProp', {'name': 'DNSCacheManager.hosts'})
+            for entry in list(hosts_coll):
+                name = _text(entry, 'StaticHost.Name').lower()
+                if name in replaced_set or name == domain.lower():
+                    hosts_coll.remove(entry)
+            entry = ET.SubElement(hosts_coll, 'elementProp', {'name': domain, 'elementType': 'StaticHost'})
+            n_prop = ET.SubElement(entry, 'stringProp', {'name': 'StaticHost.Name'})
+            n_prop.text = domain
+            a_prop = ET.SubElement(entry, 'stringProp', {'name': 'StaticHost.Address'})
+            a_prop.text = chosen_ip
+        else:
+            holder = ET.Element('hashTree')
+            _add_dns_cache_manager(holder, domain, chosen_ip)
+            for offset, node in enumerate(list(holder)):
+                tree.insert(offset, node)
 
 
 def apply(content: bytes, environment: dict, other_base_urls: list[str]) -> tuple[bytes, dict]:
