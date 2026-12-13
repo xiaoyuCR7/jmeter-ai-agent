@@ -201,6 +201,8 @@ def _sync_pinned_dns_for_retargeted_plan(
 
     updated_any = False
     for dns in dns_managers:
+        if dns.get('enabled') == 'false':
+            continue
         hosts_coll = dns.find("collectionProp[@name='DNSCacheManager.hosts']")
         if hosts_coll is None:
             continue

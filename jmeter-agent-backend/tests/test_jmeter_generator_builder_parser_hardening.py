@@ -154,3 +154,47 @@ def test_xml_rows_clears_root_children_during_streaming():
     rows = list(parser._xml_rows(io.BytesIO(xml_data.encode("utf-8"))))
     assert [r["label"] for r in rows] == ["GET /a", "GET /b"]
     assert [r["elapsed"] for r in rows] == [12, 15]
+
+
+def test_environment_apply_adds_enabled_dns_pin_when_only_disabled_dns_manager_exists(monkeypatch):
+    mcp_jmx = b"""<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="MCP Plan" enabled="true"/>
+    <hashTree>
+      <DNSCacheManager guiclass="DNSCachePanel" testclass="DNSCacheManager" testname="Disabled DNS" enabled="false">
+        <boolProp name="DNSCacheManager.isCustomResolver">true</boolProp>
+        <collectionProp name="DNSCacheManager.hosts">
+          <elementProp name="old.example.com" elementType="StaticHost">
+            <stringProp name="StaticHost.Name">old.example.com</stringProp>
+            <stringProp name="StaticHost.Address">1.2.3.4</stringProp>
+          </elementProp>
+        </collectionProp>
+      </DNSCacheManager>
+      <hashTree/>
+      <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="MCP call" enabled="true">
+        <stringProp name="HTTPSampler.protocol">https</stringProp>
+        <stringProp name="HTTPSampler.domain">old.example.com</stringProp>
+        <stringProp name="HTTPSampler.port"></stringProp>
+        <stringProp name="HTTPSampler.path">/mcp</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>"""
+
+    monkeypatch.setattr(
+        "app.services.engines.async_stream_engine.resolve_and_validate_stream_target_url",
+        lambda url: (url, ["93.184.216.34"]),
+    )
+
+    out_bytes, _ = env_service.apply(
+        mcp_jmx,
+        {"base_url": "staging.example.com", "headers": {}, "variables": {}},
+        ["https://old.example.com"],
+    )
+    root = ET.fromstring(out_bytes)
+    enabled_dns = [d for d in root.iter("DNSCacheManager") if d.get("enabled") != "false"]
+    assert len(enabled_dns) == 1
+    addrs = [p.text for p in enabled_dns[0].iter("stringProp") if p.get("name") == "StaticHost.Address"]
+    assert "93.184.216.34" in addrs
