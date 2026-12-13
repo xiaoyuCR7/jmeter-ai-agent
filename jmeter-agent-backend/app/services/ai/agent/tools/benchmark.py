@@ -170,9 +170,14 @@ async def _submit_jmeter_with_production_confirmation(
     from app.services.execution_lifecycle import execution_lifecycle
     from app.services.jmeter.environment import ProductionRunNeedsConfirmation
 
+    import hashlib
+    from pathlib import Path
+
     headless_or_policy = settings.DEPLOY_MODE == "headless" or bool((settings.POLICY_FILE or "").strip())
     shown = approved_details.get() or {}
     submit_kwargs["confirm_production"] = bool(shown.get("production_approved"))
+    jmx_file = Path(jmx_path)
+    approved_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest() if jmx_file.is_file() else None
     try:
         return await execution_lifecycle.submit(jmx_path, **submit_kwargs)
     except ProductionRunNeedsConfirmation as error:
@@ -190,12 +195,7 @@ async def _submit_jmeter_with_production_confirmation(
             if _active is not None
             else {"id": None, "kind": "none", "base_url": ""}
         )
-        import hashlib
-        from pathlib import Path
-
         effective_project_id = submit_kwargs.get("project_id") or "default"
-        jmx_file = Path(jmx_path)
-        approved_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest() if jmx_file.is_file() else None
         decision = await confirmations.ask(
             tool_name,
             {"target_url": target_url, "project_id": effective_project_id},
@@ -611,7 +611,7 @@ async def run_mcp_benchmark(
             callback_url=callback_url,
             callback_tag=callback_tag,
             git_context=git_context,
-            forbid_environment_credentials=True,
+            forbid_environment_credentials=off_allowlist,
         )
         return {
             "execution_id": execution.id,

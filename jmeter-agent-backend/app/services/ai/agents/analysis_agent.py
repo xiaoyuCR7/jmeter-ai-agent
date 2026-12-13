@@ -234,6 +234,8 @@ class AnalysisAgent(BaseAgent):
                 try:
                     execution = await store.get_execution_full(execution_id)
                 except Exception:
+                    execution = None
+                if execution is None:
                     execution = store.get_execution(execution_id)
             remembered = await analysis_context.recall(execution) if execution else analysis_context.Recall()
             heuristics_prompt = get_heuristics_prompt()
