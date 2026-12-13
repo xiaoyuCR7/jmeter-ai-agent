@@ -526,7 +526,14 @@ async def start_reanalysis(
             await persist_execution(execution)
         except Exception:
             if clearing_failed:
-                _restore_analysis_markdown(execution, previous_markdown)
+                latest = store.get_execution(execution_id)
+                if (
+                    latest is not None
+                    and latest.project_id == execution.project_id
+                    and latest.test_plan_id == execution.test_plan_id
+                    and latest.start_time == execution.start_time
+                ):
+                    _restore_analysis_markdown(execution, previous_markdown)
             raise
         _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
         return execution

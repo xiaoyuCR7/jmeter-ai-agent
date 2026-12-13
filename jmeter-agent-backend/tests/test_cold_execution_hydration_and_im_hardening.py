@@ -326,7 +326,8 @@ async def test_reanalyze_preserves_completed_status_and_emits_when_hypothesis_in
 
 @pytest.mark.asyncio
 async def test_start_reanalysis_rejects_mismatched_project_or_plan_identity(monkeypatch):
-    from app.services import post_run
+    from unittest.mock import AsyncMock
+    from app.services import execution_lifecycle, post_run
 
     exec_info = TestExecutionInfo(
         id="exec-reused-id",
@@ -346,17 +347,72 @@ async def test_start_reanalysis_rejects_mismatched_project_or_plan_identity(monk
             sent_bytes_per_sec=0.0,
         ),
     )
+    persist_mock = AsyncMock()
     monkeypatch.setattr(post_run.store, "get_execution", lambda eid: exec_info if eid == "exec-reused-id" else None)
+    monkeypatch.setattr(execution_lifecycle, "persist_execution", persist_mock)
 
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError) as exc_proj:
         await post_run.start_reanalysis(
             "exec-reused-id",
             expected_project_id="proj-expected",
             expected_test_plan_id="plan-other",
         )
-    with pytest.raises(LookupError):
+    assert exc_proj.value.args == ("exec-reused-id",)
+
+    with pytest.raises(LookupError) as exc_plan:
         await post_run.start_reanalysis(
             "exec-reused-id",
             expected_project_id="proj-other",
             expected_test_plan_id="plan-expected",
         )
+    assert exc_plan.value.args == ("exec-reused-id",)
+    persist_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_start_reanalysis_skips_markdown_restore_when_execution_deleted_during_persist(monkeypatch, tmp_path):
+    from app.models.schemas import ReportAnalysis
+    from app.services import execution_lifecycle, post_run
+
+    report_dir = tmp_path / "exec-fail-persist"
+    report_dir.mkdir()
+    md_path = report_dir / "ai_analysis.md"
+    md_path.write_text("# old failed report", encoding="utf-8")
+
+    exec_info = TestExecutionInfo(
+        id="exec-fail-persist",
+        project_id="proj-old",
+        test_plan_id="plan-old",
+        jmx_path="/tmp/old.jmx",
+        report_dir=str(report_dir),
+        status=TestExecutionStatus.COMPLETED,
+        summary=DetailedTestSummary(
+            total_requests=10,
+            failed_requests=0,
+            error_rate=0.0,
+            avg_response_time=50.0,
+            min_response_time=10.0,
+            max_response_time=100.0,
+            throughput=5.0,
+            received_bytes_per_sec=0.0,
+            sent_bytes_per_sec=0.0,
+        ),
+        ai_analysis=ReportAnalysis(
+            overall_assessment="failed",
+            conclusion="old failed",
+            analysis_status="failed",
+        ),
+    )
+    state = {"current": exec_info}
+
+    async def fail_persist(_execution):
+        state["current"] = None
+        md_path.write_text("# successor report", encoding="utf-8")
+        raise LookupError("deleted")
+
+    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: state["current"] if eid == "exec-fail-persist" else None)
+    monkeypatch.setattr(execution_lifecycle, "persist_execution", fail_persist)
+
+    with pytest.raises(LookupError):
+        await post_run.start_reanalysis("exec-fail-persist")
+    assert md_path.read_text(encoding="utf-8") == "# successor report"
