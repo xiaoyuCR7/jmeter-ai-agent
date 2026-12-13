@@ -163,7 +163,8 @@ async function loadProjects() {
   try {
     const res = await api.getProjects()
     if (disposed || seq !== loadSeq) return
-    projects.value = res.data?.projects || res.data || []
+    const list = res.data?.projects ?? res.data
+    projects.value = Array.isArray(list) ? list : []
   } catch {
     if (!disposed && seq === loadSeq) {
       projects.value = []

@@ -12,7 +12,7 @@
     <div class="section-header">
       <h4>{{ L('性能需求达标', 'Requirements') }}</h4>
       <div class="header-actions">
-        <el-button text size="small" @click="$router.push(`/projects/${encodeURIComponent(projectId)}/requirements`)">{{ L('编辑需求', 'Edit requirements') }}</el-button>
+        <el-button v-if="projectId" text size="small" @click="$router.push(`/projects/${encodeURIComponent(projectId)}/requirements`)">{{ L('编辑需求', 'Edit requirements') }}</el-button>
         <el-button text size="small" :loading="rejudging" @click="rejudge">{{ L('按当前需求重新判定', 'Re-check against current requirements') }}</el-button>
       </div>
     </div>
@@ -30,7 +30,7 @@
         <el-table-column :label="L('需求', 'Requirement')" min-width="220">
           <template #default="{ row }">
             <div>{{ describe(row) }}</div>
-            <div v-if="row.matched_labels.length > 1" class="sub">{{ L('匹配接口', 'Matched') }}: {{ row.matched_labels.join(', ') }}</div>
+            <div v-if="Array.isArray(row.matched_labels) && row.matched_labels.length > 1" class="sub">{{ L('匹配接口', 'Matched') }}: {{ row.matched_labels.join(', ') }}</div>
           </template>
         </el-table-column>
         <el-table-column :label="L('实际值', 'Actual')" width="120" align="right">
@@ -60,7 +60,7 @@
         <li v-for="(v, i) in slaResult.violations" :key="i" class="bad">{{ v }}</li>
         <li v-if="!slaResult.violations?.length" class="ok">{{ L('默认阈值全部通过', 'All default thresholds passed') }}</li>
       </ul>
-      <el-button type="primary" text @click="$router.push(`/projects/${encodeURIComponent(projectId)}/requirements`)">
+      <el-button v-if="projectId" type="primary" text @click="$router.push(`/projects/${encodeURIComponent(projectId)}/requirements`)">
         {{ L('从测试文档录入需求 →', 'Add requirements from a test document →') }}
       </el-button>
     </div>
@@ -88,12 +88,12 @@
         </div>
         <p v-for="note in c.data.notes || []" :key="note.kind" class="comparison-note">{{ noteText(note) }}</p>
         <div class="deltas">
-          <span v-for="d in c.data.deltas.filter(d => d.metric !== 'min_response_time')" :key="d.metric" class="delta" :class="d.is_regression ? 'bad' : d.direction === 'better' ? 'ok' : ''">
+          <span v-for="d in (Array.isArray(c.data.deltas) ? c.data.deltas : []).filter(d => d.metric !== 'min_response_time')" :key="d.metric" class="delta" :class="d.is_regression ? 'bad' : d.direction === 'better' ? 'ok' : ''">
             {{ metricTitle(d.metric) }} {{ d.baseline }} → {{ d.target }}
             <small v-if="d.delta_pct !== null">({{ d.delta_pct > 0 ? '+' : '' }}{{ d.delta_pct }}%)</small>
           </span>
         </div>
-        <el-table v-if="c.data.transactions.length" :data="c.data.transactions" size="small" class="tx-table">
+        <el-table v-if="Array.isArray(c.data.transactions) && c.data.transactions.length" :data="c.data.transactions" size="small" class="tx-table">
           <el-table-column :label="L('接口', 'Transaction')" prop="label" min-width="200" />
           <el-table-column :label="L('指标', 'Metric')" prop="metric_title" width="90" />
           <el-table-column :label="L('变化', 'Change')" min-width="170">
@@ -115,7 +115,7 @@
       </div>
       <div v-if="!server || server.status === 'not_configured'" class="empty">
         <p>{{ L('未配置 Prometheus，AI 只能根据客户端数据推测根因。', 'Prometheus is not configured, so AI can only guess root causes from client-side data.') }}</p>
-        <el-button type="primary" text @click="$router.push(`/projects/${encodeURIComponent(projectId)}/settings?section=monitoring`)">
+        <el-button v-if="projectId" type="primary" text @click="$router.push(`/projects/${encodeURIComponent(projectId)}/settings?section=monitoring`)">
           {{ L('配置服务端监控 →', 'Configure server monitoring →') }}
         </el-button>
       </div>
@@ -213,7 +213,7 @@ const noteText = (note: ComparisonNote) => note.kind === 'load'
   ? L(`两次负载不同（峰值线程 ${note.baseline} → ${note.target}），不判定退化。`, `The runs used different load (peak threads ${note.baseline} → ${note.target}), so no regression is judged.`)
   : L(`样本量偏小（${note.baseline} → ${note.target}），差异可能只是波动。`, `Few samples (${note.baseline} → ${note.target}); the difference may be noise.`)
 
-const planErrors = computed(() => (props.evidence?.plan_issues ?? []).filter(issue => issue.severity === 'error').map(issue => ({
+const planErrors = computed(() => (Array.isArray(props.evidence?.plan_issues) ? props.evidence.plan_issues : []).filter(issue => issue.severity === 'error').map(issue => ({
   dead_assertion: L('有断言不起作用，失败的请求可能被算成成功。重新生成计划可以修复。', 'An assertion checks nothing, so failed requests may count as successes. Regenerating the plan fixes this.'),
 } as Record<string, string>)[issue.code] ?? issue.message))
 
@@ -222,7 +222,7 @@ const machine = computed(() => props.evidence?.load_generator ?? null)
 const machineText = computed(() => {
   const during = machine.value?.during
   if (!during) return ''
-  const share = Math.round(during.saturated_share * 100)
+  const share = Number.isFinite(during.saturated_share) ? Math.round(during.saturated_share * 100) : 0
   return machine.value?.saturated
     ? L(`运行期间有 ${share}% 的时间压测机的 CPU 或内存达到上限（CPU 峰值 ${during.cpu_peak}%，平均 ${during.cpu_avg}%；内存峰值 ${during.memory_peak}%）。请降低单机负载或改用分布式执行后重测。`,
         `For ${share}% of the run this machine's CPU or memory was at its limit (CPU peak ${during.cpu_peak}%, average ${during.cpu_avg}%; memory peak ${during.memory_peak}%). Put less load on one machine or run distributed, then test again.`)
