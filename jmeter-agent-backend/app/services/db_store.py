@@ -211,6 +211,30 @@ class DBStore:
                 ExecutionModel.jmx_path == jmx_path, ExecutionModel.source_sha256.is_not(None)).limit(1))
             return result.first() is not None
 
+    async def list_test_plan_paths(self, *, limit: int = 100000) -> list[tuple[str, str]]:
+        """Return (plan_id, jmx_path) pairs without materializing full ORM rows or JSON blobs."""
+        async with await self._session() as s:
+            stmt = (
+                select(TestPlanModel.id, TestPlanModel.jmx_path)
+                .where(TestPlanModel.jmx_path.is_not(None))
+                .order_by(TestPlanModel.created_at.desc())
+                .limit(limit)
+            )
+            result = await s.execute(stmt)
+            return [(row[0], row[1]) for row in result.all() if row[1]]
+
+    async def list_execution_source_paths(self, *, limit: int = 100000) -> list[str]:
+        """Return distinct execution jmx_path values that have a recorded source hash."""
+        async with await self._session() as s:
+            stmt = (
+                select(ExecutionModel.jmx_path)
+                .where(ExecutionModel.source_sha256.is_not(None), ExecutionModel.jmx_path.is_not(None))
+                .distinct()
+                .limit(limit)
+            )
+            result = await s.execute(stmt)
+            return [row[0] for row in result.all() if row[0]]
+
     def _plan_to_dict(self, tp: TestPlanModel) -> dict:
         return {
             "id": tp.id, "project_id": tp.project_id, "name": tp.name,
@@ -365,12 +389,16 @@ class DBStore:
             )
             if test_plan_id:
                 stmt = stmt.where(BaselineModel.test_plan_id == test_plan_id)
+            else:
+                stmt = stmt.where(BaselineModel.test_plan_id.is_(None))
             stmt = stmt.order_by(BaselineModel.created_at.desc()).limit(1)
             result = await s.execute(stmt)
             b = result.scalar_one_or_none()
             return self._baseline_to_dict(b) if b else None
 
     async def delete_baseline(self, baseline_id: int) -> bool:
+        if baseline_id < 1 or baseline_id > (1 << 63) - 1:
+            return False
         async with await self._session() as s:
             b = await s.get(BaselineModel, baseline_id)
             if not b:
@@ -382,6 +410,8 @@ class DBStore:
     async def set_active_baseline(self, baseline_id: int) -> Optional[dict]:
         """Atomically activate one baseline and deactivate its siblings in the
         same project/test-plan scope. Returns the activated baseline or None."""
+        if baseline_id < 1 or baseline_id > (1 << 63) - 1:
+            return None
         async with await self._session() as s:
             b = await s.get(BaselineModel, baseline_id)
             if not b:

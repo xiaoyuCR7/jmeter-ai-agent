@@ -58,12 +58,14 @@ def _utc_now_naive() -> datetime:
 
 def resolve_plan_sha256(arguments: dict, details: dict | None = None) -> str | None:
     """Compute the current on-disk SHA-256 digest of a referenced .jmx file to prevent TOCTOU tampering."""
-    from app.services.jmeter.script_risk import content_hash
-
     resolved_path, _ = resolve_jmx_path(arguments, details)
     if resolved_path and os.path.isfile(resolved_path):
         try:
-            return content_hash(Path(resolved_path).read_bytes())
+            digest = hashlib.sha256()
+            with open(resolved_path, 'rb') as fh:
+                while chunk := fh.read(65536):
+                    digest.update(chunk)
+            return digest.hexdigest()
         except OSError:
             pass
     if isinstance(details, dict) and isinstance(details.get('plan_sha256'), str):
@@ -480,11 +482,15 @@ class ConfirmationManager:
         if policy_decision.action == 'auto_approve':
             allow_scripts = not evaluator.require_script_approval
             env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
+            plan_sha256 = (
+                await asyncio.to_thread(resolve_plan_sha256, arguments, details)
+                if allow_scripts else None
+            )
             return ConfirmationOutcome(
                 status='approved',
                 reason=policy_decision.reason,
                 via_ticket=False,
-                plan_sha256=resolve_plan_sha256(arguments, details) if allow_scripts else None,
+                plan_sha256=plan_sha256,
                 allow_scripts_without_approval=allow_scripts,
                 env_fingerprint=env_fp,
             )
@@ -536,12 +542,13 @@ class ConfirmationManager:
         now = _utc_now_naive()
         ticket_id = secrets.token_hex(16)
         redacted_details = _redact_value(details) if details is not None else None
+        plan_sha256 = await asyncio.to_thread(resolve_plan_sha256, arguments, details)
         row = ApprovalTicketRow(
             ticket_id=ticket_id,
             tool_name=tool_name,
             arguments_json=json.dumps(_redact_arguments_for_storage(arguments), ensure_ascii=False, default=str),
             details_json=json.dumps(redacted_details, ensure_ascii=False, default=str) if redacted_details is not None else None,
-            request_hash=compute_request_hash(tool_name, arguments, details),
+            request_hash=compute_request_hash(tool_name, arguments, details, plan_sha256=plan_sha256),
             source=confirmation_source.get(),
             project=_project_of(arguments, tool_name),
             status='pending',
@@ -579,7 +586,7 @@ class ConfirmationManager:
                 )
         now = _utc_now_naive()
         normalized_args = normalize_arguments_for_hash(tool_name, arguments)
-        plan_sha256 = resolve_plan_sha256(normalized_args, details)
+        plan_sha256 = await asyncio.to_thread(resolve_plan_sha256, normalized_args, details)
         env_fp = resolve_active_environment_fingerprint(normalized_args, details, tool_name=tool_name)
         expected_hash = compute_request_hash(
             tool_name, arguments, details, plan_sha256=plan_sha256, env_fingerprint=env_fp
@@ -651,7 +658,7 @@ class ConfirmationManager:
     ) -> list[dict]:
         from app.models.db import ApprovalTicketRow, get_session_factory
         now = _utc_now_naive()
-        safe_offset = max(0, int(offset or 0))
+        safe_offset = max(0, min(int(offset or 0), 1_000_000))
         async with get_session_factory()() as session:
             # Expire stale pending AND approved tickets past expires_at before querying.
             await session.execute(
