@@ -42,54 +42,8 @@ def hypothesis_view(hyp) -> dict:
             'notes': hyp.verification_notes, 'created_at': hyp.created_at, 'updated_at': hyp.updated_at}
 
 
-def _peek_cached_execution(execution_id: str):
-    custom_get = getattr(store, '__dict__', {}).get('get_execution')
-    default_get = getattr(type(store), 'get_execution', None)
-    if custom_get is not None and getattr(custom_get, '__func__', None) is not default_get:
-        return custom_get(execution_id)
-    if hasattr(store, 'peek_execution'):
-        return store.peek_execution(execution_id)
-    cache = getattr(store, 'executions', None)
-    if cache is not None:
-        if hasattr(cache, 'peek_cached'):
-            return cache.peek_cached(execution_id)
-        return cache.get(execution_id)
-    return None
-
-
-async def _execution(execution_id: str, *, allow_degraded: bool = False):
-    initial = _peek_cached_execution(execution_id)
-    execution = initial
-    if execution is None or not getattr(execution, 'detail_loaded', True):
-        try:
-            hydrated = await store.get_execution_full(execution_id)
-        except Exception:
-            if not allow_degraded or execution is None:
-                raise
-            hydrated = None
-        if hydrated is not None:
-            if not allow_degraded and initial is not None:
-                same_identity = (
-                    hydrated.project_id == initial.project_id
-                    and hydrated.test_plan_id == initial.test_plan_id
-                    and hydrated.start_time == initial.start_time
-                )
-                live = _peek_cached_execution(execution_id)
-                same_live = (
-                    live is not None
-                    and live.project_id == initial.project_id
-                    and live.test_plan_id == initial.test_plan_id
-                    and live.start_time == initial.start_time
-                )
-                execution = hydrated if (same_identity and same_live) else None
-            else:
-                execution = hydrated
-        elif not allow_degraded:
-            # Cache-only recheck avoids blocking the event loop with sync DB hydration.
-            live = _peek_cached_execution(execution_id)
-            execution = live if (live is not None and getattr(live, 'detail_loaded', True)) else None
-        else:
-            execution = _peek_cached_execution(execution_id)
+async def _execution(execution_id: str):
+    execution = await store.get_execution_full(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     return execution
@@ -102,7 +56,7 @@ def _labels(execution) -> set[str]:
 @router.get("/executions/{execution_id}/memory")
 async def run_memory(execution_id: str):
     """Hypotheses and lessons that bear on this run, as the report page shows them."""
-    execution = await _execution(execution_id, allow_degraded=True)
+    execution = await _execution(execution_id)
     project_id, labels = execution.project_id, _labels(execution)
     hypotheses = [hyp for hyp in await hypothesis_ledger.list_for_project(project_id, limit=200)
                   if hyp.module == execution.test_plan_id or (hyp.prediction or {}).get('label') in labels]
@@ -119,25 +73,19 @@ async def save_experience(execution_id: str, request: ExperienceRequest):
     unknown = set(request.labels) - _labels(execution)
     if unknown:
         raise HTTPException(status_code=400, detail=f"This run has no request named {sorted(unknown)[0]}")
-    expected_identity = (execution.project_id, execution.test_plan_id, execution.start_time)
-    cache = getattr(store, 'executions', None)
-    del_gen = cache.deletion_generation(execution_id) if hasattr(cache, 'deletion_generation') else None
-
-    def _still_owned() -> bool:
-        if del_gen is not None and cache.deletion_generation(execution_id) != del_gen:
-            return False
-        live = _peek_cached_execution(execution_id)
-        return (
-            live is not None
-            and live.project_id == expected_identity[0]
-            and live.test_plan_id == expected_identity[1]
-            and live.start_time == expected_identity[2]
-        )
-
+    project_gen = experience.project_generation(execution.project_id)
     try:
         doc = await asyncio.to_thread(
             experience.save, execution.project_id, request.kind, request.title, request.content, request.labels,
-            execution_id, execution.test_plan_id, verify_owner=_still_owned)
+            execution_id, execution.test_plan_id,
+            expected_generation=project_gen,
+            verify_exists=lambda: (
+                (cur := store.get_execution(execution_id)) is not None
+                and cur.project_id == execution.project_id
+                and cur.test_plan_id == execution.test_plan_id
+                and getattr(cur, 'start_time', None) == getattr(execution, 'start_time', None)
+            ),
+        )
     except LookupError as error:
         raise HTTPException(status_code=404, detail="Execution not found") from error
     except ValueError as error:

@@ -346,7 +346,6 @@ def _legacy_lessons() -> list[Lesson]:
 
 
 lesson_store = LessonStore()
-_project_lifecycle_lock = threading.RLock()
 
 
 def _normalized(title: str) -> str:
@@ -423,8 +422,29 @@ def view(doc: Lesson) -> dict:
             'created_at': doc.created_at, 'updated_at': doc.updated_at}
 
 
+_project_locks_guard = threading.Lock()
+_project_locks: dict[str, threading.RLock] = {}
+_forget_generations: dict[str, int] = {}
+
+
+def _project_lock(project_id: str) -> threading.RLock:
+    with _project_locks_guard:
+        lock = _project_locks.get(project_id)
+        if lock is None:
+            lock = threading.RLock()
+            _project_locks[project_id] = lock
+        return lock
+
+
+def project_generation(project_id: str) -> int:
+    with _project_locks_guard:
+        return _forget_generations.get(project_id, 0)
+
+
 def save(project_id: str, kind: str, title: str, content: str, labels: list[str],
-         source_execution_id: Optional[str] = None, source_plan_id: Optional[str] = None, *, verify_owner: Optional[Callable[[], bool]] = None) -> Lesson:
+         source_execution_id: Optional[str] = None, source_plan_id: Optional[str] = None,
+         *, expected_generation: Optional[int] = None,
+         verify_exists: Optional[Callable[[], bool]] = None) -> Lesson:
     """Save a lesson. The same title of the same kind in a project updates it instead of adding a copy."""
     if kind not in KINDS:
         raise ValueError(f'Unknown kind: {kind}')
@@ -433,28 +453,38 @@ def save(project_id: str, kind: str, title: str, content: str, labels: list[str]
         raise ValueError('A lesson needs a title')
     doc_id = hashlib.sha256(json.dumps([project_id, kind, _normalized(title)], ensure_ascii=False).encode()).hexdigest()
     labels = sorted({label.strip() for label in labels if label and label.strip()})
-    with _project_lifecycle_lock:
-        if verify_owner is not None and not verify_owner():
-            raise LookupError("Execution or project no longer exists")
-        now = datetime.now().isoformat()
+    now = datetime.now().isoformat()
+    gen_before = project_generation(project_id) if expected_generation is None else expected_generation
+    with _project_lock(project_id):
+        if project_generation(project_id) != gen_before:
+            raise LookupError(f'Project {project_id} lessons were removed during save')
+        if verify_exists is not None and not verify_exists():
+            raise LookupError(f'Project {project_id} was removed before lesson save')
         existing = lesson_store.get(doc_id)
         if existing:
             metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
             metadata.pop('retired_reason', None)
-            return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+            updated = lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+            if updated is not None:
+                return updated
+            if project_generation(project_id) != gen_before:
+                raise LookupError(f'Project {project_id} lessons were removed during save')
         doc = Lesson(id=doc_id, doc_type=kind, module=project_id, title=title, content=content,
                      keywords=labels, source_execution_id=source_execution_id, source_plan_id=source_plan_id,
                      metadata={'status': 'active', 'cited_count': 0, 'created_by': 'user', 'reviewed_at': now})
         try:
             lesson_store.add(doc)
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
             existing = lesson_store.get(doc_id)
             if existing is None:
                 raise
             metadata = {**existing.metadata, 'status': 'active', 'reviewed_at': now}
             metadata.pop('retired_reason', None)
-            return lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
-        return lesson_store.get(doc_id)
+            updated = lesson_store.update(doc_id, title=title, content=content, keywords=labels, metadata=metadata)
+            if updated is None:
+                raise RuntimeError(f'Lesson {doc_id} could not be updated after insert conflict') from exc
+            return updated
+        return lesson_store.get(doc_id) or doc
 
 
 def project_ids() -> list[str]:
@@ -555,7 +585,9 @@ def set_status(doc_id: str, status: str, reason: str = '') -> Optional[Lesson]:
 
 def forget_project(project_id: str) -> int:
     """Lessons of a deleted project, retired ones included."""
-    with _project_lifecycle_lock:
+    with _project_locks_guard:
+        _forget_generations[project_id] = _forget_generations.get(project_id, 0) + 1
+    with _project_lock(project_id):
         return lesson_store.delete_project(project_id, doc_types=set(KINDS))
 
 
