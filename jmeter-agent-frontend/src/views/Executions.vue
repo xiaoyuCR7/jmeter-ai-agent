@@ -141,8 +141,11 @@ async function load(quiet = false) {
       ...(status.value ? { status: status.value } : {}), offset: (page.value - 1) * PAGE_SIZE, limit: PAGE_SIZE,
     })
     if (!current()) return
-    const nextExecutions = res.data?.executions || []
-    const nextTotal = res.data?.total ?? nextExecutions.length
+    const nextExecutions = Array.isArray(res.data?.executions) ? res.data.executions : []
+    const rawTotal = res.data?.total
+    const nextTotal = typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0
+      ? rawTotal
+      : nextExecutions.length
     // The last page emptied (runs deleted, or the filter narrowed): show the page that is now last.
     const lastPage = Math.max(1, Math.ceil(nextTotal / PAGE_SIZE))
     if (page.value > lastPage) {
@@ -236,7 +239,10 @@ async function command(cmd: string, row: any) {
 
 onMounted(async () => {
   api.getProjects().then(res => {
-    if (!disposed) projects.value = res.data?.projects || res.data || []
+    if (!disposed) {
+      const list = res.data?.projects ?? res.data
+      projects.value = Array.isArray(list) ? list : []
+    }
   }).catch(() => {})
   await load()
   schedulePoll()
