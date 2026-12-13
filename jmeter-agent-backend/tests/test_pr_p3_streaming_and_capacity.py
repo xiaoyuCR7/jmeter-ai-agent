@@ -309,7 +309,10 @@ async def test_lifecycle_cancel_routes_native_engine_not_jmeter(monkeypatch):
         raise AssertionError("Should not call JMeter get_executor for native engine")
 
     from app.services import execution_lifecycle as lc_mod
-    monkeypatch.setattr(lc_mod.store, "get_execution", lambda eid: exe if eid == "exec-native-cancel" else None)
+    async def fake_get_full(eid):
+        return exe if eid == "exec-native-cancel" else None
+
+    monkeypatch.setattr(lc_mod.store, "get_execution_full", fake_get_full)
     monkeypatch.setattr(lc_mod, "get_executor", _fail_jmeter)
     async def _noop_persist(_e, **_kw):
         pass

@@ -108,7 +108,10 @@ async def test_cancel_scrubs_prepared_jmx_snapshot_secrets(monkeypatch, tmp_path
     from app.services import execution_lifecycle as lifecycle_mod
 
     scrub_spy = MagicMock()
-    monkeypatch.setattr(lifecycle_mod.store, "get_execution", lambda eid: pending if eid == pending.id else None)
+    async def fake_get_full(eid):
+        return pending if eid == pending.id else None
+
+    monkeypatch.setattr(lifecycle_mod.store, "get_execution_full", fake_get_full)
     monkeypatch.setattr(lifecycle_mod, "persist_execution", AsyncMock())
     monkeypatch.setattr(lifecycle_mod.environment_for_run, "scrub", scrub_spy)
 
