@@ -111,13 +111,22 @@ let removing = false
 let loadedProjectId: string | null = null
 onUnmounted(() => { disposed = true; loadSeq++; projectGen++; testSeq++; saveToken++; removeToken++ })
 
+function normalizeConfig(data: Partial<MonitoringConfig> | null | undefined): MonitoringConfig {
+  return {
+    ...empty(),
+    ...(data || {}),
+    prometheus_url: typeof data?.prometheus_url === 'string' ? data.prometheus_url : '',
+    queries: Array.isArray(data?.queries) ? data.queries : [],
+  }
+}
+
 async function load() {
   const id = props.projectId
   const seq = ++loadSeq
   try {
     const res = await api.getMonitoring(id)
     if (disposed || seq !== loadSeq || id !== props.projectId) return
-    draft.value = res.data ? { ...empty(), ...res.data } : empty()
+    draft.value = normalizeConfig(res.data)
     hasSaved.value = !!res.data
     savedJson.value = JSON.stringify(draft.value)
     loadedProjectId = id
@@ -143,11 +152,12 @@ watch(() => props.projectId, () => {
   removing = false
   load()
 }, { immediate: true })
-api.getMonitoringPresets().then(res => { if (!disposed) presets.value = res.data }).catch(() => {})
+api.getMonitoringPresets().then(res => { if (!disposed) presets.value = res.data && typeof res.data === 'object' ? res.data : {} }).catch(() => {})
 
 function addPreset(key: string) {
   const existing = new Set(draft.value.queries.map(q => q.promql))
-  const added = (presets.value[key] || []).filter(q => !existing.has(q.promql))
+  const list = Array.isArray(presets.value?.[key]) ? presets.value[key] : []
+  const added = list.filter(q => !existing.has(q.promql))
   draft.value.queries.push(...added.map(q => ({ ...q })))
   probe.value = null
 }
@@ -186,7 +196,7 @@ async function save() {
     try {
       const res = await api.saveMonitoring(id, payload)
       if (isCurrent()) {
-        draft.value = { ...empty(), ...res.data }
+        draft.value = normalizeConfig(res.data)
         savedJson.value = JSON.stringify(draft.value)
         hasSaved.value = true
         ElMessage.success(L('已保存，之后的报告会附带服务端指标', 'Saved. Reports will now include server metrics.'))

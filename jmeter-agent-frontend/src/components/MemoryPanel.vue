@@ -134,7 +134,8 @@ onMounted(async () => {
   try {
     const res = await api.getProjects()
     if (disposed) return
-    projects.value = res.data?.projects || res.data || []
+    const list = res.data?.projects ?? res.data
+    projects.value = Array.isArray(list) ? list : []
   } catch {
     if (disposed) return
     projects.value = []
