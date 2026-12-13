@@ -249,13 +249,13 @@ async def get_jmx_content(jmx_path: str, offset: int = 0, limit: int = 20000) ->
     cap = max(1, min(int(limit or 20000), 100000))
 
     def _read_paginated() -> tuple[str, int, int]:
-        size_bytes = os.path.getsize(jmx_path)
-        if size_bytes > max_read_bytes:
-            raise ValueError(f"JMX file exceeds size limit ({size_bytes} > {max_read_bytes} bytes)")
         parts: list[str] = []
         total_chars = 0
         end = start + cap
         with open(jmx_path, "r", encoding="utf-8") as f:
+            size_bytes = os.fstat(f.fileno()).st_size
+            if size_bytes > max_read_bytes:
+                raise ValueError(f"JMX file exceeds size limit ({size_bytes} > {max_read_bytes} bytes)")
             while True:
                 block = f.read(65536)
                 if not block:
