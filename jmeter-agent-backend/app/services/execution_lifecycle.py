@@ -226,6 +226,26 @@ class ExecutionLifecycle:
         store.set_test_plan(plan.id, plan.model_copy(deep=True))
         return plan
 
+    @staticmethod
+    def _matches_resolved_path(target: Path, candidates: list[str]) -> bool:
+        for raw in candidates:
+            try:
+                if Path(raw).resolve() == target:
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return False
+
+    @staticmethod
+    def _find_plan_id_for_resolved_path(target: Path, candidates: list[tuple[str, str]]) -> str | None:
+        for plan_id, raw in candidates:
+            try:
+                if Path(raw).resolve() == target:
+                    return plan_id
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return None
+
     async def _validate_source(self, jmx_path):
         path = Path(jmx_path).expanduser().resolve(strict=True)
         if not path.is_file() or path.suffix.lower() != '.jmx':
@@ -238,12 +258,11 @@ class ExecutionLifecycle:
         # (another spelling of the same file) still get the full comparison below.
         if await db_store.find_test_plan_by_path(str(path)) or await db_store.execution_source_exists(str(path)):
             return path
-        plans = await db_store.list_test_plans(limit=100000)
-        if any(path == Path(p['jmx_path']).resolve() for p in plans['test_plans'] if p.get('jmx_path')):
+        plan_paths = [raw for _, raw in await db_store.list_test_plan_paths(limit=100000)]
+        if plan_paths and await asyncio.to_thread(self._matches_resolved_path, path, plan_paths):
             return path
-        executions = await db_store.list_executions(limit=100000)
-        if any(p.get('source_sha256') and path == Path(p['jmx_path']).resolve()
-               for p in executions['executions'] if p.get('jmx_path')):
+        exec_paths = await db_store.list_execution_source_paths(limit=100000)
+        if exec_paths and await asyncio.to_thread(self._matches_resolved_path, path, exec_paths):
             return path
         raise ValueError('JMX source is outside the test-plan root and is not registered')
 
@@ -261,9 +280,14 @@ class ExecutionLifecycle:
                 plan = store._plan_value(known)
                 store.set_test_plan(plan.id, plan)
                 return plan
-            plans = await db_store.list_test_plans(limit=100000)
-            for data in plans['test_plans']:
-                if data.get('jmx_path') and Path(data['jmx_path']).resolve() == path:
+            plan_paths = await db_store.list_test_plan_paths(limit=100000)
+            matched_id = (
+                await asyncio.to_thread(self._find_plan_id_for_resolved_path, path, plan_paths)
+                if plan_paths else None
+            )
+            if matched_id is not None:
+                data = await db_store.get_test_plan(matched_id)
+                if data is not None:
                     plan = store._plan_value(data)
                     store.set_test_plan(plan.id, plan)
                     return plan
@@ -538,7 +562,7 @@ class ExecutionLifecycle:
             environment = project.environment.model_dump() if project else {}
             fingerprint = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
 
-        req_concurrency = max(1, int(workload_spec.get('concurrency') or 1))
+        req_concurrency = max(1, _parse_finite_int(workload_spec.get('concurrency'), 'concurrency', default=1))
         if active is not None:
             check_environment_thread_and_production_limits(active, req_concurrency, confirm_production)
 
@@ -590,11 +614,16 @@ class ExecutionLifecycle:
                 ensure_ascii=False,
             )
             workload_sig = hashlib.sha256(workload_identity.encode('utf-8')).hexdigest()[:12]
-            plan_id = test_plan_id or (
+            raw_plan_id = (
                 f"native-{kind_slug}-{workload_sig}"
                 if project_id == 'default'
                 else f"native-{kind_slug}-{project_id}-{workload_sig}"
             )
+            if len(raw_plan_id) > 50:
+                proj_sig = hashlib.sha256(project_id.encode('utf-8')).hexdigest()[:8]
+                safe_kind = kind_slug[:16].rstrip('._-') or 'stream'
+                raw_plan_id = f"native-{safe_kind}-{proj_sig}-{workload_sig}"
+            plan_id = test_plan_id or raw_plan_id
             context_snapshot: dict = {
                 'project_id': project_id,
                 'test_plan_id': plan_id,
@@ -1010,7 +1039,9 @@ class ExecutionLifecycle:
                 analysis_md = Path(execution.report_dir) / 'ai_analysis.md'
                 if not analysis_md.is_file():
                     from app.services.post_run import save_analysis_markdown
-                    save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+                    await asyncio.to_thread(
+                        save_analysis_markdown, execution.report_dir, execution.id, execution.ai_analysis
+                    )
             return execution
         except asyncio.CancelledError:
             if execution_id in self._guard_reasons:
@@ -1025,7 +1056,10 @@ class ExecutionLifecycle:
                 execution.end_time = datetime.now()
             elif execution.report_status == 'running':
                 execution.report_status = 'cancelled'
-            await self._persist_owned_state(execution)
+            try:
+                await self._persist_owned_state(execution)
+            except Exception as persist_error:
+                logger.warning('Failed to persist cancelled state for %s: %s', execution_id, persist_error)
             await self.emit('finished', execution)
             raise
         except Exception as error:
@@ -1033,7 +1067,10 @@ class ExecutionLifecycle:
                 execution.status = TestExecutionStatus.FAILED
                 execution.error_message = str(error)
                 execution.end_time = datetime.now()
-            await self._persist_owned_state(execution)
+            try:
+                await self._persist_owned_state(execution)
+            except Exception as persist_error:
+                logger.warning('Failed to persist failed state for %s: %s', execution_id, persist_error)
             await self.emit('finished', execution)
             raise
         finally:
