@@ -45,7 +45,7 @@ def _parse_finite_int(raw, field_name: str, *, default: int = 0) -> int:
         raise ValueError(f'{field_name} must be a finite number')
     try:
         value = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f'{field_name} must be a finite number') from exc
     if not math.isfinite(value):
         raise ValueError(f'{field_name} must be a finite number')
@@ -191,7 +191,7 @@ class ExecutionLifecycle:
         if persisted is None:
             raise LookupError(f'Owned execution {execution.id} was deleted before cleanup persisted')
         execution.storage_version = persisted['storage_version']
-        cached = store.get_execution(execution.id)
+        cached = await store.get_execution_full(execution.id)
         if cached is not None:
             cached = cached.model_copy(deep=True)
             for name in fields:
@@ -323,17 +323,17 @@ class ExecutionLifecycle:
         execution_id = validate_id(execution_id or uuid.uuid4().hex)
         path = await self._validate_source(jmx_path)
         # The bytes checked here are the bytes snapshotted and run.
-        content = path.read_bytes()
+        content = await asyncio.to_thread(path.read_bytes)
         digest = content_hash(content)
         if settings.JMETER_EXECUTION_MODE == 'local' and approved_sha256 != digest:
-            findings = scan_scripts(content, str(path.parent))
+            findings = await asyncio.to_thread(scan_scripts, content, str(path.parent))
             if findings:
                 raise ScriptApprovalRequired(findings, digest)
         if threads is not None:
             from app.services.jmeter.load_variants import scale_threads
             # Only thread counts change, so the approval of the plan's scripts still holds.
             content = await asyncio.to_thread(scale_threads, content, threads)
-        if store.get_execution(execution_id) or await db_store.get_execution(execution_id):
+        if store.peek_execution(execution_id) or await db_store.get_execution(execution_id):
             raise ValueError(f'Execution ID already exists: {execution_id}')
         if test_plan_id:
             validate_id(test_plan_id)
@@ -374,27 +374,31 @@ class ExecutionLifecycle:
             fingerprint = active.fingerprint()
             others = [env.base_url for env in project.environments.environments if env.id != active.id]
             others.append(project.environment.base_url)
-            run_content, applied = environment_for_run.apply(content, revealed, others)
-            check_environment_limits(active, run_content, confirm_production)
+            run_content, applied = await asyncio.to_thread(environment_for_run.apply, content, revealed, others)
+            await asyncio.to_thread(check_environment_limits, active, run_content, confirm_production)
         else:
             environment = project.environment.model_dump() if project else {}
             fingerprint = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
             run_content, applied = content, None
         # Never reuse an existing output directory, even when it has no DB row.
         from app.services import notifications
-        run_dir.mkdir(exist_ok=False)
+        await asyncio.to_thread(run_dir.mkdir, exist_ok=False)
         callback_registered = False
         try:
-            (run_dir / RUN_PROVENANCE_FILE).write_text(
-                json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
-            )
-            snapshot = run_dir / 'snapshot.jmx'
-            with snapshot.open('xb') as output:
-                output.write(run_content)
-            if active is not None:
-                (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
-                    'id': active.id, 'name': active.name, 'kind': active.kind,
-                    'prometheus_url': active.prometheus_url, **applied}, ensure_ascii=False), encoding='utf-8')
+            def _write_jmeter_snapshot() -> Path:
+                (run_dir / RUN_PROVENANCE_FILE).write_text(
+                    json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+                )
+                snapshot_path = run_dir / 'snapshot.jmx'
+                with snapshot_path.open('xb') as output:
+                    output.write(run_content)
+                if active is not None:
+                    (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
+                        'id': active.id, 'name': active.name, 'kind': active.kind,
+                        'prometheus_url': active.prometheus_url, **applied}, ensure_ascii=False), encoding='utf-8')
+                return snapshot_path
+
+            snapshot = await asyncio.to_thread(_write_jmeter_snapshot)
             source_path = str(path)
             # Re-running a known snapshot preserves the original resource directory.
             # Only a file inside the reports folder can be a snapshot; the comparison touches no disk, so
@@ -535,7 +539,7 @@ class ExecutionLifecycle:
         project_id = validate_id(project_id or 'default')
         if test_plan_id:
             test_plan_id = validate_id(test_plan_id)
-        if store.get_execution(execution_id) or await db_store.get_execution(execution_id):
+        if store.peek_execution(execution_id) or await db_store.get_execution(execution_id):
             raise ValueError(f'Execution ID already exists: {execution_id}')
 
         project = store.get_project(project_id)
@@ -573,21 +577,25 @@ class ExecutionLifecycle:
         normalized_bytes = json.dumps(safe_spec, sort_keys=True, ensure_ascii=False, indent=2).encode('utf-8')
 
         root = Path(settings.REPORTS_DIR).resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
         run_dir = root / execution_id
-        run_dir.mkdir(exist_ok=False)
+        await asyncio.to_thread(run_dir.mkdir, exist_ok=False)
         try:
-            (run_dir / RUN_PROVENANCE_FILE).write_text(
-                json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
-            )
-            snapshot = run_dir / 'snapshot.workload.json'
-            with snapshot.open('xb') as output:
-                output.write(normalized_bytes)
-            if active is not None:
-                (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
-                    'id': active.id, 'name': active.name, 'kind': active.kind,
-                    'prometheus_url': active.prometheus_url,
-                }, ensure_ascii=False), encoding='utf-8')
+            def _write_native_snapshot() -> Path:
+                (run_dir / RUN_PROVENANCE_FILE).write_text(
+                    json.dumps({'owner': 'jmeter-ai-agent', 'execution_id': execution_id}), encoding='utf-8'
+                )
+                snapshot_path = run_dir / 'snapshot.workload.json'
+                with snapshot_path.open('xb') as output:
+                    output.write(normalized_bytes)
+                if active is not None:
+                    (run_dir / ENVIRONMENT_FILE).write_text(json.dumps({
+                        'id': active.id, 'name': active.name, 'kind': active.kind,
+                        'prometheus_url': active.prometheus_url,
+                    }, ensure_ascii=False), encoding='utf-8')
+                return snapshot_path
+
+            snapshot = await asyncio.to_thread(_write_native_snapshot)
 
             kind_slug = str(safe_spec.get('workload_kind') or 'stream')
             workload_identity = json.dumps(
@@ -795,7 +803,7 @@ class ExecutionLifecycle:
         """``wait_for_resources`` holds an unattended run until the load generator is quiet and the
         previous run's cooldown has passed, or cancels it saying why. Every run, held or not, records
         how busy the machine was before, during and after."""
-        execution = store.get_execution(execution_id)
+        execution = await store.get_execution_full(execution_id)
         if execution is None:
             raise LookupError(f'Execution not found: {execution_id}')
         if execution.status in TERMINAL:
@@ -827,7 +835,7 @@ class ExecutionLifecycle:
                 return execution
             engine_name = str(((execution.context_snapshot or {}).get('engine') or 'jmeter')).strip().lower()
             is_native_engine = engine_name != 'jmeter'
-            snapshot_bytes = Path(execution.jmx_path).read_bytes()
+            snapshot_bytes = await asyncio.to_thread(Path(execution.jmx_path).read_bytes)
             if hashlib.sha256(snapshot_bytes).hexdigest() != execution.source_sha256:
                 raise ValueError('Execution snapshot changed after registration')
             workload_data: dict | None = None
@@ -918,7 +926,7 @@ class ExecutionLifecycle:
                     # Real elapsed time when the plan has a duration; otherwise nobody knows, so no number.
                     pct = 100 if pct == 100 else live.progress()
                     execution.progress = pct
-                    cached = store.get_execution(execution_id)
+                    cached = store.peek_execution(execution_id)
                     if cached:
                         cached.progress = pct
                         store.set_execution(execution_id, cached)
@@ -1182,11 +1190,11 @@ class ExecutionLifecycle:
         task = self._tasks.get(execution_id)
         if task is not None and task is not asyncio.current_task():
             await asyncio.gather(task, return_exceptions=True)
-        return store.get_execution(execution_id)
+        return await store.get_execution_full(execution_id)
 
     async def cancel(self, execution_id):
         validate_id(execution_id)
-        execution = store.get_execution(execution_id)
+        execution = await store.get_execution_full(execution_id)
         if execution is None or execution.status in TERMINAL:
             return False
         executor = self._executors.get(execution_id)
@@ -1211,7 +1219,7 @@ class ExecutionLifecycle:
             self._tasks.pop(execution_id, None)
         try:
             # A task cancelled before its first instruction cannot run its finally.
-            latest = store.get_execution(execution_id)
+            latest = await store.get_execution_full(execution_id)
             if latest is not None:
                 execution = latest.model_copy(deep=True)
                 if execution.status not in TERMINAL:
@@ -1238,7 +1246,7 @@ class ExecutionLifecycle:
     async def _shutdown_owned(self):
         failed = []
         for execution_id in set(self._tasks) | set(self._executors) | self._prepared:
-            execution = store.get_execution(execution_id)
+            execution = await store.get_execution_full(execution_id)
             if execution and execution.status not in TERMINAL:
                 if not await self.cancel(execution_id):
                     failed.append(execution_id)
