@@ -164,9 +164,9 @@
           </el-collapse-item>
         </el-collapse>
 
-        <div v-if="addedExtractors.length > 0" class="added-extractors">
+        <div v-if="displayedExtractors.length > 0" class="added-extractors">
           <el-tag
-            v-for="(ext, idx) in addedExtractors"
+            v-for="(ext, idx) in displayedExtractors"
             :key="idx"
             closable
             size="small"
@@ -209,15 +209,18 @@ interface ExtractorInfo {
 
 const props = defineProps<{
   modelValue: ScriptConfig
+  addedExtractors?: ExtractorInfo[]
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: ScriptConfig]
   'addExtractor': [extractor: ExtractorInfo]
+  'removeExtractor': [index: number]
 }>()
 
 const activeExtractors = ref<string[]>([])
-const addedExtractors = ref<ExtractorInfo[]>([])
+const localExtractors = ref<ExtractorInfo[]>([])
+const displayedExtractors = computed(() => props.addedExtractors ?? localExtractors.value)
 
 const extractors = reactive({
   json: { refName: '', jsonPath: '', matchNo: 1, defaultValue: 'NOT_FOUND' },
@@ -256,7 +259,7 @@ function addJsonExtractor() {
     return
   }
   const ext: ExtractorInfo = { type: 'JSONPath', refName: e.refName, config: { ...e } }
-  addedExtractors.value.push(ext)
+  if (!props.addedExtractors) localExtractors.value.push(ext)
   emit('addExtractor', ext)
   e.refName = ''; e.jsonPath = ''; e.matchNo = 1; e.defaultValue = 'NOT_FOUND'
   activeExtractors.value = []
@@ -269,7 +272,7 @@ function addRegexExtractor() {
     return
   }
   const ext: ExtractorInfo = { type: 'Regex', refName: e.refName, config: { ...e } }
-  addedExtractors.value.push(ext)
+  if (!props.addedExtractors) localExtractors.value.push(ext)
   emit('addExtractor', ext)
   e.refName = ''; e.regex = ''; e.template = '$1$'; e.matchNo = 1; e.defaultValue = 'NOT_FOUND'
   activeExtractors.value = []
@@ -282,7 +285,7 @@ function addBoundaryExtractor() {
     return
   }
   const ext: ExtractorInfo = { type: 'Boundary', refName: e.refName, config: { ...e } }
-  addedExtractors.value.push(ext)
+  if (!props.addedExtractors) localExtractors.value.push(ext)
   emit('addExtractor', ext)
   e.refName = ''; e.left = ''; e.right = ''; e.matchNo = 1; e.defaultValue = 'NOT_FOUND'
   activeExtractors.value = []
@@ -295,14 +298,17 @@ function addXPathExtractor() {
     return
   }
   const ext: ExtractorInfo = { type: 'XPath', refName: e.refName, config: { ...e } }
-  addedExtractors.value.push(ext)
+  if (!props.addedExtractors) localExtractors.value.push(ext)
   emit('addExtractor', ext)
   e.refName = ''; e.xpathQuery = ''; e.matchNo = 1; e.namespaces = ''; e.defaultValue = 'NOT_FOUND'
   activeExtractors.value = []
 }
 
 function removeExtractor(idx: number) {
-  addedExtractors.value.splice(idx, 1)
+  if (!props.addedExtractors) {
+    localExtractors.value.splice(idx, 1)
+  }
+  emit('removeExtractor', idx)
 }
 </script>
 

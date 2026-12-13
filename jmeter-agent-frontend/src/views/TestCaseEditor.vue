@@ -220,7 +220,9 @@
                   <PostProcessorEditor
                     :key="selectedEndpoint.id"
                     v-model="selectedEndpoint.postScript"
+                    :added-extractors="selectedEndpoint.extractors"
                     @add-extractor="handleAddExtractor"
+                    @remove-extractor="handleRemoveExtractor"
                   />
                 </div>
               </el-tab-pane>
@@ -697,6 +699,12 @@ function handleAddExtractor(extractor: any) {
   if (!selectedEndpoint.value) return
   if (!selectedEndpoint.value.extractors) selectedEndpoint.value.extractors = []
   selectedEndpoint.value.extractors.push(extractor)
+}
+
+function handleRemoveExtractor(index: number) {
+  if (!selectedEndpoint.value?.extractors) return
+  if (index < 0 || index >= selectedEndpoint.value.extractors.length) return
+  selectedEndpoint.value.extractors.splice(index, 1)
 }
 
 async function handleFunctionInsert(funcString: string) {
