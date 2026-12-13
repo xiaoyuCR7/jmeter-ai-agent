@@ -85,7 +85,7 @@ class LoadProfile(BaseModel):
     ramp_up_seconds: Optional[int] = Field(None, ge=0)
     duration_seconds: Optional[int] = Field(None, ge=1)
     iterations: Optional[int] = Field(None, ge=1, validation_alias=AliasChoices('iterations', 'loops', 'loop_count'))
-    target_tps: Optional[float] = Field(None, gt=0)
+    target_tps: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
     source: str = Field('', max_length=1000)
 
 
@@ -234,10 +234,12 @@ async def extract_requirements(document: str, adapter, source_name: str = '',
         if item.id in seen:
             base_id = item.id
             suffix = len(unique) + 1
-            candidate = f'{base_id}-{suffix}'
+            suffix_str = f'-{suffix}'
+            candidate = f'{base_id[:40 - len(suffix_str)]}{suffix_str}'
             while candidate in seen:
                 suffix += 1
-                candidate = f'{base_id}-{suffix}'
+                suffix_str = f'-{suffix}'
+                candidate = f'{base_id[:40 - len(suffix_str)]}{suffix_str}'
             item.id = candidate
         seen.add(item.id)
         unique.append(item)
