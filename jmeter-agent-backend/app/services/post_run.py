@@ -418,6 +418,7 @@ def interrupted() -> str:
 async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
     persisted = False
     should_emit = False
+    produced = None
     try:
         token = _defer_analysis_event.set(True)
         try:
@@ -494,6 +495,8 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
                     from app.services.execution_lifecycle import persist_execution
                     try:
                         await persist_execution(execution)
+                        if produced is not False and execution.ai_analysis is not None:
+                            save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
                     except Exception as error:
                         logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
     if should_emit:
