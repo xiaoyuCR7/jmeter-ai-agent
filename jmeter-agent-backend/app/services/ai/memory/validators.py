@@ -89,10 +89,10 @@ _AFTER_CONJUNCTION = re.compile(r"\b(?:and|but|while|whereas|versus|vs\.?)\b|而
 _CLAUSE_END = re.compile(r"[。；;！？!?\n]|\.(?=\s|$)|，(?=\s*(?:而|但|其中|整体|总体))")
 
 
-_SUBJECT_BASELINE = re.compile(r"基线|\bbaseline\b", re.I)
-_SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:previous|prior|earlier|last\s+run|history)\b", re.I)
+_SUBJECT_BASELINE = re.compile(r"基线|\bbaseline(?:\s+(?:run|test|execution|result|value)s?)?\b", re.I)
+_SUBJECT_PREVIOUS = re.compile(r"上次|上一次|之前|此前|历史|以前|前一次|\b(?:(?:previous|prior|earlier)(?:\s+(?:run|test|execution|result|value)s?)?|last\s+run|history)\b", re.I)
 _SUBJECT_REQUIREMENT = re.compile(r"需求|目标|阈值|要求|限值|上限|预期|\b(?:target|requirement|threshold|limit|expected|goal|sla)\b", re.I)
-_SUBJECT_CURRENT = re.compile(r"本次|当前|\b(?:current|this\s+run)\b", re.I)
+_SUBJECT_CURRENT = re.compile(r"本次|当前|\b(?:current(?:\s+(?:run|test|execution|result|value)s?)?|this\s+run)\b", re.I)
 _COMPARISON_INTRO = re.compile(
     r"(?:(?:对比|相比|compared\s+(?:with|to))\s+(?:the\s+)?(?:基线|上次|baseline|previous))"
     r"|(?:(?:较|比|versus|\bvs\.?)\s+(?:the\s+)?(?:基线|上次|baseline|previous)"
