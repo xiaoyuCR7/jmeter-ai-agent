@@ -287,10 +287,16 @@ class WatchdogAgent:
         snapshot = execution.context_snapshot if isinstance(execution.context_snapshot, dict) else {}
         raw_config = snapshot.get('test_config')
         config = raw_config if isinstance(raw_config, dict) else {}
-        try:
-            planned_threads = int(config.get('concurrent_users') or 0) or None
-        except (TypeError, ValueError):
-            planned_threads = None
+        raw_threads = config.get('concurrent_users')
+        planned_threads = None
+        if not isinstance(raw_threads, bool) and raw_threads is not None:
+            try:
+                if isinstance(raw_threads, float) and not math.isfinite(raw_threads):
+                    planned_threads = None
+                else:
+                    planned_threads = int(raw_threads) or None
+            except (TypeError, ValueError, OverflowError):
+                planned_threads = None
 
         if regressions:
             changed_files = (git_meta or {}).get('changed_files') or []
@@ -357,7 +363,12 @@ class WatchdogAgent:
                             resolved_label = cand
                             break
             # Never fall back to overall scope for a transaction-scoped regression whose sampler label cannot be resolved
-            if isinstance(target_val, (int, float)) and (not is_txn_scoped or resolved_label is not None):
+            if (
+                isinstance(target_val, (int, float))
+                and not isinstance(target_val, bool)
+                and math.isfinite(float(target_val))
+                and (not is_txn_scoped or resolved_label is not None)
+            ):
                 prediction_obj = {
                     'metric': prediction_metric,
                     'change': 'below' if direction_op in ('lte', 'lt') else 'above',

@@ -42,8 +42,8 @@ def hypothesis_view(hyp) -> dict:
             'notes': hyp.verification_notes, 'created_at': hyp.created_at, 'updated_at': hyp.updated_at}
 
 
-def _execution(execution_id: str):
-    execution = store.get_execution(execution_id)
+async def _execution(execution_id: str):
+    execution = await store.get_execution_full(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     return execution
@@ -56,7 +56,7 @@ def _labels(execution) -> set[str]:
 @router.get("/executions/{execution_id}/memory")
 async def run_memory(execution_id: str):
     """Hypotheses and lessons that bear on this run, as the report page shows them."""
-    execution = _execution(execution_id)
+    execution = await _execution(execution_id)
     project_id, labels = execution.project_id, _labels(execution)
     hypotheses = [hyp for hyp in await hypothesis_ledger.list_for_project(project_id, limit=200)
                   if hyp.module == execution.test_plan_id or (hyp.prediction or {}).get('label') in labels]
@@ -69,14 +69,25 @@ async def run_memory(execution_id: str):
 @router.post("/executions/{execution_id}/experiences")
 async def save_experience(execution_id: str, request: ExperienceRequest):
     """Save a lesson from this run's report; later reports of the project will see it."""
-    execution = _execution(execution_id)
+    execution = await _execution(execution_id)
     unknown = set(request.labels) - _labels(execution)
     if unknown:
         raise HTTPException(status_code=400, detail=f"This run has no request named {sorted(unknown)[0]}")
+    project_gen = experience.project_generation(execution.project_id)
     try:
         doc = await asyncio.to_thread(
             experience.save, execution.project_id, request.kind, request.title, request.content, request.labels,
-            execution_id, execution.test_plan_id)
+            execution_id, execution.test_plan_id,
+            expected_generation=project_gen,
+            verify_exists=lambda: (
+                (cur := store.get_execution(execution_id)) is not None
+                and cur.project_id == execution.project_id
+                and cur.test_plan_id == execution.test_plan_id
+                and getattr(cur, 'start_time', None) == getattr(execution, 'start_time', None)
+            ),
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Execution not found") from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return experience.view(doc)

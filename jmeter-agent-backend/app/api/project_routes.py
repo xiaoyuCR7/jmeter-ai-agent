@@ -264,14 +264,16 @@ async def _forget_project(project_id: str, executions: list):
                 for gid in goal_ids:
                     goal_runtime._drop_lock_if_idle(gid)
 
-    for name, forget in (('facts', lambda: fact_ledger.forget_project(project_id, execution_ids)),
-                         ('hypotheses', lambda: hypothesis_ledger.forget_project(project_id, execution_ids)),
-                         ('lessons', lambda: asyncio.to_thread(experience.forget_project, project_id)),
-                         ('watch_goals', _forget_watch_goals)):
-        try:
-            await forget()
-        except Exception as error:
-            logger.warning('Could not remove the %s of deleted project %s: %s', name, project_id, error)
+    cleanup_tasks = (
+        ('facts', fact_ledger.forget_project(project_id, execution_ids)),
+        ('hypotheses', hypothesis_ledger.forget_project(project_id, execution_ids)),
+        ('watch_goals', _forget_watch_goals()),
+        ('lessons', asyncio.to_thread(experience.forget_project, project_id)),
+    )
+    results = await asyncio.gather(*(coro for _, coro in cleanup_tasks), return_exceptions=True)
+    for (name, _), result in zip(cleanup_tasks, results):
+        if isinstance(result, Exception):
+            logger.warning('Could not remove the %s of deleted project %s: %s', name, project_id, result)
 
 
 # ===== Environment CRUD =====

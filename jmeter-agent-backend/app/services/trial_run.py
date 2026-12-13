@@ -11,6 +11,7 @@ proposes is offered for one-click application only when the trial's own response
 the proposed JSON path.
 """
 import asyncio
+import anyio
 import json
 import logging
 import os
@@ -321,7 +322,9 @@ async def run(
                 if detail:
                     read_error = f'{read_error}: {detail}'
     finally:
-        await asyncio.to_thread(shutil.rmtree, run_dir, True)
+        with anyio.CancelScope(shield=True):
+            await asyncio.to_thread(shutil.rmtree, run_dir, True)
+    await anyio.lowlevel.checkpoint()
 
     failed = sum(1 for sample in samples if not sample['success'])
     error = None

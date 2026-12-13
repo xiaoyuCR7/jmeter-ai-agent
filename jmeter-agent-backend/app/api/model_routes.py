@@ -21,6 +21,8 @@ _model_config_lock = asyncio.Lock()
 
 async def _fill_context_window(config: dict) -> dict:
     """Keep a user-entered size; otherwise ask the provider or use the documented size."""
+    if config.get("enabled") is False:
+        return config
     from app.services.ai.providers import needs_key
     has_key = config.get("api_key") not in (None, "", "***") or not needs_key(config)
     if not config.get("context_window") and has_key and config.get("adapter_type") != "azure_openai":
@@ -122,6 +124,8 @@ async def update_model_config(model_id: str, model: AIModelConfig):
         raise
     if not any(c.get("id") == model_id for c in initial_configs):
         raise HTTPException(status_code=404, detail="Model config not found")
+    if model.id != model_id and any(c.get("id") == model.id for c in initial_configs):
+        raise HTTPException(status_code=409, detail="Model config ID already exists")
     merged = _load_and_merge_model_config(model_id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:

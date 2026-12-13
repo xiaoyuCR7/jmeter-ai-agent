@@ -134,6 +134,10 @@ watch(() => props.projectId, () => {
   saveToken++
   removeToken++
   loadedProjectId = null
+  draft.value = empty()
+  savedJson.value = JSON.stringify(draft.value)
+  hasSaved.value = false
+  probe.value = null
   testing.value = false
   saving.value = false
   removing = false
@@ -205,8 +209,8 @@ async function save() {
 }
 
 async function remove() {
-  if (removing) return
   const id = props.projectId
+  if (removing || loadedProjectId !== id) return
   const gen = projectGen
   const token = ++removeToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === removeToken

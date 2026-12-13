@@ -357,7 +357,7 @@ function handleAddChild() {
   const seq = ++addChildSeq
   api.getComponentChildren(selectedNode.value.testclass).then((res: any) => {
     if (disposed || seq !== addChildSeq || selectedNode.value?.id !== targetNodeId) return
-    allowedChildren.value = res.data || []
+    allowedChildren.value = Array.isArray(res.data) ? res.data : []
     selectedAddComponent.value = allowedChildren.value[0]?.testclass || ''
     addComponentName.value = ''
     addDialogVisible.value = true
@@ -421,23 +421,37 @@ function handleToggleEnable() {
 async function handleGlobalFunctionInsert(funcString: string) {
   try {
     await navigator.clipboard.writeText(funcString)
-    ElMessage.success(t('jmxEditor.functionCopied', { func: funcString }))
+    if (!disposed) {
+      ElMessage.success(t('jmxEditor.functionCopied', { func: funcString }))
+    }
   } catch {
+    if (disposed) return
     // 降级：创建临时输入框复制
     const input = document.createElement('input')
     input.value = funcString
-    document.body.appendChild(input)
-    input.select()
-    document.execCommand('copy')
-    document.body.removeChild(input)
-    ElMessage.success(t('jmxEditor.functionCopied', { func: funcString }))
+    let copied = false
+    try {
+      document.body.appendChild(input)
+      input.select()
+      copied = document.execCommand('copy')
+    } finally {
+      input.remove()
+    }
+    if (!disposed && copied) {
+      ElMessage.success(t('jmxEditor.functionCopied', { func: funcString }))
+    }
   }
 }
 
 function applyRawProperties() {
   try {
     if (selectedNode.value && rawPropertiesText.value) {
-      selectedNode.value.properties = JSON.parse(rawPropertiesText.value)
+      const parsed = JSON.parse(rawPropertiesText.value)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        ElMessage.error(t('jmxEditor.jsonError'))
+        return
+      }
+      selectedNode.value.properties = parsed
       ElMessage.success(t('jmxEditor.propertiesUpdated'))
     }
   } catch {
@@ -547,8 +561,10 @@ async function loadPlan(targetPlanId: string) {
     if (!componentsLoaded) {
       const compRes = await api.getComponents()
       if (disposed || seq !== loadSeq) return
-      for (const c of compRes.data || []) {
-        componentMetaMap.value[c.testclass] = c
+      for (const c of (Array.isArray(compRes.data) ? compRes.data : [])) {
+        if (c?.testclass) {
+          componentMetaMap.value[c.testclass] = c
+        }
       }
       componentsLoaded = true
     }

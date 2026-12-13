@@ -469,14 +469,10 @@ async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
     if not _SAFE_ID_RE.match(execution_id or ""):
         raise HTTPException(status_code=404, detail="Execution not found")
 
-    exe = store.get_execution(execution_id)
-    raw_dict: Optional[dict[str, Any]] = None
-    if exe is not None:
-        raw_dict = exe.model_dump()
-    else:
-        raw_dict = await db_store.get_execution(execution_id)
-        if raw_dict is None:
-            raise HTTPException(status_code=404, detail="Execution not found")
+    exe = await store.get_execution_full(execution_id)
+    if exe is None:
+        raise HTTPException(status_code=404, detail="Execution not found")
+    raw_dict: dict[str, Any] = exe.model_dump()
 
     plan_id = raw_dict.get("test_plan_id") or ""
     plan = store.get_test_plan(plan_id) if plan_id else None
@@ -491,7 +487,9 @@ async def get_console_execution_detail(execution_id: str) -> dict[str, Any]:
     elif summary_obj is not None:
         try:
             stored_req = await requirements_service.get_requirements(execution_meta["project_id"] or "default")
-            eval_res = requirements_service.evaluate_run(stored_req, summary_obj, exe.jmx_path if exe else None)
+            eval_res = await asyncio.to_thread(
+                requirements_service.evaluate_run, stored_req, summary_obj, exe.jmx_path if exe else None
+            )
             req_verdict_out = _project_requirements_verdict(
                 eval_res,
                 evaluation_source="current_requirements_reevaluation",
