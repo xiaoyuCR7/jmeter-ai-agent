@@ -106,7 +106,10 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
             and ttft is not None
             and elapsed_ms >= ttft
         ):
-            tpot = (elapsed_ms - ttft) / (out_tokens - 1)
+            try:
+                tpot = (elapsed_ms - ttft) / (out_tokens - 1)
+            except OverflowError:
+                tpot = None
         if tpot is not None and tpot >= 0 and (out_tokens >= 2 or rec.get("tpot_ms") is not None):
             scaled_tpot = tpot * 10
             if math.isfinite(scaled_tpot):
@@ -118,7 +121,10 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
         if tps is None and out_tokens > 0 and elapsed_ms is not None and elapsed_ms > 0:
             elapsed_s = elapsed_ms / 1000.0
             if elapsed_s > 0:
-                tps = out_tokens / elapsed_s
+                try:
+                    tps = out_tokens / elapsed_s
+                except OverflowError:
+                    tps = None
         if tps is not None and math.isfinite(tps) and tps >= 0:
             b["per_stream_tps_sum"] += tps
             b["per_stream_tps_count"] += 1
@@ -180,8 +186,12 @@ def parse_stream_metrics(parser, jsonl_path: str) -> Optional[StreamingMetricsSu
         if duration_s is None:
             tokens_per_sec: Optional[float] = None
         elif b["timed_tokens"] > 0:
-            raw_tps = b["timed_tokens"] / duration_s
-            tokens_per_sec = round(raw_tps, 2) if math.isfinite(raw_tps) else None
+            try:
+                raw_tps = b["timed_tokens"] / duration_s
+            except OverflowError:
+                tokens_per_sec = None
+            else:
+                tokens_per_sec = round(raw_tps, 2) if math.isfinite(raw_tps) else None
         else:
             tokens_per_sec = 0.0
         if b["per_stream_tps_count"] > 0:

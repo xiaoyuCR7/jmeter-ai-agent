@@ -55,7 +55,10 @@ def _text(value, limit: int = 160) -> str:
 def _finite_num(value, default: float = 0.0) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError:
+        return default
     return num if math.isfinite(num) else default
 
 
@@ -79,7 +82,10 @@ def _label_row(name: str, stats: dict, steady: Optional[dict]) -> dict:
 def _finite_positive(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
     return num if math.isfinite(num) and num > 0 else None
 
 
