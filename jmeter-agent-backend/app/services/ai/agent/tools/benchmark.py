@@ -158,6 +158,76 @@ async def _submit_native_with_production_confirmation(
         return await execution_lifecycle.submit_native_workload(workload_spec, **submit_kwargs)
 
 
+async def _submit_jmeter_with_production_confirmation(
+    tool_name: str,
+    jmx_path: str,
+    *,
+    target_url: str,
+    **submit_kwargs,
+):
+    """Submit a JMeter run, prompting for explicit production confirmation in local mode."""
+    from app.services.confirmations import approved_details, confirmations
+    from app.services.execution_lifecycle import execution_lifecycle
+    from app.services.jmeter.environment import ProductionRunNeedsConfirmation
+
+    import hashlib
+    from pathlib import Path
+
+    headless_or_policy = settings.DEPLOY_MODE == "headless" or bool((settings.POLICY_FILE or "").strip())
+    shown = approved_details.get() or {}
+    submit_kwargs["confirm_production"] = bool(shown.get("production_approved"))
+    jmx_file = Path(jmx_path)
+    approved_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest() if jmx_file.is_file() else None
+    try:
+        return await execution_lifecycle.submit(jmx_path, **submit_kwargs)
+    except ProductionRunNeedsConfirmation as error:
+        if headless_or_policy:
+            raise ValueError(
+                f"{error} Explicit approval ticket is required in headless/policy mode."
+            ) from error
+        from app.services.execution_lifecycle import active_environment
+        from app.services.storage import store as _store
+
+        _proj = _store.get_project(submit_kwargs.get("project_id") or "default")
+        _env_id, _active = active_environment(_proj)
+        prompted_env_fp = (
+            {"id": _env_id, "kind": _active.kind, "base_url": _active.base_url or ""}
+            if _active is not None
+            else {"id": None, "kind": "none", "base_url": ""}
+        )
+        effective_project_id = submit_kwargs.get("project_id") or "default"
+        decision = await confirmations.ask(
+            tool_name,
+            {"target_url": target_url, "project_id": effective_project_id},
+            {
+                "production_environment": error.environment,
+                "base_url": error.base_url,
+                "threads": error.threads,
+                "env_fingerprint": prompted_env_fp,
+            },
+        )
+        if decision != "approved":
+            reason = (
+                "The user denied it; do not retry automatically."
+                if decision == "denied"
+                else "Nobody answered in the JMeter Agent window in time; ask the user to open it, then try again."
+            )
+            raise ValueError(f"{error} {reason}") from error
+        if approved_digest is not None:
+            if not jmx_file.is_file():
+                raise ValueError(
+                    "Test plan file disappeared while awaiting production confirmation; re-approval is required."
+                ) from error
+            current_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest()
+            if current_digest != approved_digest:
+                raise ValueError(
+                    "Test plan content changed while awaiting production confirmation; re-approval is required."
+                ) from error
+        submit_kwargs["confirm_production"] = True
+        submit_kwargs["expected_env_fingerprint"] = prompted_env_fp
+        return await execution_lifecycle.submit(jmx_path, **submit_kwargs)
+
+
 async def run_llm_benchmark(
     target_url: str,
     model: str,
@@ -450,7 +520,6 @@ async def run_mcp_benchmark(
 ) -> dict[str, Any]:
     """Run an MCP Streamable-HTTP load test via native async_stream (default, zero-Java) or JMeter."""
     from app.services.confirmations import approved_details
-    from app.services.execution_lifecycle import execution_lifecycle
     from app.services.mcp_benchmark import resolve_and_validate_mcp_target_url
 
     eng = (engine or "async_stream").strip().lower()
@@ -532,11 +601,12 @@ async def run_mcp_benchmark(
             project_id=pid,
             _skip_host_allowlist=via_ticket,
         )
-        execution = await execution_lifecycle.submit(
+        execution = await _submit_jmeter_with_production_confirmation(
+            "run_mcp_benchmark",
             plan_info["jmx_path"],
+            target_url=validated_url,
             test_plan_id=plan_info["test_plan_id"],
             project_id=pid,
-            confirm_production=bool(shown.get("production_approved")),
             expected_env_fingerprint=shown.get("env_fingerprint"),
             callback_url=callback_url,
             callback_tag=callback_tag,

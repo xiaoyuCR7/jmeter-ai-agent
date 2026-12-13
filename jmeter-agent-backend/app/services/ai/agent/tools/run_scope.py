@@ -114,10 +114,46 @@ def run_tools(execution) -> list[Tool]:
         return await detect(execution.id)
 
     async def list_runs(limit: int = 10) -> dict:
-        runs = sorted((e for e in store.executions.values()
-                       if e.test_plan_id == execution.test_plan_id and e.id != execution.id
-                       and e.status.value == 'completed' and e.summary is not None),
-                      key=lambda e: e.start_time.isoformat() if e.start_time else '', reverse=True)[:max(1, min(int(limit), 20))]
+        capped = max(1, min(int(limit), 20))
+        by_id = {
+            e.id: e
+            for e in store.executions.values()
+            if e.test_plan_id == execution.test_plan_id
+            and e.id != execution.id
+            and e.status.value == 'completed'
+            and e.summary is not None
+        }
+        try:
+            from app.services.db_store import db_store
+            page = await db_store.list_executions(
+                project_id=execution.project_id,
+                test_plan_id=execution.test_plan_id,
+                status='completed',
+                offset=0,
+                limit=capped + 1,
+            )
+            for row in page.get('executions') or []:
+                rid = row.get('id') if isinstance(row, dict) else None
+                if not rid or rid == execution.id or rid in by_id:
+                    continue
+                try:
+                    hydrated = await store.get_execution_full(rid)
+                except Exception:
+                    hydrated = store.get_execution(rid)
+                if (
+                    hydrated is not None
+                    and hydrated.test_plan_id == execution.test_plan_id
+                    and hydrated.status.value == 'completed'
+                    and hydrated.summary is not None
+                ):
+                    by_id[rid] = hydrated
+        except Exception:
+            pass
+        runs = sorted(
+            by_id.values(),
+            key=lambda e: e.start_time.isoformat() if e.start_time else '',
+            reverse=True,
+        )[:capped]
         return {'runs': [{
             'execution_id': e.id, 'start_time': e.start_time.isoformat() if e.start_time else None,
             'environment': (e.context_snapshot or {}).get('environment_id'),
@@ -127,9 +163,14 @@ def run_tools(execution) -> list[Tool]:
 
     async def compare_with_run(other_execution_id: str) -> dict:
         from app.services.ai.agent.tools.resource import compare_runs
-        other = store.get_execution(other_execution_id)
+        try:
+            other = await store.get_execution_full(other_execution_id)
+        except Exception:
+            other = store.get_execution(other_execution_id)
         if other is None or other.project_id != execution.project_id or other.status.value != 'completed':
             return {'error': 'Compare only with a finished run of the same project; list_runs shows them'}
+        if not other.report_dir or not execution.report_dir:
+            return {'error': 'One of the runs has no JTL report directory available for comparison'}
         return await compare_runs(_jtl(other), _jtl(execution), baseline_name=other.id[:8], target_name='this run')
 
     def tool(name, description, handler, properties=None):
