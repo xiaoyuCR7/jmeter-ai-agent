@@ -239,6 +239,43 @@ async def parse_jtl_report(jtl_path: str) -> dict:
         return {"error": str(e)}
 
 
+_ALLOWED_LOG_EXTENSIONS = (".log", ".txt", ".out", ".err")
+
+
+def _open_readonly_log_fd(path: str) -> int:
+    """Open a log file read-only; on Windows include FILE_SHARE_DELETE so cleanup is never blocked."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x00000080
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        handle = kernel32.CreateFileW(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError()
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except Exception:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            raise
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    return os.open(path, open_flags)
+
+
 async def read_test_log(log_path: str, lines: int = 100) -> dict:
     """Read the tail of a JMeter test log file.
 
@@ -253,9 +290,11 @@ async def read_test_log(log_path: str, lines: int = 100) -> dict:
     except ValueError as e:
         return {"error": str(e), "log": ""}
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if os.path.splitext(log_path)[1].lower() not in _ALLOWED_LOG_EXTENSIONS:
+        return {"error": f"Not a supported log file: {log_path}", "log": ""}
+
     try:
-        fd = os.open(log_path, open_flags)
+        fd = _open_readonly_log_fd(log_path)
     except OSError as e:
         return {"error": str(e), "log": ""}
 

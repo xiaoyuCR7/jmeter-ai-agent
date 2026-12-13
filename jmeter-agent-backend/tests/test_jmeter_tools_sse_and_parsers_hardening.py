@@ -159,3 +159,13 @@ async def test_read_test_log_rejects_fifo_without_blocking(tmp_path, monkeypatch
     res = await asyncio.wait_for(jmeter_tools.read_test_log(str(fifo_path), lines=5), timeout=1.0)
     assert 'error' in res
     assert res['log'] == ''
+
+
+@pytest.mark.asyncio
+async def test_read_test_log_rejects_non_log_jmx_file(tmp_path, monkeypatch):
+    monkeypatch.setattr('app.core.config.safe_path', lambda p: p)
+    jmx_file = tmp_path / 'plan.jmx'
+    jmx_file.write_text('<jmeterTestPlan/>', encoding='utf-8')
+    res = await jmeter_tools.read_test_log(str(jmx_file), lines=10)
+    assert 'error' in res
+    assert res['log'] == ''
