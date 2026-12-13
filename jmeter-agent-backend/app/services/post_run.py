@@ -484,7 +484,14 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
         await execution_lifecycle.emit('analysis_completed', execution)
 
 
-async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestExecutionInfo:
+async def start_reanalysis(
+    execution_id: str,
+    ai_model=None,
+    lang=None,
+    *,
+    expected_project_id: str | None = None,
+    expected_test_plan_id: str | None = None,
+) -> TestExecutionInfo:
     """Write the run's AI analysis again in the background; the report page polls report_status."""
     from app.services.execution_lifecycle import persist_execution
     current = store.get_execution(execution_id)
@@ -493,6 +500,11 @@ async def start_reanalysis(execution_id: str, ai_model=None, lang=None) -> TestE
         if hydrated is not None:
             current = hydrated
     if current is None:
+        raise LookupError(execution_id)
+    if (
+        (expected_project_id is not None and current.project_id != expected_project_id)
+        or (expected_test_plan_id is not None and current.test_plan_id != expected_test_plan_id)
+    ):
         raise LookupError(execution_id)
     if current.status != TestExecutionStatus.COMPLETED or not current.summary:
         raise ValueError(tr('只有成功完成并有结果的运行才能分析',

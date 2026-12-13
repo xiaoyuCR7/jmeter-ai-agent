@@ -322,3 +322,41 @@ async def test_reanalyze_preserves_completed_status_and_emits_when_hypothesis_in
     await post_run._reanalyze(exec_info, ai_model=None)
     assert exec_info.report_status == "completed"
     assert emitted == [("analysis_completed", "exec-hyp-fail", "completed")]
+
+
+@pytest.mark.asyncio
+async def test_start_reanalysis_rejects_mismatched_project_or_plan_identity(monkeypatch):
+    from app.services import post_run
+
+    exec_info = TestExecutionInfo(
+        id="exec-reused-id",
+        project_id="proj-other",
+        test_plan_id="plan-other",
+        jmx_path="/tmp/other.jmx",
+        status=TestExecutionStatus.COMPLETED,
+        summary=DetailedTestSummary(
+            total_requests=10,
+            failed_requests=0,
+            error_rate=0.0,
+            avg_response_time=50.0,
+            min_response_time=10.0,
+            max_response_time=100.0,
+            throughput=5.0,
+            received_bytes_per_sec=0.0,
+            sent_bytes_per_sec=0.0,
+        ),
+    )
+    monkeypatch.setattr(post_run.store, "get_execution", lambda eid: exec_info if eid == "exec-reused-id" else None)
+
+    with pytest.raises(LookupError):
+        await post_run.start_reanalysis(
+            "exec-reused-id",
+            expected_project_id="proj-expected",
+            expected_test_plan_id="plan-other",
+        )
+    with pytest.raises(LookupError):
+        await post_run.start_reanalysis(
+            "exec-reused-id",
+            expected_project_id="proj-other",
+            expected_test_plan_id="plan-expected",
+        )

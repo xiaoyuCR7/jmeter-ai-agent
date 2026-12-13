@@ -852,7 +852,11 @@ async def _report(search: CapacitySearch) -> None:
         return
     from app.services import post_run
     try:
-        await post_run.start_reanalysis(step.execution_id)
+        await post_run.start_reanalysis(
+            step.execution_id,
+            expected_project_id=search.project_id,
+            expected_test_plan_id=search.plan_id,
+        )
         search.report_execution_id = step.execution_id
     except Exception as error:
         logger.warning('No report for capacity search %s: %s', search.id, error)
