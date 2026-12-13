@@ -1178,7 +1178,7 @@ class OpenAPIImporter:
                         f"{ep.path}: supply auth_token; token acquisition is not inferred"))
                 else:
                     raise ValueError(f"{ep.path}: security scheme {name} ({kind}) requires manual configuration")
-        success_codes = sorted(int(code) for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300)
+        success_codes = sorted(int(code) for code in ep.responses if str(code).isascii() and str(code).isdigit() and 200 <= int(code) < 300)
         # Build the model before charging the budget or publishing notes. A validation failure
         # must not consume the import budget or claim that a placeholder was saved.
         endpoint = APIEndpoint(name=ep.name, method=ep.method, path=path, description=ep.description,
@@ -1244,7 +1244,7 @@ def _response_shape(importer: 'OpenAPIImporter', ep: ParsedEndpoint, spec: dict)
     """
     if not isinstance(ep.responses, dict):
         return None
-    codes = sorted((code for code in ep.responses if str(code).isdigit() and 200 <= int(code) < 300), key=int)
+    codes = sorted((code for code in ep.responses if str(code).isascii() and str(code).isdigit() and 200 <= int(code) < 300), key=int)
     if not codes:
         return None
     try:

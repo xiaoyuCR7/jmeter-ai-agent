@@ -62,11 +62,13 @@ def compare_transactions(baseline: DetailedTestSummary, target: DetailedTestSumm
             ):
                 continue
             try:
+                raw_delta = None if old == 0 else (new - old) / old * 100
+                if raw_delta is not None and not math.isfinite(raw_delta):
+                    continue
+                delta_pct = None if raw_delta is None else round(raw_delta, 1)
                 if key == 'error_rate':
                     regression = new - old >= ERROR_RATE_POINTS
-                    delta_pct = None if old == 0 else round((new - old) / old * 100, 1)
                 else:
-                    delta_pct = None if old == 0 else round((new - old) / old * 100, 1)
                     regression = delta_pct is not None and delta_pct > threshold_pct
             except OverflowError:
                 continue
@@ -124,6 +126,8 @@ def _environment(execution) -> Optional[str]:
 
 
 def _as_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 

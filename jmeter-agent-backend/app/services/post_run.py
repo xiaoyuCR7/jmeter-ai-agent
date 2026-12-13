@@ -352,7 +352,7 @@ async def _write_analysis(execution: TestExecutionInfo, ai_model, lang=None) -> 
         return False
     execution.ai_analysis = await analysis_for(execution, ai_model, lang)
     if not _defer_analysis_event.get():
-        save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+        await asyncio.to_thread(save_analysis_markdown, execution.report_dir, execution.id, execution.ai_analysis)
         await execution_lifecycle.emit('analysis_completed', execution)
     return True
 
@@ -399,17 +399,26 @@ def _ground_analysis(analysis: ReportAnalysis, execution: TestExecutionInfo, jmx
         return analysis
 
 
+_MAX_JMX_READ_BYTES = 10 * 1024 * 1024
+
+
+def _read_jmx_bytes_bounded(jmx_path: str, max_bytes: int = _MAX_JMX_READ_BYTES) -> bytes:
+    try:
+        with open(jmx_path, 'rb') as stream:
+            data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            logger.warning("JMX file %s exceeds %d bytes; skipping JMX read for analysis", jmx_path, max_bytes)
+            return b''
+        return data
+    except OSError:
+        return b''
+
+
 async def _analyse_now(execution: TestExecutionInfo, ai_model, lang: str) -> ReportAnalysis:
     from app.services.evidence import resolve_run_load
     snapshot_config = (execution.context_snapshot or {}).get('test_config') or {}
     jmx_path = execution.get('jmx_path') if isinstance(execution, dict) else getattr(execution, 'jmx_path', None)
-    jmx_bytes = b''
-    if jmx_path:
-        try:
-            with open(jmx_path, 'rb') as stream:
-                jmx_bytes = stream.read()
-        except OSError:
-            jmx_bytes = b''
+    jmx_bytes = await asyncio.to_thread(_read_jmx_bytes_bounded, jmx_path) if jmx_path else b''
     test_config, _load_note = resolve_run_load(jmx_bytes, snapshot_config)
     try:
         analyzer = TestAnalyzer(model_type=ai_model)  # None: the factory picks the default model
@@ -492,7 +501,7 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             await persist_execution(execution)
             persisted = True
             if produced is not False and execution.ai_analysis is not None:
-                save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+                await asyncio.to_thread(save_analysis_markdown, execution.report_dir, execution.id, execution.ai_analysis)
             # Deprecate omitted hypotheses only after the replacement report is stored.
             if same_execution and produced is not False and _same_execution(await store.get_execution_full(execution.id)):
                 try:
@@ -536,7 +545,7 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
                     try:
                         await persist_execution(execution)
                         if produced is True and execution.ai_analysis is not None:
-                            save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+                            await asyncio.to_thread(save_analysis_markdown, execution.report_dir, execution.id, execution.ai_analysis)
                     except Exception as error:
                         logger.warning("Re-analysis result not saved for %s: %s", execution.id, error)
     if should_emit:
@@ -574,7 +583,7 @@ async def start_reanalysis(
         clearing_failed = (
             execution.ai_analysis is not None and execution.ai_analysis.analysis_status in ('failed', 'invalid')
         )
-        previous_markdown = _remove_analysis_markdown(execution) if clearing_failed else None
+        previous_markdown = await asyncio.to_thread(_remove_analysis_markdown, execution) if clearing_failed else None
         if clearing_failed:
             execution.ai_analysis = None
         try:
@@ -588,7 +597,7 @@ async def start_reanalysis(
                     and latest.test_plan_id == execution.test_plan_id
                     and latest.start_time == execution.start_time
                 ):
-                    _restore_analysis_markdown(execution, previous_markdown)
+                    await asyncio.to_thread(_restore_analysis_markdown, execution, previous_markdown)
             raise
         _reanalyses[execution_id] = asyncio.create_task(_reanalyze(execution, ai_model, lang))
         return execution
@@ -695,7 +704,7 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                     persisted_ok = False
             analysis_written = analysis_written and persisted_ok
             if analysis_written:
-                save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+                await asyncio.to_thread(save_analysis_markdown, execution.report_dir, execution.id, execution.ai_analysis)
     try:
         await record_facts(execution)
     except Exception as error:
