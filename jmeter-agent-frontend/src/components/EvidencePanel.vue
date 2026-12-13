@@ -337,7 +337,10 @@ const chartOption = computed(() => {
   if (!series) return {}
   const rt = (props.timeline || []).flatMap(s => {
     if (typeof s?.time_range !== 'string') return []
-    const [start, end] = s.time_range.replace(/s/g, '').split('-').map(Number)
+    const match = /^\s*(\d+(?:\.\d+)?)s?\s*-\s*(\d+(?:\.\d+)?)s?\s*$/.exec(s.time_range)
+    if (!match) return []
+    const start = Number(match[1])
+    const end = Number(match[2])
     if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(s.avg_response_time)) return []
     return [[(start + end) / 2, s.avg_response_time]]
   })

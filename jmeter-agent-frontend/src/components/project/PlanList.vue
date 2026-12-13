@@ -169,19 +169,24 @@ async function remove(plan: any) {
   removing = true
   try {
     const response = await api.deleteTestPlan(plan.id)
-    if (disposed || gen !== projectGen || id !== props.projectId) return
-    const kept = retainedFilePaths(response.data)
-    if (kept.length) {
-      ElMessage.warning(L(
-        `记录已删除，这些文件仍留在磁盘上：${kept.join('，')}`,
-        `The record was deleted. These files were kept: ${kept.join(', ')}`,
-      ))
-    } else {
-      ElMessage.success(L('已删除', 'Deleted'))
+    if (disposed) return
+    if (gen === projectGen && id === props.projectId) {
+      const kept = retainedFilePaths(response.data)
+      if (kept.length) {
+        ElMessage.warning(L(
+          `记录已删除，这些文件仍留在磁盘上：${kept.join('，')}`,
+          `The record was deleted. These files were kept: ${kept.join(', ')}`,
+        ))
+      } else {
+        ElMessage.success(L('已删除', 'Deleted'))
+      }
     }
-    await load()
-    if (disposed || gen !== projectGen || id !== props.projectId) return
-    emit('changed')
+    if (id === props.projectId) {
+      await load()
+      if (!disposed && id === props.projectId) {
+        emit('changed')
+      }
+    }
   } catch (e: any) {
     if (!disposed && gen === projectGen && id === props.projectId) {
       ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))

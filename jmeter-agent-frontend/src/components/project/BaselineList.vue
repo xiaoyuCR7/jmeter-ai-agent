@@ -105,9 +105,13 @@ async function activate(row: any) {
   mutating = true
   try {
     await api.activateBaseline(row.id)
-    if (disposed || gen !== projectGen || id !== props.projectId) return
-    ElMessage.success(L('已设为当前基线', 'Baseline activated'))
-    await load()
+    if (disposed) return
+    if (gen === projectGen && id === props.projectId) {
+      ElMessage.success(L('已设为当前基线', 'Baseline activated'))
+    }
+    if (id === props.projectId) {
+      await load()
+    }
   } catch (e: any) {
     if (!disposed && gen === projectGen && id === props.projectId) {
       ElMessage.error(e.response?.data?.detail || L('操作失败', 'Failed'))
@@ -131,9 +135,13 @@ async function remove(row: any) {
   mutating = true
   try {
     await api.deleteBaseline(row.id)
-    if (disposed || gen !== projectGen || id !== props.projectId) return
-    ElMessage.success(L('已删除', 'Deleted'))
-    await load()
+    if (disposed) return
+    if (gen === projectGen && id === props.projectId) {
+      ElMessage.success(L('已删除', 'Deleted'))
+    }
+    if (id === props.projectId) {
+      await load()
+    }
   } catch (e: any) {
     if (!disposed && gen === projectGen && id === props.projectId) {
       ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))
