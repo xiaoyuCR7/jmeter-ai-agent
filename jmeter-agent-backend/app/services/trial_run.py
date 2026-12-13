@@ -324,6 +324,7 @@ async def run(
     finally:
         with anyio.CancelScope(shield=True):
             await asyncio.to_thread(shutil.rmtree, run_dir, True)
+    await anyio.lowlevel.checkpoint()
 
     failed = sum(1 for sample in samples if not sample['success'])
     error = None

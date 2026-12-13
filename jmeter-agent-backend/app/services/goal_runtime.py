@@ -1163,7 +1163,7 @@ class GoalRuntime:
                             await cancel_session.commit()
                 try:
                     with anyio.CancelScope(shield=True):
-                        await _mark_cancelled()
+                        await asyncio.shield(_mark_cancelled())
                 except Exception:
                     logger.debug("Could not finalize cancelled run log %s", run_id, exc_info=True)
                 raise
