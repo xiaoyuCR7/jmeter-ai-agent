@@ -132,8 +132,8 @@ async def get_templates():
 async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str = DEFAULT_PROJECT_ID):
     """生成测试计划（支持指定的项目ID或路径参数）"""
     try:
-        # Ensure project exists
-        if project_id not in store.projects:
+        # Ensure project exists before running generation or writing JMX files
+        if project_id == DEFAULT_PROJECT_ID and project_id not in store.projects:
             await ensure_default_project()
         if project_id not in store.projects:
             raise HTTPException(status_code=404, detail="Project not found")
@@ -372,10 +372,18 @@ async def parse_test_plan(plan_id: str):
     if plan_id not in store.test_plans:
         raise HTTPException(status_code=404, detail="Test plan not found")
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
+
+    def _read_and_parse_jmx(path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return parse_jmx(content, allow_file_path=False)
+
     try:
-        return parse_jmx(plan.jmx_path)
+        return await asyncio.to_thread(_read_and_parse_jmx, plan.jmx_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="JMX file not found") from e
     except (ET.ParseError, ValueError) as e:
         raise HTTPException(status_code=400, detail="Invalid JMX file") from e
     except Exception as e:
@@ -390,15 +398,20 @@ async def get_jmx_content(plan_id: str):
         raise HTTPException(status_code=404, detail="Test plan not found")
     
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
-    
-    with open(plan.jmx_path, 'rb') as f:
-        raw = f.read()
-    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-        content = raw.decode('utf-16', errors='replace')
-    else:
-        content = raw.decode('utf-8-sig', errors='replace')
+
+    def _read_jmx(path: str) -> str:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            return raw.decode('utf-16', errors='replace')
+        return raw.decode('utf-8-sig', errors='replace')
+
+    try:
+        content = await asyncio.to_thread(_read_jmx, plan.jmx_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="JMX file not found") from e
     
     return {"content": content}
 
@@ -410,7 +423,7 @@ async def download_test_plan(plan_id: str):
         raise HTTPException(status_code=404, detail="Test plan not found")
     
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
     
     return FileResponse(

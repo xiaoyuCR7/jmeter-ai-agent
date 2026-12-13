@@ -144,9 +144,9 @@ def test_generate_test_plan_rejects_missing_project_before_generation(monkeypatc
     assert called is False
 
 
-def test_get_jmx_content_handles_non_utf8_as_400(tmp_path):
+def test_get_jmx_content_decodes_non_utf8_safely(tmp_path):
     bad_file = tmp_path / "bad.jmx"
-    bad_file.write_bytes(b"\xff\xfe\xfd")
+    bad_file.write_bytes(b"\x80\x81\x82")
     plan_id = "plan-bad-utf8"
     store.test_plans[plan_id] = TestPlanInfo(
         id=plan_id,
@@ -158,14 +158,16 @@ def test_get_jmx_content_handles_non_utf8_as_400(tmp_path):
         endpoints_count=0,
     )
     try:
-        with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(plan_routes.get_jmx_content(plan_id))
-        assert exc_info.value.status_code == 400
+        res = asyncio.run(plan_routes.get_jmx_content(plan_id))
+        assert "\ufffd" in res["content"]
     finally:
         store.test_plans.pop(plan_id, None)
 
 
 def test_delete_test_plan_tolerates_oserror_after_db_delete(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.api import shared
+
     jmx_file = tmp_path / "plan.jmx"
     jmx_file.write_text("<jmeterTestPlan/>", encoding="utf-8")
     plan_id = "plan-rm-err"
@@ -179,10 +181,12 @@ def test_delete_test_plan_tolerates_oserror_after_db_delete(tmp_path, monkeypatc
         endpoints_count=0,
     )
     monkeypatch.setattr(plan_routes, "_delete_test_plan_from_db", AsyncMock())
-    monkeypatch.setattr(plan_routes.os, "remove", lambda _p: (_ for _ in ()).throw(PermissionError("locked")))
+    monkeypatch.setattr(shared, "settings", SimpleNamespace(TEST_PLANS_DIR=str(tmp_path)))
+    monkeypatch.setattr(shared.os, "remove", lambda _p: (_ for _ in ()).throw(PermissionError("locked")))
     try:
         res = asyncio.run(plan_routes.delete_test_plan(plan_id))
-        assert res == {"success": True}
+        assert res["success"] is True
+        assert res["retained_paths"] == [str(jmx_file)]
     finally:
         store.test_plans.pop(plan_id, None)
 
@@ -245,3 +249,13 @@ def test_storage_plan_value_normalizes_legacy_nonfinite_stability_hours():
         'endpoints_count': 1,
     })
     assert plan_str.test_config.stability_hours is None
+
+
+def test_parse_jmx_disallows_file_path_when_parsing_xml_content(tmp_path):
+    import xml.etree.ElementTree as ET
+    from app.services.jmeter.jmx_parser import parse_jmx
+
+    other_jmx = tmp_path / "other.jmx"
+    other_jmx.write_text("<jmeterTestPlan><hashTree/></jmeterTestPlan>", encoding="utf-8")
+    with pytest.raises(ET.ParseError):
+        parse_jmx(str(other_jmx), allow_file_path=False)
