@@ -162,12 +162,16 @@ def _is_finite_number(val: Any) -> bool:
     return False
 
 
+def _ceil_int(val: int | float) -> int:
+    return math.ceil(val) if isinstance(val, float) else int(val)
+
+
 def _extract_int(arguments: dict[str, Any], keys: tuple[str, ...]) -> int | None:
     values: list[int] = []
     for key in keys:
         val = arguments.get(key)
         if _is_finite_number(val) and val >= 0:
-            values.append(int(val))
+            values.append(_ceil_int(val))
     return max(values) if values else None
 
 
@@ -475,8 +479,17 @@ def resolve_jmx_path(
             candidate = Path(raw_path).expanduser().resolve(strict=True)
         except OSError:
             return None, plan
-        matched = plan if (plan is not None and Path(plan.jmx_path).expanduser().resolve() == candidate) else next(
-            (p for p in store.test_plans.values() if Path(p.jmx_path).expanduser().resolve() == candidate),
+        def _safe_resolve(path: Any, *, expand: bool = False) -> Path | None:
+            if not isinstance(path, str) or not path.strip():
+                return None
+            try:
+                p_obj = Path(path).expanduser() if expand else Path(path)
+                return p_obj.resolve()
+            except OSError:
+                return None
+
+        matched = plan if (plan is not None and _safe_resolve(plan.jmx_path, expand=True) == candidate) else next(
+            (p for p in store.test_plans.values() if _safe_resolve(p.jmx_path, expand=True) == candidate),
             None,
         )
         if matched is not None:
@@ -484,9 +497,17 @@ def resolve_jmx_path(
         return None, plan
 
     if plan is None:
+        def _safe_resolve_plain(path: Any) -> Path | None:
+            if not isinstance(path, str) or not path.strip():
+                return None
+            try:
+                return Path(path).resolve()
+            except OSError:
+                return None
+
         target = Path(resolved).resolve()
         plan = next(
-            (p for p in store.test_plans.values() if Path(p.jmx_path).resolve() == target),
+            (p for p in store.test_plans.values() if _safe_resolve_plain(p.jmx_path) == target),
             None,
         )
     return resolved, plan
@@ -637,12 +658,12 @@ def _inspect_plan_context(
                 if not _is_finite_number(raw_conc) or raw_conc <= 0:
                     ctx.has_unresolved_threads = True
                 else:
-                    ctx.threads = max(ctx.threads or 0, int(raw_conc))
+                    ctx.threads = max(ctx.threads or 0, _ceil_int(raw_conc))
                 raw_dur = spec.get("duration_seconds")
                 if not _is_finite_number(raw_dur) or raw_dur <= 0:
                     ctx.has_unbounded_duration = True
                 else:
-                    ctx.duration_seconds = max(ctx.duration_seconds or 0, int(raw_dur))
+                    ctx.duration_seconds = max(ctx.duration_seconds or 0, _ceil_int(raw_dur))
                 raw_env = spec.get("api_key_env")
                 if isinstance(raw_env, str) and raw_env.strip() and not ctx.api_key_env:
                     ctx.api_key_env = raw_env.strip()
@@ -721,7 +742,7 @@ def _inspect_plan_context(
                 if not _is_finite_number(raw_cu):
                     ctx.has_unresolved_threads = True
                 else:
-                    req_users = int(raw_cu)
+                    req_users = _ceil_int(raw_cu)
                     if req_users >= 0:
                         ctx.threads = max(ctx.threads or 0, req_users * max(1, enabled_groups))
 
@@ -744,12 +765,12 @@ def _inspect_plan_context(
         if not _is_finite_number(raw_dur) or raw_dur <= 0:
             ctx.has_unbounded_duration = True
         else:
-            ctx.duration_seconds = int(raw_dur)
+            ctx.duration_seconds = _ceil_int(raw_dur)
         raw_conc = arguments.get("concurrency", 2)
         if not _is_finite_number(raw_conc) or raw_conc <= 0:
             ctx.has_unresolved_threads = True
         else:
-            ctx.threads = int(raw_conc)
+            ctx.threads = _ceil_int(raw_conc)
         raw_env = arguments.get("api_key_env")
         if isinstance(raw_env, str) and raw_env.strip():
             ctx.api_key_env = raw_env.strip()
@@ -1133,7 +1154,8 @@ def load_policy(path: str | None) -> PolicyEvaluator:
     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return cached[2]
     try:
-        raw = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
+        loaded = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+        raw = {} if loaded is None else loaded
         if not isinstance(raw, dict):
             evaluator = PolicyEvaluator(None, load_error="Policy file must contain a YAML mapping")
         else:
