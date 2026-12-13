@@ -69,6 +69,13 @@ class RequirementItem(BaseModel):
     def _strip(cls, value):
         return value.strip() or None if isinstance(value, str) else value
 
+    @field_validator('value', mode='before')
+    @classmethod
+    def _reject_bool_value(cls, value):
+        if isinstance(value, bool):
+            raise ValueError('Requirement value must be a finite number')
+        return value
+
     @field_validator('value')
     @classmethod
     def _finite_value(cls, value: float) -> float:
@@ -623,7 +630,9 @@ def evaluate(requirements: Optional[PerformanceRequirements], summary: DetailedT
             note = f'plan_caps_throughput:{plan_cap:g}'
         gap = None
         if status == 'fail' and item.value:
-            gap = round(abs(actual - item.value) / abs(item.value) * 100, 1)
+            raw_gap = abs(actual - item.value) / abs(item.value) * 100
+            if math.isfinite(raw_gap):
+                gap = round(raw_gap, 1)
         target = f'[{item.transaction}] ' if item.scope == 'transaction' else ('[每个接口] ' if item.scope == 'each' else '')
         verdicts.append(RequirementVerdict(
             id=item.id, description=f'{target}{METRIC_LABELS[item.metric]} {_OPERATOR_TEXT[item.operator]} {item.value:g}',
