@@ -136,8 +136,9 @@ async def create_jmx(
 
     import uuid
     plan_id = uuid.uuid4().hex
-    jmx_path = generator.save_jmx(jmx_content, name=test_name, project_id=project_id,
-                                  plan_id=plan_id)
+    jmx_path = await asyncio.to_thread(
+        generator.save_jmx, jmx_content, name=test_name, project_id=project_id, plan_id=plan_id
+    )
     from app.services.execution_lifecycle import execution_lifecycle
     plan = await execution_lifecycle.register_path(
         jmx_path, project_id=project_id or 'default', name=test_name,
@@ -213,11 +214,11 @@ async def parse_jmx_tree(jmx_path: str, max_depth: int = 6, max_nodes: int = 200
     except (ValueError, TypeError) as e:
         return {"error": str(e)}
 
-    if not os.path.exists(jmx_path):
+    if not await asyncio.to_thread(os.path.exists, jmx_path):
         return {"error": f"JMX file not found: {jmx_path}"}
 
     try:
-        raw_tree = strip_source(parse_jmx(jmx_path))
+        raw_tree = strip_source(await asyncio.to_thread(parse_jmx, jmx_path))
         depth_cap = max(1, min(int(max_depth or 6), 32))
         nodes_cap = max(1, min(int(max_nodes or 200), 2000))
         tree, node_count, truncated = _prune_jmx_tree(raw_tree, max_depth=depth_cap, max_nodes=nodes_cap)
@@ -300,7 +301,7 @@ def _plan_bytes(jmx_path) -> Optional[bytes]:
 async def update_preview(args: dict) -> Optional[dict]:
     """The plan's current load next to the requested one, so the user sees what changes (1000 → 0 ms)."""
     import xml.etree.ElementTree as ET
-    content = _plan_bytes(args.get('jmx_path'))
+    content = await asyncio.to_thread(_plan_bytes, args.get('jmx_path'))
     if content is None:
         return None
     try:
@@ -338,7 +339,7 @@ async def extractor_preview(args: dict) -> Optional[dict]:
     """What sets the variable today, which the new JSON path replaces."""
     import xml.etree.ElementTree as ET
     from app.services import trial_run
-    content = _plan_bytes(args.get('jmx_path'))
+    content = await asyncio.to_thread(_plan_bytes, args.get('jmx_path'))
     if content is None:
         return None
     try:
@@ -524,6 +525,16 @@ async def update_jmx(
             v is not None for v in (concurrent_users, duration_seconds, ramp_up_seconds)
         ):
             return {"error": "No ThreadGroup found in JMX file"}
+
+        for field_name, field_val, min_val in (
+            ("concurrent_users", concurrent_users, 1),
+            ("ramp_up_seconds", ramp_up_seconds, 0),
+            ("duration_seconds", duration_seconds, 0),
+            ("think_time_ms", think_time_ms, 0),
+        ):
+            if field_val is not None:
+                if isinstance(field_val, bool) or not isinstance(field_val, int) or field_val < min_val:
+                    return {"error": f"{field_name} must be an integer >= {min_val}"}
 
         applied: dict = {}
         skipped: list = []
