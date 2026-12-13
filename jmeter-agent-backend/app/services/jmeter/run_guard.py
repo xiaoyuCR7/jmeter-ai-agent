@@ -135,7 +135,7 @@ def judge(window: Window, now_ms: int) -> Optional[str]:
 def judge_latency(window: Window, now_ms: int) -> Optional[str]:
     """Responses many times slower than when the run began; None while the rule is off or has no baseline yet."""
     factor = settings.RUN_GUARD_LATENCY_FACTOR
-    if factor <= 1:
+    if factor <= 1 or window.first_ms is None:
         return None
     start = window.first_ms + (settings.RUN_GUARD_GRACE_SECONDS + window.seconds) * 1000
     if window.baseline_ms is None:
