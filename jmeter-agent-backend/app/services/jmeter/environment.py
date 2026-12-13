@@ -251,12 +251,17 @@ def _sync_pinned_dns_for_retargeted_plan(
                         for offset, node in enumerate(list(holder)):
                             tg_tree.insert(offset, node)
         elif top_level_non_custom:
-            # Promote the existing enabled top-level manager to custom resolver so it actually honors the pin.
+            # Promote the existing enabled top-level system manager to custom resolver so it honors the pin,
+            # and clear any inactive saved custom DNS servers so unrelated hosts still fall back to OS DNS.
             dns = top_level_non_custom[0]
             custom_prop = dns.find("boolProp[@name='DNSCacheManager.isCustomResolver']")
             if custom_prop is None:
                 custom_prop = ET.SubElement(dns, 'boolProp', {'name': 'DNSCacheManager.isCustomResolver'})
             custom_prop.text = 'true'
+            servers_coll = dns.find("collectionProp[@name='DNSCacheManager.servers']")
+            if servers_coll is not None:
+                servers_coll.clear()
+                servers_coll.set('name', 'DNSCacheManager.servers')
             hosts_coll = dns.find("collectionProp[@name='DNSCacheManager.hosts']")
             if hosts_coll is None:
                 hosts_coll = ET.SubElement(dns, 'collectionProp', {'name': 'DNSCacheManager.hosts'})
