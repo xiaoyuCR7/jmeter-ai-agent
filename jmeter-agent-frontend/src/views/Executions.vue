@@ -131,11 +131,11 @@ let logSeq = 0
 const cancellingIds = new Set<string>()
 
 // The server filters and pages: the list used to hold only the newest 50 runs, with no way to the rest.
-async function load() {
+async function load(quiet = false) {
   const seq = ++loadSeq
   const requested = `${projectId.value}|${status.value}|${page.value}`
   const current = () => !disposed && seq === loadSeq && requested === `${projectId.value}|${status.value}|${page.value}`
-  loading.value = true
+  if (!quiet) loading.value = true
   try {
     const res = await api.getExecutions(projectId.value || undefined, {
       ...(status.value ? { status: status.value } : {}), offset: (page.value - 1) * PAGE_SIZE, limit: PAGE_SIZE,
@@ -145,9 +145,9 @@ async function load() {
     total.value = res.data?.total ?? executions.value.length
     // The last page emptied (runs deleted, or the filter narrowed): show the page that is now last.
     const lastPage = Math.max(1, Math.ceil(total.value / PAGE_SIZE))
-    if (page.value > lastPage) { page.value = lastPage; await load() }
+    if (page.value > lastPage) { page.value = lastPage; await load(quiet) }
   } catch {
-    if (current()) executions.value = []
+    if (!quiet && current()) executions.value = []
   } finally {
     if (!disposed && seq === loadSeq) loading.value = false
   }
@@ -164,7 +164,7 @@ function schedulePoll() {
   clearTimeout(pollTimer)
   pollTimer = setTimeout(async () => {
     if (disposed) return
-    if (executions.value.some(e => e.status === 'running' || e.status === 'pending')) await load()
+    if (executions.value.some(e => e.status === 'running' || e.status === 'pending')) await load(true)
     schedulePoll()
   }, POLL_MS)
 }

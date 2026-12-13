@@ -206,6 +206,7 @@ async function testConnection() {
     ElMessage.success(t('mcpConnect.message.connectionSuccess', init.data?.result?.serverInfo || {}))
   } catch (error) {
     if (disposed) return
+    status.value = null
     serverState.value = 'offline'
     ElMessage.error(t('mcpConnect.message.connectionFailed', { message: error instanceof Error ? error.message : '' }))
   } finally {
