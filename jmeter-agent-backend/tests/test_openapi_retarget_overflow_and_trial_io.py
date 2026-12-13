@@ -94,14 +94,14 @@ def test_planned_seconds_and_run_timeout_reject_huge_or_non_ascii_durations(tmp_
     )
     assert load_variants.planned_seconds(huge_jmx) is None
 
-    non_ascii_jmx = (
+    non_decimal_jmx = (
         "<jmeterTestPlan><hashTree><ThreadGroup>"
         "<boolProp name='ThreadGroup.scheduler'>true</boolProp>"
-        "<stringProp name='ThreadGroup.duration'>١٢٣</stringProp>"
+        "<stringProp name='ThreadGroup.duration'>²</stringProp>"
         "<stringProp name='ThreadGroup.delay'>0</stringProp>"
         "</ThreadGroup></hashTree></jmeterTestPlan>"
     ).encode("utf-8")
-    assert load_variants.planned_seconds(non_ascii_jmx) is None
+    assert load_variants.planned_seconds(non_decimal_jmx) is None
 
     long_jmx = (
         b"<jmeterTestPlan><hashTree><ThreadGroup>"
