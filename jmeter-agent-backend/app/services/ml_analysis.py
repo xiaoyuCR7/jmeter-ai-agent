@@ -188,6 +188,24 @@ class MLAnomalyDetector:
                 continue
 
             if base_val == 0:
+                if curr_val == 0:
+                    compared += 1
+                    continue
+                if direction == "lt" and curr_val > 0:
+                    compared += 1
+                    if metric == "error_rate":
+                        severity = "high" if curr_val >= 5.0 else "medium"
+                    else:
+                        severity = "high" if curr_val >= 50.0 else "medium"
+                    anomalies.append(Anomaly(
+                        metric=metric,
+                        value=round(float(curr_val), 2),
+                        expected_range=(0, 0),
+                        severity=severity,
+                        description=f"{metric}: {curr_val}{unit} vs baseline 0{unit} (new non-zero value)",
+                    ))
+                elif direction == "gt" and curr_val > 0:
+                    compared += 1
                 continue
             change_pct = (curr_val - base_val) / base_val * 100
             if not math.isfinite(change_pct):

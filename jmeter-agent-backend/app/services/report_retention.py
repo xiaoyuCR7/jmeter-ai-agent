@@ -12,7 +12,8 @@ import os
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from types import SimpleNamespace
+from typing import Any, Optional
 
 from app.core.config import MAX_REPORTS_RETENTION_DAYS, safe_path, settings
 from app.services.storage import store
@@ -72,42 +73,77 @@ async def _protected() -> set:
     return {item['execution_id'] for item in baselines if item.get('is_active') and item.get('execution_id')}
 
 
+def _has_symlink_under_root(raw_path: str, root: str) -> bool:
+    if not raw_path:
+        return False
+    stripped = raw_path.rstrip('/\\')
+    if stripped and os.path.islink(stripped):
+        return True
+    raw = Path(stripped or raw_path)
+    for base in (Path(os.path.abspath(root)), Path(os.path.realpath(root))):
+        try:
+            rel = raw.relative_to(base)
+        except ValueError:
+            continue
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+    return False
+
+
 def _has_prunable_jtl(execution) -> bool:
+    raw_dir = execution.report_dir or ''
+    if _has_symlink_under_root(raw_dir, settings.REPORTS_DIR):
+        return False
     try:
-        run_dir = safe_path(execution.report_dir or '', [settings.REPORTS_DIR])
+        run_dir = safe_path(raw_dir, [settings.REPORTS_DIR])
     except ValueError:
         return False
-    if not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
+    if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
         return False
-    return (
-        os.path.isfile(os.path.join(run_dir, 'result.jtl'))
-        or os.path.isfile(os.path.join(run_dir, 'stream_metrics.jsonl'))
-    )
+    paths = [os.path.join(run_dir, fname) for fname in ('result.jtl', 'stream_metrics.jsonl')]
+    if any(os.path.islink(fpath) for fpath in paths):
+        return False
+    return any(os.path.isfile(fpath) for fpath in paths)
 
 
-def _prune_run(execution, include_jtl: bool) -> int:
+def _prune_run_detailed(execution, include_jtl: bool) -> tuple[int, bool]:
+    raw_dir = execution.report_dir or ''
+    if _has_symlink_under_root(raw_dir, settings.REPORTS_DIR):
+        return 0, False
     try:
-        run_dir = safe_path(execution.report_dir or '', [settings.REPORTS_DIR])
+        run_dir = safe_path(raw_dir, [settings.REPORTS_DIR])
     except ValueError:
-        return 0  # A legacy run outside the reports folder is left alone.
-    if not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
-        return 0
+        return 0, False  # A legacy run outside the reports folder is left alone.
+    if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
+        return 0, False
     freed = 0
+    any_jtl_removed = False
     html = os.path.join(run_dir, 'html')
-    if os.path.isdir(html):
+    if os.path.isdir(html) and not os.path.islink(html):
         size = _size(html)
         shutil.rmtree(html, ignore_errors=True)
         freed += size - _size(html)
     if include_jtl:
-        for fname in ('result.jtl', 'stream_metrics.jsonl'):
-            fpath = os.path.join(run_dir, fname)
-            if os.path.isfile(fpath):
-                size = _size(fpath)
-                try:
-                    os.remove(fpath)
-                    freed += size
-                except OSError as error:
-                    logger.warning('Could not remove %s: %s', fpath, error)
+        raw_paths = [os.path.join(run_dir, fname) for fname in ('result.jtl', 'stream_metrics.jsonl')]
+        if not any(os.path.islink(fpath) for fpath in raw_paths):
+            for fpath in raw_paths:
+                if os.path.isfile(fpath):
+                    size = _size(fpath)
+                    try:
+                        os.remove(fpath)
+                        freed += size
+                        any_jtl_removed = True
+                    except OSError as error:
+                        logger.warning('Could not remove %s: %s', fpath, error)
+    return freed, any_jtl_removed
+
+
+def _prune_run(execution, include_jtl: bool) -> int:
+    freed, _ = _prune_run_detailed(execution, include_jtl)
     return freed
 
 
@@ -174,7 +210,7 @@ def _prune_orphan_dirs(known_ids: set[str], cutoff: datetime, *, include_jtl: bo
             shutil.rmtree(run_dir, ignore_errors=True)
         else:
             html_dir = os.path.join(run_dir, 'html')
-            if os.path.isdir(html_dir):
+            if os.path.isdir(html_dir) and not os.path.islink(html_dir):
                 shutil.rmtree(html_dir, ignore_errors=True)
         delta = max(0, before - _size(run_dir))
         if delta > 0:
@@ -207,41 +243,133 @@ def scheduled_retention_days(days: Optional[int] = None) -> Optional[int]:
     return value
 
 
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+async def _load_all_db_executions(page_size: int = 200) -> tuple[list[dict], bool]:
+    """Load all persisted executions across pages so cold runs evicted from LRU are not treated as orphans."""
+    from app.services.db_store import db_store
+    rows: list[dict] = []
+    offset = 0
+    try:
+        while True:
+            page = await db_store.list_executions(offset=offset, limit=page_size)
+            batch = page.get('executions') if isinstance(page, dict) else None
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if isinstance(item, dict):
+                    rows.append({
+                        'id': item.get('id'),
+                        'status': item.get('status'),
+                        'start_time': item.get('start_time'),
+                        'end_time': item.get('end_time'),
+                        'report_dir': item.get('report_dir'),
+                    })
+            total = page.get('total') if isinstance(page, dict) else None
+            offset += len(batch)
+            if len(batch) < page_size or (isinstance(total, int) and offset >= total):
+                break
+        return rows, True
+    except Exception as error:
+        logger.warning('Could not enumerate DB executions for retention: %s', error)
+        return [], False
+
+
+async def _load_all_db_test_plans(page_size: int = 200) -> tuple[list[dict], bool]:
+    """Load all persisted test plans across pages so cold plan JMX paths under REPORTS_DIR stay protected."""
+    from app.services.db_store import db_store
+    rows: list[dict] = []
+    offset = 0
+    try:
+        while True:
+            page = await db_store.list_test_plans(offset=offset, limit=page_size)
+            batch = page.get('test_plans') if isinstance(page, dict) else None
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if isinstance(item, dict):
+                    rows.append({'jmx_path': item.get('jmx_path')})
+            total = page.get('total') if isinstance(page, dict) else None
+            offset += len(batch)
+            if len(batch) < page_size or (isinstance(total, int) and offset >= total):
+                break
+        return rows, True
+    except Exception as error:
+        logger.warning('Could not enumerate DB test plans for retention: %s', error)
+        return [], False
+
+
 async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = None) -> dict:
     """Remove the dashboard (and with ``include_jtl`` the raw results) of runs that ended over ``days`` ago."""
     if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > MAX_RETENTION_DAYS:
         raise ValueError(f'days must be an integer between 1 and {MAX_RETENTION_DAYS}')
     cutoff = _as_naive_utc(now or datetime.now(timezone.utc)) - timedelta(days=days)
     protected = await _protected()
+    executions_by_id: dict[str, Any] = dict(store.executions.items())
+    db_execs, db_execs_ok = await _load_all_db_executions()
+    for row in db_execs:
+        exec_id = row.get('id')
+        if not isinstance(exec_id, str) or not exec_id or exec_id in executions_by_id:
+            continue
+        executions_by_id[exec_id] = SimpleNamespace(
+            id=exec_id,
+            status=row.get('status'),
+            start_time=_parse_iso_dt(row.get('start_time')),
+            end_time=_parse_iso_dt(row.get('end_time')),
+            report_dir=row.get('report_dir'),
+        )
     pruned, freed = 0, 0
-    for execution in list(store.executions.values()):
+    for execution in list(executions_by_id.values()):
         status = getattr(execution.status, 'value', execution.status)
         ended = execution.end_time or execution.start_time
         if status not in TERMINAL or execution.id in protected or ended is None:
             continue
         if _as_naive_utc(ended) > cutoff:
             continue
+        protected = await _protected()
+        if execution.id in protected:
+            continue
         effective_include_jtl = include_jtl
+        marked_pruned = False
         if include_jtl:
             jtl_eligible = await asyncio.to_thread(_has_prunable_jtl, execution)
             if jtl_eligible:
                 from app.services.ai.memory.fact_ledger import fact_ledger
                 try:
-                    await fact_ledger.mark_pruned(execution.id, raise_on_error=True)
+                    marked_pruned = bool(await fact_ledger.mark_pruned(execution.id, raise_on_error=True))
                 except Exception as err:
                     logger.warning('Could not mark fact %s as pruned; keeping JTL: %s', execution.id, err)
                     effective_include_jtl = False
             else:
                 effective_include_jtl = False
-        released = await asyncio.to_thread(_prune_run, execution, effective_include_jtl)
+        released, any_jtl_removed = await asyncio.to_thread(_prune_run_detailed, execution, effective_include_jtl)
+        if marked_pruned and not any_jtl_removed:
+            from app.services.ai.memory.fact_ledger import fact_ledger
+            await fact_ledger.unmark_pruned(execution.id)
         if released:
             pruned, freed = pruned + 1, freed + released
     reports_root_resolved = Path(settings.REPORTS_DIR).resolve()
     plan_protected_dirs: set[str] = set()
+    plan_jmx_paths: list[str] = []
     for plan in list((getattr(store, 'test_plans', None) or {}).values()):
         jmx_path = getattr(plan, 'jmx_path', None)
-        if not jmx_path:
-            continue
+        if isinstance(jmx_path, str) and jmx_path:
+            plan_jmx_paths.append(jmx_path)
+    db_plans, db_plans_ok = await _load_all_db_test_plans()
+    for row in db_plans:
+        jmx_path = row.get('jmx_path')
+        if isinstance(jmx_path, str) and jmx_path:
+            plan_jmx_paths.append(jmx_path)
+    for jmx_path in plan_jmx_paths:
         try:
             resolved_plan_path = Path(jmx_path).resolve()
             if resolved_plan_path.is_relative_to(reports_root_resolved):
@@ -250,13 +378,17 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
                     plan_protected_dirs.add(rel_parts[0])
         except (OSError, ValueError):
             continue
-    orphan_pruned, orphan_freed = await asyncio.to_thread(
-        _prune_orphan_dirs,
-        set(store.executions.keys()) | protected | plan_protected_dirs,
-        cutoff,
-        include_jtl=include_jtl,
-        reports_root=str(reports_root_resolved),
-    )
+    orphan_pruned, orphan_freed = 0, 0
+    if db_execs_ok and db_plans_ok:
+        orphan_pruned, orphan_freed = await asyncio.to_thread(
+            _prune_orphan_dirs,
+            set(executions_by_id.keys()) | set(store.executions.keys()) | protected | plan_protected_dirs,
+            cutoff,
+            include_jtl=include_jtl,
+            reports_root=str(reports_root_resolved),
+        )
+    else:
+        logger.warning('Skipping orphan directory pruning because DB inventory could not be read completely')
     pruned += orphan_pruned
     freed += orphan_freed
     if pruned or orphan_freed:

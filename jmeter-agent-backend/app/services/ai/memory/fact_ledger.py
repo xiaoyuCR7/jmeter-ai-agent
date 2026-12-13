@@ -307,6 +307,44 @@ class FactLedger(MemoryDatabase):
                     raise
                 return False
 
+    async def unmark_pruned(self, execution_id: str) -> bool:
+        """Restore jtl_status to intact if retention failed to remove raw artifacts after mark_pruned."""
+        await self._ensure_table()
+        async with self._get_lock():
+            db = await self._get_db()
+            try:
+                cursor = await db.execute(
+                    'SELECT facts_json, jtl_status FROM fact_sheets WHERE execution_id = ?',
+                    (execution_id,),
+                )
+                row = await cursor.fetchone()
+                if not row or row[1] != 'pruned':
+                    return False
+                updated_json = row[0]
+                try:
+                    data = json.loads(row[0])
+                    if isinstance(data, dict):
+                        data['jtl_status'] = 'intact'
+                        updated_json = json.dumps(data, ensure_ascii=False, default=str)
+                except ValueError:
+                    pass
+                await db.execute(
+                    "UPDATE fact_sheets SET jtl_status = 'intact', facts_json = ? WHERE execution_id = ?",
+                    (updated_json, execution_id),
+                )
+                await db.commit()
+                return True
+            except (Exception, asyncio.CancelledError) as e:
+                if not isinstance(e, asyncio.CancelledError):
+                    logger.warning('Failed to restore fact %s jtl_status to intact: %s', execution_id, e)
+                try:
+                    await db.rollback()
+                except Exception:
+                    await self.close()
+                if isinstance(e, asyncio.CancelledError):
+                    raise
+                return False
+
     async def load(
         self,
         execution_id: str,
