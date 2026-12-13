@@ -106,7 +106,14 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function setEnvironments(envs: EnvironmentInfo[]) {
-    environments.value = envs
+    environments.value = Array.isArray(envs) ? envs : []
+    if (activeEnvironmentId.value) {
+      const found = environments.value.find(e => e.id === activeEnvironmentId.value)
+      activeEnvironment.value = found || null
+      if (!found) activeEnvironmentId.value = null
+    } else {
+      activeEnvironment.value = null
+    }
   }
 
   function setActiveEnvironment(envId: string | null) {

@@ -82,8 +82,9 @@ async function load() {
   try {
     const [res, plans] = await Promise.all([api.getBaselines(id), api.getProjectTestPlans(id).catch(() => ({ data: [] }))])
     if (disposed || seq !== loadSeq || id !== props.projectId) return
-    baselines.value = res.data || []
-    planNames.value = Object.fromEntries((plans.data || []).map((p: any) => [p.id, p.name]))
+    baselines.value = Array.isArray(res.data) ? res.data : []
+    const planList = Array.isArray(plans.data) ? plans.data : []
+    planNames.value = Object.fromEntries(planList.map((p: any) => [p.id, p.name]))
   } catch {
     if (!disposed && seq === loadSeq && id === props.projectId) baselines.value = []
   } finally {
@@ -95,6 +96,8 @@ let confirming = false
 watch(() => props.projectId, () => {
   projectGen += 1
   mutating = false
+  baselines.value = []
+  planNames.value = {}
   load()
 }, { immediate: true })
 

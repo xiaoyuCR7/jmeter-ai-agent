@@ -39,7 +39,7 @@
       </div>
       <p class="detail">{{ lesson.content }}</p>
       <p class="meta">
-        {{ lesson.labels.length ? lesson.labels.join('、') : L('整个项目', 'Whole project') }}
+        {{ Array.isArray(lesson.labels) && lesson.labels.length ? lesson.labels.join('、') : L('整个项目', 'Whole project') }}
         · {{ L(`被引用 ${lesson.cited_count} 次`, `Used ${lesson.cited_count} times`) }}
       </p>
       <div class="actions">
@@ -93,7 +93,10 @@ onUnmounted(() => {
 
 async function load() {
   const executionId = props.executionId
-  if (!executionId) return
+  if (!executionId) {
+    loading.value = false
+    return
+  }
   const seq = ++loadSeq
   loading.value = true
   try {
@@ -198,7 +201,14 @@ async function retire(lesson: any) {
   }
 }
 
-watch([() => props.executionId, () => props.refreshKey], load, { immediate: true })
+watch([() => props.executionId, () => props.refreshKey], ([newId], oldVals) => {
+  if (!oldVals || newId !== oldVals[0]) {
+    hypotheses.value = []
+    lessons.value = []
+    busy.value = ''
+  }
+  load()
+}, { immediate: true })
 </script>
 
 <style scoped lang="scss">

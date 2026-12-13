@@ -100,7 +100,7 @@ async function load() {
   try {
     const res = await api.getProjectTestPlans(id)
     if (disposed || seq !== loadSeq || id !== props.projectId) return
-    plans.value = res.data || []
+    plans.value = Array.isArray(res.data) ? res.data : []
   } catch {
     if (!disposed && seq === loadSeq && id === props.projectId) plans.value = []
   } finally {
@@ -109,10 +109,13 @@ async function load() {
 }
 let removing = false
 let confirming = false
+const downloadingIds = new Set<string>()
 watch(() => props.projectId, () => {
   projectGen += 1
+  plans.value = []
   running.value = null
   removing = false
+  downloadingIds.clear()
   trialPlan.value = null
   capacityPlan.value = null
   load()
@@ -140,17 +143,29 @@ async function run(planId: string) {
 }
 
 async function download(plan: any) {
+  const planId = plan?.id
+  if (!planId || downloadingIds.has(planId)) return
+  const id = props.projectId
+  const gen = projectGen
+  downloadingIds.add(planId)
   try {
-    const res = await api.downloadTestPlan(plan.id)
-    if (disposed) return
+    const res = await api.downloadTestPlan(planId)
+    if (disposed || gen !== projectGen || id !== props.projectId) return
     const url = URL.createObjectURL(new Blob([res.data]))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${plan.name || 'test_plan_' + plan.id}.jmx`
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${plan.name || 'test_plan_' + planId}.jmx`
+      a.click()
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
   } catch {
-    if (!disposed) ElMessage.error(L('下载失败', 'Download failed'))
+    if (!disposed && gen === projectGen && id === props.projectId) {
+      ElMessage.error(L('下载失败', 'Download failed'))
+    }
+  } finally {
+    if (gen === projectGen) downloadingIds.delete(planId)
   }
 }
 
