@@ -276,6 +276,16 @@ async def record_hypotheses(execution: TestExecutionInfo, fact):
     # gives way to the new one, or the ledger keeps two reports' claims about one run.
     earlier_own = {hyp.hypothesis_id: hyp for hyp in await hypothesis_ledger.list_for_project(
         fact.project_id, status=HypothesisStatus.UNTESTED, limit=200) if hyp.source_execution_id == execution.id}
+
+    def hypothesis_id_for(statement: str) -> str:
+        return hashlib.sha256(json.dumps([execution.id, statement], ensure_ascii=False).encode()).hexdigest()
+
+    # Grounding can hide a hypothesis the model wrote again. That is not the model withdrawing it.
+    from app.services.analysis_grounding import hypotheses_hidden_by_grounding
+    for item in hypotheses_hidden_by_grounding(execution.ai_analysis):
+        statement = str(item.get('statement') or '').strip()
+        if statement:
+            earlier_own.pop(hypothesis_id_for(statement), None)
     for item in (execution.ai_analysis.hypotheses if execution.ai_analysis else []):
         statement = str(item.get('statement') or '').strip()
         if not statement:
@@ -286,7 +296,7 @@ async def record_hypotheses(execution: TestExecutionInfo, fact):
             category = HypothesisCategory.BOTTLENECK
         # Without a checkable prediction it waits for a person to decide it on the report page.
         expected = prediction.normalize(item.get('prediction'), labels)
-        hypothesis_id = hashlib.sha256(json.dumps([execution.id, statement], ensure_ascii=False).encode()).hexdigest()
+        hypothesis_id = hypothesis_id_for(statement)
         earlier_own.pop(hypothesis_id, None)  # Said again in the same words: it stays.
         await hypothesis_ledger.add(Hypothesis(
             hypothesis_id=hypothesis_id,
@@ -476,21 +486,6 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             execution.report_status = 'completed'
         current = await store.get_execution_full(execution.id)
         same_execution = _same_execution(current)
-        if same_execution and produced is not False:
-            try:
-                from app.services.ai.memory import fact_ledger
-                fact = await fact_ledger.load(execution.id)
-                if (
-                    fact
-                    and fact.project_id == execution.project_id
-                    and fact.module == execution.test_plan_id
-                    and _same_execution(await store.get_execution_full(execution.id))
-                ):
-                    await record_hypotheses(execution, fact)
-            except Exception as error:
-                logger.warning("Hypothesis recording failed during reanalysis for %s: %s", execution.id, error)
-            current = await store.get_execution_full(execution.id)
-            same_execution = _same_execution(current)
         if same_execution:
             execution.storage_version = current.storage_version
             from app.services.execution_lifecycle import persist_execution
@@ -498,6 +493,19 @@ async def _reanalyze(execution: TestExecutionInfo, ai_model, lang=None):
             persisted = True
             if produced is not False and execution.ai_analysis is not None:
                 save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
+            # Deprecate omitted hypotheses only after the replacement report is stored.
+            if same_execution and produced is not False and _same_execution(await store.get_execution_full(execution.id)):
+                try:
+                    from app.services.ai.memory import fact_ledger
+                    fact = await fact_ledger.load(execution.id)
+                    if (
+                        fact
+                        and fact.project_id == execution.project_id
+                        and fact.module == execution.test_plan_id
+                    ):
+                        await record_hypotheses(execution, fact)
+                except Exception as error:
+                    logger.warning("Hypothesis recording failed during reanalysis for %s: %s", execution.id, error)
         elif current is not None:
             # Execution ID was reused by a replacement run after deletion; do not overwrite its report dir or DB row.
             persisted = True

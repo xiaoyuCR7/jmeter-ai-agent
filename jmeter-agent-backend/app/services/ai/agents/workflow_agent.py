@@ -124,7 +124,9 @@ _LATENCY_START = re.compile(
 _LATENCY_SENTENCE = re.compile(r'[。；;!?\n]|\.(?!\d)')
 # A run length, as opposed to a latency bound such as "2 seconds" or "between 1 and 2 seconds".
 _RUN_LENGTH = re.compile(
-    r'(?i)(?:持续|运行)\s*\d|(?:run|hold|last(?:ing)?)\s+for\s+\d+|'
+    r'(?i)持续\s*\d|'
+    r'运行\s*\d+\s*(?:秒|分钟|seconds?|minutes?|secs?|mins?)|'
+    r'(?:run|hold|last(?:ing)?)\s+for\s+\d+|'
     r'for\s+\d+\s*(?:minutes?|mins?|seconds?|secs?|分钟|秒)')
 # Joins a latency goal to whatever follows. "and" inside "1 and 2 seconds" is not a run length.
 _LATENCY_JOIN = re.compile(r'(?i)[，,]|并且|以及|(?<![A-Za-z])and(?![A-Za-z])')

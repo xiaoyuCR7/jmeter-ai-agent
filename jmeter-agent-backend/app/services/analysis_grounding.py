@@ -93,10 +93,18 @@ def _is_http_defaults(element: ET.Element) -> bool:
     return gui == 'HttpDefaultsGui' or element.get('testclass') == 'ConfigTestElement'
 
 
+def _absolute_url(path: str) -> bool:
+    """JMeter uses the path as the URL only when the path itself starts with http:// or https://."""
+    lowered = (path or '').lstrip().lower()
+    return lowered.startswith('http://') or lowered.startswith('https://')
+
+
 def _sampler_hosts(content) -> tuple[list[str], bool]:
     """Hosts each enabled sampler calls, and whether any of those hosts is unresolved.
 
     A defaults host counts only when a sampler leaves its domain empty and inherits it.
+    Defaults apply inside that element's following hashTree and to later siblings in the
+    same hashTree. A nested scope does not leak its defaults into a sibling scope.
     An explicit sampler domain replaces the defaults. ``${host}`` is unresolved.
     A disabled element and the hashTree that follows it are skipped, matching JMeter.
     """
@@ -108,7 +116,6 @@ def _sampler_hosts(content) -> tuple[list[str], bool]:
         return [], False
     found: list[str] = []
     unresolved = False
-    inherited = ''
 
     def note(chosen: str) -> None:
         nonlocal unresolved
@@ -121,32 +128,37 @@ def _sampler_hosts(content) -> tuple[list[str], bool]:
             unresolved = True
             found.append(chosen)
 
-    def scan(element: ET.Element) -> None:
-        nonlocal inherited
+    def scan(element: ET.Element, inherited: str) -> None:
+        domain = inherited
         children = list(element)
         index = 0
         while index < len(children):
             child = children[index]
+            followed = index + 1 < len(children) and _local_tag(children[index + 1].tag) == 'hashTree'
             if not _enabled(child):
-                if index + 1 < len(children) and _local_tag(children[index + 1].tag) == 'hashTree':
-                    index += 2
-                else:
-                    index += 1
+                index += 2 if followed else 1
                 continue
             tag = _local_tag(child.tag)
+            if tag == 'hashTree':
+                scan(child, domain)
+                index += 1
+                continue
             if _is_http_defaults(child):
-                domain = _prop_text(child, 'HTTPSampler.domain')
-                if domain:
-                    inherited = domain
+                stated = _prop_text(child, 'HTTPSampler.domain')
+                if stated:
+                    domain = stated
             elif tag in _HTTP_SAMPLERS:
                 path = _prop_text(child, 'HTTPSampler.path')
                 own = _prop_text(child, 'HTTPSampler.domain')
-                chosen = path if '://' in path else (own or inherited)
+                chosen = path if _absolute_url(path) else (own or domain)
                 note(chosen)
-            scan(child)
-            index += 1
+            if followed:
+                scan(children[index + 1], domain)
+                index += 2
+            else:
+                index += 1
 
-    scan(root)
+    scan(root, '')
     return found, unresolved
 
 
@@ -264,19 +276,23 @@ def _doubt_clauses(text: str) -> list[str]:
 def doubts_successful_request(text: str, outcomes: list[dict]) -> bool:
     """Drop only when the illegal/undefined/misconfigured wording is about a request that succeeded.
 
-    A clause that says a failed request is misconfigured keeps the whole item, even if another
-    clause names a request that succeeded.
+    A clause that names no request continues the request named just before it
+    (``GET /api/unknown，路径未定义``). A clause that names a failed request keeps the item.
     """
     if not text or not _PATH_DOUBT.search(text):
         return False
     about_success = False
     about_failure = False
+    subject: list[dict] = []
     for clause in _doubt_clauses(text):
+        named = [item for item in outcomes if _mentions(clause, item)]
+        if named:
+            subject = named
         if not _PATH_DOUBT.search(clause):
             continue
-        if any(not item.get('succeeded') and _mentions(clause, item) for item in outcomes):
+        if any(not item.get('succeeded') for item in subject):
             about_failure = True
-        elif any(item.get('succeeded') and _mentions(clause, item) for item in outcomes):
+        elif any(item.get('succeeded') for item in subject):
             about_success = True
     if about_failure:
         return False
@@ -412,16 +428,24 @@ def ground_report(analysis: ReportAnalysis, *, outcomes: list[dict], hosts, load
             kept.append(item)
         setattr(analysis, name, kept)
     hypotheses = []
+    hidden = []
     for item in analysis.hypotheses or []:
-        if doubts_successful_request(_item_text(item), outcomes):
-            continue
-        if public and ownership_advice(_item_text(item)):
+        if doubts_successful_request(_item_text(item), outcomes) or (public and ownership_advice(_item_text(item))):
+            hidden.append(item)
             continue
         hypotheses.append(item)
     analysis.hypotheses = hypotheses
+    # The model did restate these. Hiding them from the report is not a withdrawal.
+    object.__setattr__(analysis, '_hypotheses_hidden_by_grounding', hidden)
     if public and removed_advice and not analysis.recommendations:
         analysis.recommendations = [plan_load_advice(load, lang)]
     return analysis
+
+
+def hypotheses_hidden_by_grounding(analysis) -> list:
+    """Hypotheses the model wrote and grounding then hid. Not a withdrawal."""
+    hidden = getattr(analysis, '_hypotheses_hidden_by_grounding', None)
+    return list(hidden or [])
 
 
 def succeeded_request_note(outcomes: list[dict]) -> str:

@@ -149,6 +149,9 @@ def test_a_different_method_or_a_longer_path_is_still_discussed():
     unknown = 'GET /api/unknown 路径存在但未定义语义，若为非法路径却返回2xx'
     grounded = ground.ground_report(report(risk_areas=[unknown]), outcomes=outcomes(), hosts=['reqres.in'], load=LOAD)
     assert unknown not in grounded.risk_areas
+    continued = ['GET /api/unknown，路径未定义', 'GET /api/unknown is available but is misconfigured']
+    grounded = ground.ground_report(report(risk_areas=continued), outcomes=outcomes(), hosts=['reqres.in'], load=LOAD)
+    assert grounded.risk_areas == []
 
 
 def test_a_mixed_run_keeps_advice_about_the_owned_host():
@@ -265,6 +268,47 @@ def test_sampler_hosts_ignore_unused_defaults_and_unresolved_names():
     named = ground.target_hosts({'policy_source_hosts': ['reqres.in']}, unresolved)
     assert 'reqres.in' in named and any('${' in host for host in named)
     assert not ground.is_public_demo(named)
+
+
+def test_thread_group_defaults_do_not_leak_into_a_sibling_group():
+    plan = '''<jmeterTestPlan><hashTree>
+      <TestPlan testname="P" enabled="true"/>
+      <hashTree>
+        <ConfigTestElement guiclass="HttpDefaultsGui" testclass="ConfigTestElement" enabled="true" testname="Plan defaults">
+          <stringProp name="HTTPSampler.domain">api.shop.test</stringProp>
+        </ConfigTestElement>
+        <hashTree/>
+        <ThreadGroup enabled="true" testname="A"/>
+        <hashTree>
+          <ConfigTestElement guiclass="HttpDefaultsGui" testclass="ConfigTestElement" enabled="true" testname="A defaults">
+            <stringProp name="HTTPSampler.domain">reqres.in</stringProp>
+          </ConfigTestElement>
+          <hashTree/>
+          <HTTPSamplerProxy enabled="true" testname="In A">
+            <stringProp name="HTTPSampler.domain"></stringProp>
+            <stringProp name="HTTPSampler.path">/api/unknown</stringProp>
+          </HTTPSamplerProxy>
+          <hashTree/>
+        </hashTree>
+        <ThreadGroup enabled="true" testname="B"/>
+        <hashTree>
+          <HTTPSamplerProxy enabled="true" testname="In B">
+            <stringProp name="HTTPSampler.domain"></stringProp>
+            <stringProp name="HTTPSampler.path">/get?next=https://example.com</stringProp>
+          </HTTPSamplerProxy>
+          <hashTree/>
+        </hashTree>
+      </hashTree>
+    </hashTree></jmeterTestPlan>'''
+    assert ground.target_hosts({}, plan) == ['reqres.in', 'api.shop.test']
+    query = '''<jmeterTestPlan><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="Get">
+        <stringProp name="HTTPSampler.domain">httpbin.org</stringProp>
+        <stringProp name="HTTPSampler.path">/get?next=https://example.com</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+    </hashTree></jmeterTestPlan>'''
+    assert ground.target_hosts({}, query) == ['httpbin.org']
 
 
 def test_executed_jmx_hosts_win_over_hosts_recorded_before_the_environment_rewrite():
