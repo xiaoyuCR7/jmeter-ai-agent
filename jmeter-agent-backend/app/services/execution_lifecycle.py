@@ -1006,6 +1006,11 @@ class ExecutionLifecycle:
                 elif execution.report_status == 'running':
                     execution.report_status = previous_report_status
             await persist_execution(execution)
+            if execution.ai_analysis is not None and execution.report_dir:
+                analysis_md = Path(execution.report_dir) / 'ai_analysis.md'
+                if not analysis_md.is_file():
+                    from app.services.post_run import save_analysis_markdown
+                    save_analysis_markdown(execution.report_dir, execution.id, execution.ai_analysis)
             return execution
         except asyncio.CancelledError:
             if execution_id in self._guard_reasons:

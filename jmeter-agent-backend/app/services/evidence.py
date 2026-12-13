@@ -6,6 +6,7 @@ window. The analysis model receives the same numbers the report page shows.
 """
 import json
 import logging
+import math
 from typing import Any, Optional
 
 from pydantic import BaseModel
@@ -346,7 +347,7 @@ def comparison_values(evidence: Optional[ExecutionEvidence]) -> list[float]:
     for comparison in ((evidence.baseline or {}).get('baseline'), (evidence.baseline or {}).get('previous')):
         for row in [*((comparison or {}).get('deltas') or []), *((comparison or {}).get('transactions') or [])]:
             values += [row.get('baseline'), row.get('target')]
-    return [float(value) for value in values if isinstance(value, (int, float))]
+    return [float(value) for value in values if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)]
 
 
 def _format_streaming_metrics(sm: Optional[dict]) -> str:

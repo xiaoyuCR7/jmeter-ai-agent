@@ -133,7 +133,7 @@ def _sanitize_git_context(raw_ctx: Any) -> Optional[dict[str, Any]]:
                 "author": _sanitize_text(item.get("author"), limit=80),
                 "subject": _sanitize_text(item.get("commit_message") or item.get("subject") or item.get("title"), limit=140),
                 "committed_at": _iso(item.get("committed_at") or item.get("date")),
-                "files_changed": item.get("files_changed") if isinstance(item.get("files_changed"), int) else None,
+                "files_changed": item.get("files_changed") if isinstance(item.get("files_changed"), int) and not isinstance(item.get("files_changed"), bool) else None,
             }
         )
     return {

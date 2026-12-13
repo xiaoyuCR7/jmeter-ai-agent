@@ -65,6 +65,14 @@ class ExecutionCache(MutableMapping):
                 return self._hot[execution_id]
             return None
 
+    def peek_cached(self, execution_id: str):
+        """Return hot or headline execution from memory without triggering the sync DB loader."""
+        with self._cache_lock:
+            if execution_id in self._hot:
+                self._hot.move_to_end(execution_id)
+                return self._hot[execution_id]
+            return self._light.get(execution_id)
+
     @property
     def deletion_generation(self) -> int:
         with self._cache_lock:
@@ -252,6 +260,13 @@ class SharedStore:
     def get_execution(self, execution_id: str):
         """The whole run, read back from the database if it is not in memory."""
         return self.executions.get(execution_id)
+
+    def peek_execution(self, execution_id: str):
+        """Cache-only execution lookup without triggering synchronous DB hydration."""
+        cache = self.executions
+        if isinstance(cache, ExecutionCache):
+            return cache.peek_cached(execution_id)
+        return cache.get(execution_id)
 
     async def get_execution_full(self, execution_id: str):
         """Async full-execution lookup: avoids blocking event loop on cache miss and works on non-SQLite."""
