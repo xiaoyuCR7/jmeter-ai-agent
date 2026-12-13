@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from types import SimpleNamespace
 
 from app.models.schemas import FactSheet
@@ -66,10 +67,29 @@ def test_analysis_context_excludes_bools_and_non_finite_values():
     )
     vals = analysis_context.fact_values([fact])
     assert all(not isinstance(v, bool) for v in vals)
-    assert float("nan") not in vals
+    assert all(math.isfinite(v) for v in vals)
     assert 40.0 in vals
 
     text, req_nums = analysis_context.same_requests([fact], {"GET /orders"}, {"plan-other": "Other Plan"})
     assert text.count("\n") == 1  # 1 header + 1 data line
     assert req_nums == [40.0]
     assert max(len(text.splitlines()) - 1, 0) == 1
+
+
+def test_same_requests_row_count_ignores_embedded_newlines_in_plan_name():
+    fact = FactSheet(
+        execution_id="e2",
+        module="plan-multiline",
+        throughput=50.0,
+        avg_response_time=20.0,
+        error_rate=0.0,
+        per_label={"GET /orders": {"count": 5, "p95_response_time": 30.0, "avg_response_time": 20.0, "error_rate": 0.0}},
+    )
+    text, req_nums, row_count = analysis_context._same_requests_with_count(
+        [fact], {"GET /orders"}, {"plan-multiline": "Line1\nLine2"}
+    )
+    assert row_count == 1
+    assert req_nums == [30.0, 20.0, 0.0]
+    assert text
+    empty_text, empty_nums, empty_count = analysis_context._same_requests_with_count([], {"GET /orders"}, {})
+    assert (empty_text, empty_nums, empty_count) == ("", [], 0)

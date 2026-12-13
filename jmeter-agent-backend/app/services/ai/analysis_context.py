@@ -171,7 +171,11 @@ def format_other_loads(facts: list[FactSheet], load: dict) -> str:
     return '\n'.join(lines)
 
 
-def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) -> tuple[str, list[float]]:
+def _same_requests_with_count(
+    facts: list[FactSheet],
+    labels: set[str],
+    plan_names: dict,
+) -> tuple[str, list[float], int]:
     """The same requests measured in other plans of the project, newest first."""
     lines, numbers = [], []
     for label in sorted(labels):
@@ -185,9 +189,15 @@ def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) ->
                          f"平均={row.get('avg_response_time')}ms，错误率={row.get('error_rate')}%")
             numbers += [row.get(key) for key in ('p95_response_time', 'avg_response_time', 'error_rate', 'throughput')]
     if not lines:
-        return '', []
+        return '', [], 0
     return ('## 同一项目其它计划里的相同接口（环境或负载可能不同，只作参照）\n' + '\n'.join(lines),
-            _finite_floats(numbers))
+            _finite_floats(numbers), len(lines))
+
+
+def same_requests(facts: list[FactSheet], labels: set[str], plan_names: dict) -> tuple[str, list[float]]:
+    """The same requests measured in other plans of the project, newest first."""
+    text, numbers, _ = _same_requests_with_count(facts, labels, plan_names)
+    return text, numbers
 
 
 def relevant_hypotheses(hypotheses: list, plan_id: str, labels: set[str], execution_id: str = '') -> list:
@@ -261,8 +271,8 @@ async def _recall(execution, *, query: str = '') -> Recall:
         project_facts = [fact for fact in await fact_ledger.get_project_facts(project_id, limit=PROJECT_FACTS)
                          if fact.module != plan_id]
         names = {fact.module: getattr(store.get_test_plan(fact.module), 'name', fact.module) for fact in project_facts}
-        text, request_numbers = same_requests(project_facts, labels, names)
-        counts['other_plans'] = max(len(text.splitlines()) - 1, 0) if text else 0
+        text, request_numbers, other_plan_rows = _same_requests_with_count(project_facts, labels, names)
+        counts['other_plans'] = other_plan_rows
         parts.append(text)
         numbers += request_numbers
     except Exception as error:
