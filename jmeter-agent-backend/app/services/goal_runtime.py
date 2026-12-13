@@ -11,6 +11,7 @@ Hard architectural invariant:
 from __future__ import annotations
 
 import asyncio
+import math
 import anyio
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -153,6 +154,34 @@ def _failed_destinations_from_result(send_res: dict[str, Any]) -> list[str]:
     if attempted > 0 and not delivered:
         return ["callback"]
     return []
+
+
+def _require_int(value: Any, name: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}") from exc
+    if parsed < minimum or parsed > maximum:
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+    return parsed
+
+
+def _bounded_limit(value: Any, *, default: int = 50, maximum: int = 200) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"limit must be an integer between 1 and {maximum}")
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        raise ValueError(f"limit must be an integer between 1 and {maximum}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"limit must be an integer between 1 and {maximum}") from exc
+    return max(1, min(parsed, maximum))
 
 
 class GoalRuntime:
@@ -333,20 +362,11 @@ class GoalRuntime:
             validate_id(plan_id)
 
         min_interval = max(1, int(settings.GOAL_MIN_INTERVAL_SECONDS))
-        if isinstance(interval_seconds, bool) or int(interval_seconds) < min_interval or int(interval_seconds) > 31_536_000:
-            raise ValueError(f"interval_seconds must be between {min_interval} and 31536000")
-        interval_val = int(interval_seconds)
-
-        if max_runs is not None:
-            if isinstance(max_runs, bool) or int(max_runs) < 1 or int(max_runs) > 1_000_000:
-                raise ValueError("max_runs must be an integer between 1 and 1000000")
-            max_runs_val: Optional[int] = int(max_runs)
-        else:
-            max_runs_val = None
-
-        if isinstance(cooldown_seconds, bool) or int(cooldown_seconds) < 0 or int(cooldown_seconds) > 31_536_000:
-            raise ValueError("cooldown_seconds must be an integer between 0 and 31536000")
-        cooldown_val = int(cooldown_seconds)
+        interval_val = _require_int(interval_seconds, "interval_seconds", min_interval, 31_536_000)
+        max_runs_val: Optional[int] = (
+            _require_int(max_runs, "max_runs", 1, 1_000_000) if max_runs is not None else None
+        )
+        cooldown_val = _require_int(cooldown_seconds, "cooldown_seconds", 0, 31_536_000)
 
         cb_internal: Optional[str] = None
         cb_host: Optional[str] = None
@@ -407,7 +427,7 @@ class GoalRuntime:
             validate_id(project_id.strip())
         if status is not None and status.strip() and status.strip() not in VALID_GOAL_STATUSES:
             raise ValueError(f"status must be one of {VALID_GOAL_STATUSES}")
-        capped_limit = max(1, min(int(limit or 50), 200))
+        capped_limit = _bounded_limit(limit, default=50, maximum=200)
         factory = get_session_factory()
         async with factory() as session:
             stmt = select(WatchGoalModel).order_by(WatchGoalModel.created_at.desc()).limit(capped_limit)
@@ -427,7 +447,7 @@ class GoalRuntime:
 
     async def list_goal_runs(self, goal_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
         validate_id(goal_id)
-        capped_limit = max(1, min(int(limit or 50), 200))
+        capped_limit = _bounded_limit(limit, default=50, maximum=200)
         factory = get_session_factory()
         async with factory() as session:
             goal = await session.get(WatchGoalModel, goal_id)
