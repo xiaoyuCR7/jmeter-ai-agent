@@ -648,19 +648,32 @@ async def import_jmx(source_path: str, project_id: str = "default",
             destination.write(source_content)
     except (ValueError, FileExistsError) as error:
         return {"error": str(error)}
+    import asyncio
+    reg_task = asyncio.create_task(
+        execution_lifecycle.register_path(target_path, project_id=project_id, name=name)
+    )
     try:
-        plan = await execution_lifecycle.register_path(target_path, project_id=project_id, name=name)
+        plan = await asyncio.shield(reg_task)
     except BaseException:
-        try:
-            real_target = os.path.realpath(target_path)
-            registered = any(
-                getattr(existing, "jmx_path", None) and os.path.realpath(existing.jmx_path) == real_target
-                for existing in store.test_plans.values()
-            )
-            if not registered and os.path.isfile(target_path):
-                os.remove(target_path)
-        except OSError:
-            pass
+        # Wait for registration to settle before deciding whether to remove target_path
+        # so cancellation after DB commit never deletes a durably registered JMX.
+        while not reg_task.done():
+            try:
+                await asyncio.shield(reg_task)
+            except BaseException:
+                pass
+        reg_succeeded = not reg_task.cancelled() and reg_task.exception() is None
+        if not reg_succeeded:
+            try:
+                real_target = os.path.realpath(target_path)
+                registered = any(
+                    getattr(existing, "jmx_path", None) and os.path.realpath(existing.jmx_path) == real_target
+                    for existing in store.test_plans.values()
+                )
+                if not registered and os.path.isfile(target_path):
+                    os.remove(target_path)
+            except OSError:
+                pass
         raise
 
     return {
