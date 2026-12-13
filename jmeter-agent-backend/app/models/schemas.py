@@ -191,7 +191,31 @@ class ProjectInfo(BaseModel):
     storage_version: int = Field(1, exclude=True, repr=False)
 
 
-class CreateProjectRequest(BaseModel):
+class _ProjectEnvironmentFields(BaseModel):
+    @field_validator("environment", check_fields=False)
+    @classmethod
+    def _validate_environment(cls, value: Optional[ProjectEnvironment]):
+        if value is None:
+            return value
+        value.base_url = check_base_url(value.base_url) or ""
+        check_environment_values(value.variables, _VARIABLE_NAME, "变量")
+        check_environment_values(value.headers, _HEADER_NAME, "请求头")
+        return value
+
+    @field_validator("environments", check_fields=False)
+    @classmethod
+    def _validate_environments(cls, value: Optional[ProjectEnvironments]):
+        if value is None:
+            return value
+        for env in value.environments:
+            env.base_url = check_base_url(env.base_url) or ""
+            env.prometheus_url = check_base_url(env.prometheus_url, "Prometheus 地址") or None
+            check_environment_values(env.variables, _VARIABLE_NAME, "变量")
+            check_environment_values(env.headers, _HEADER_NAME, "请求头")
+        return value
+
+
+class CreateProjectRequest(_ProjectEnvironmentFields):
     """创建项目请求"""
     name: str = Field(..., description="项目名称")
     description: Optional[str] = Field(None, description="项目描述")
@@ -199,7 +223,7 @@ class CreateProjectRequest(BaseModel):
     environments: Optional[ProjectEnvironments] = Field(None, description="多环境配置(新版)")
 
 
-class UpdateProjectRequest(BaseModel):
+class UpdateProjectRequest(_ProjectEnvironmentFields):
     """更新项目请求"""
     name: Optional[str] = Field(None, description="项目名称")
     description: Optional[str] = Field(None, description="项目描述")
@@ -230,7 +254,8 @@ def check_base_url(value: Optional[str], what: str = "base_url") -> Optional[str
     if "${__" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"{what} 不能包含 JMeter 函数或控制字符")
     parts = urlsplit(cleaned)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password \
+    if parts.scheme not in ("http", "https") or not parts.hostname \
+            or parts.username is not None or parts.password is not None \
             or parts.query or parts.fragment:
         raise ValueError(f"{what} 必须是不带账号、查询参数的 http(s) 地址")
     try:
@@ -316,7 +341,7 @@ class TestConfig(BaseModel):
     step_users: Optional[int] = Field(10, description="每阶梯增加用户数")
     step_duration: Optional[int] = Field(60, description="每阶梯持续时间(秒)")
     # 稳定性测试专用
-    stability_hours: Optional[float] = Field(None, description="稳定性测试小时数；填写后覆盖持续时间")
+    stability_hours: Optional[float] = Field(None, allow_inf_nan=False, description="稳定性测试小时数；填写后覆盖持续时间")
 
 
 class GenerateTestPlanRequest(BaseModel):

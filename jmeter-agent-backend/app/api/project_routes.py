@@ -230,12 +230,17 @@ def _reparse_junction(path: str) -> bool:
 async def _forget_project(project_id: str, executions: list):
     """Reports and memory of a deleted project; the project is already gone, so a failure is only logged."""
     reports_root = os.path.realpath(settings.REPORTS_DIR)
+    norm_reports_root = os.path.normcase(reports_root)
     for execution in executions:
         if not execution.report_dir:
             continue
         report_dir = os.path.realpath(execution.report_dir)
+        norm_report_dir = os.path.normcase(report_dir)
         try:
-            inside = report_dir != reports_root and os.path.commonpath([report_dir, reports_root]) == reports_root
+            inside = (
+                norm_report_dir != norm_reports_root
+                and os.path.commonpath([norm_report_dir, norm_reports_root]) == norm_reports_root
+            )
         except ValueError:  # Another drive on Windows: certainly not ours.
             inside = False
         if inside:
