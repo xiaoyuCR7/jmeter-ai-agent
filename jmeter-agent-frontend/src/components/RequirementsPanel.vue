@@ -18,7 +18,7 @@
         <el-select v-model="model" :placeholder="L('选择模型', 'Model')" size="default" class="model-select">
           <el-option v-for="m in models" :key="m.id" :label="m.name || m.id" :value="m.id" />
         </el-select>
-        <el-button type="primary" :loading="extracting" :disabled="!docText.trim() || !model" @click="extract">
+        <el-button type="primary" :loading="extracting" :disabled="!docText.trim() || !model || !draftReady" @click="extract">
           {{ L('AI 提取需求', 'Extract with AI') }}
         </el-button>
       </div>
@@ -257,7 +257,7 @@ async function onFile(event: Event) {
 }
 
 async function extract() {
-  if (extracting.value || confirming) return
+  if (extracting.value || confirming || !draftReady.value) return
   const id = props.projectId
   const gen = projectGen
   if (dirty.value && draft.value.items.length) {
@@ -269,13 +269,14 @@ async function extract() {
       confirming = false
     }
   }
-  if (disposed || gen !== projectGen || id !== props.projectId || extracting.value) return
+  if (disposed || gen !== projectGen || id !== props.projectId || extracting.value || !draftReady.value) return
   const token = ++extractToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === extractToken
   extracting.value = true
   try {
     const res = await api.extractRequirements(id, docText.value, sourceName.value, model.value)
     if (!isCurrent()) return
+    loadSeq++
     draft.value = normalize({ ...res.data, updated_at: draft.value.updated_at })
     loadedProjectId.value = id
     const unverified = draft.value.items.filter(i => !i.source_verified).length
@@ -311,6 +312,7 @@ async function save() {
   }
   const id = props.projectId
   const gen = projectGen
+  loadSeq++
   const token = ++saveToken
   const isCurrent = () => !disposed && gen === projectGen && id === props.projectId && token === saveToken
   saving.value = true
@@ -349,6 +351,9 @@ async function remove() {
   try {
     await api.deleteRequirements(id)
     if (!isCurrent()) return
+    hasSaved.value = false
+    savedJson.value = JSON.stringify(empty())
+    draft.value = { ...draft.value, updated_at: null }
     await load()
   } catch (e: any) {
     if (!isCurrent()) return
