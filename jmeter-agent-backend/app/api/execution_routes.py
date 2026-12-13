@@ -581,6 +581,9 @@ async def ask_about_execution_stream(execution_id: str, request: RunQuestion, la
                     payload = {'step': 'error', 'message': error.detail}
                 except LookupError as error:
                     payload = {'step': 'error', 'message': str(error)}
+                except Exception as error:
+                    logger.exception("Failed to save follow-up answer for execution %s", execution_id)
+                    payload = {'step': 'error', 'message': str(error) or type(error).__name__}
             yield f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
