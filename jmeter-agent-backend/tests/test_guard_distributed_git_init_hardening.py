@@ -104,18 +104,26 @@ def test_init_env_write_secret_file_closes_fd_if_fchmod_fails(tmp_path, monkeypa
     assert list(tmp_path.iterdir()) == []
 
 
+
 @pytest.mark.asyncio
-async def test_guard_stop_falls_back_to_cancel_when_executor_not_owning(monkeypatch):
+async def test_guard_stop_signals_task_cancel_without_awaiting_run_task():
+    import asyncio
     from app.services.execution_lifecycle import ExecutionLifecycle
 
     lifecycle = ExecutionLifecycle()
-    cancelled = []
+    started = asyncio.Event()
 
-    async def fake_cancel(execution_id):
-        cancelled.append(execution_id)
-        return True
+    async def pending_run():
+        started.set()
+        await asyncio.sleep(60)
 
-    monkeypatch.setattr(lifecycle, "cancel", fake_cancel)
-    await lifecycle._guard_stop("exec-early", "memory limit")
-    assert cancelled == ["exec-early"]
-    assert lifecycle._guard_reasons["exec-early"] == "memory limit"
+    task = asyncio.create_task(pending_run())
+    await started.wait()
+    lifecycle._tasks["exec-early"] = task
+    try:
+        await lifecycle._guard_stop("exec-early", "memory limit")
+        assert task.cancelling() > 0 or task.cancelled()
+        assert lifecycle._guard_reasons["exec-early"] == "memory limit"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
