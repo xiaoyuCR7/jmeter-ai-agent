@@ -9,7 +9,7 @@ from typing import Optional
 
 from app.core.config import settings
 from app.services.ai.agent.tool_registry import Tool
-from app.models.schemas import SECRET_MASK
+from app.models.schemas import SECRET_MASK, _HEADER_NAME, _VARIABLE_NAME, check_base_url, check_environment_values
 from app.services.storage import store
 
 
@@ -88,6 +88,15 @@ async def create_project(name: str, description: str = "", base_url: str = "", h
         headers: Global headers for all requests.
         variables: Project-level variables.
     """
+    str_headers = _as_strings(headers)
+    str_variables = _as_strings(variables)
+    try:
+        base_url = check_base_url(base_url) or ""
+        check_environment_values(str_variables, _VARIABLE_NAME, "变量")
+        check_environment_values(str_headers, _HEADER_NAME, "请求头")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
     project_id = str(uuid.uuid4())[:8]
     now = datetime.now()
 
@@ -95,8 +104,8 @@ async def create_project(name: str, description: str = "", base_url: str = "", h
 
     env = ProjectEnvironment(
         base_url=base_url,
-        headers=_as_strings(headers),
-        variables=_as_strings(variables),
+        headers=str_headers,
+        variables=str_variables,
     )
 
     from app.services.execution_lifecycle import default_environments
@@ -183,6 +192,16 @@ async def update_project_env(
     """
     if project_id not in store.projects:
         return {"error": f"Project not found: {project_id}"}
+
+    try:
+        if base_url is not None:
+            base_url = check_base_url(base_url) or ""
+        if headers is not None:
+            check_environment_values(_as_strings(headers), _HEADER_NAME, "请求头")
+        if variables is not None:
+            check_environment_values(_as_strings(variables), _VARIABLE_NAME, "变量")
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     proj = store.projects[project_id].model_copy(deep=True)
     if hasattr(proj, 'environment') and proj.environment:

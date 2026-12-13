@@ -182,7 +182,8 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
                 continue
             plan_name = f"{request.test_config.test_type.value}_test_{candidate}"
             try:
-                jmx_path = generator.save_jmx(
+                jmx_path = await asyncio.to_thread(
+                    generator.save_jmx,
                     jmx_content, name=plan_name, project_id=project_id, plan_id=candidate, exclusive=True,
                 )
             except FileExistsError:
@@ -330,12 +331,16 @@ async def _update_jmx_tree_locked(plan, request):
     temp_path = f'{plan.jmx_path}.{uuid.uuid4().hex}.tmp'
     published = False
     try:
-        jmx_content = build_jmx(request.tree.model_dump() if hasattr(request.tree, "model_dump") else request.tree)
-        written = jmx_content.encode('utf-8')
-        with open(temp_path, "wb") as handle:
-            handle.write(written)
+        tree_payload = request.tree.model_dump() if hasattr(request.tree, "model_dump") else request.tree
 
-        executed = jmx_lint.executed_load(written)
+        def _stage_tree() -> dict:
+            jmx_content = build_jmx(tree_payload)
+            written = jmx_content.encode('utf-8')
+            with open(temp_path, "wb") as handle:
+                handle.write(written)
+            return jmx_lint.executed_load(written)
+
+        executed = await asyncio.to_thread(_stage_tree)
         unresolved = set(executed.pop('_unresolved', ()) or ())
         executed.pop('open_loop', None)
         # An unreadable count stays out of the stored plan. Writing null would make a later
@@ -356,7 +361,7 @@ async def _update_jmx_tree_locked(plan, request):
         if fields:
             await _persist_test_plan(plan.model_copy(update=fields))
         try:
-            os.replace(temp_path, plan.jmx_path)
+            await asyncio.to_thread(os.replace, temp_path, plan.jmx_path)
             published = True
         except Exception:
             if fields:

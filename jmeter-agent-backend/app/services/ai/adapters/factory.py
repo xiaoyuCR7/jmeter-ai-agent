@@ -78,14 +78,20 @@ class AIAdapterFactory:
         if model in cls._adapters:
             return cls._adapters[model]
 
-        configs = get_all_model_configs()
-        config_map = {c["id"]: c for c in configs}
+        configs = [c for c in get_all_model_configs() if isinstance(c, dict)]
+        config_map = {
+            c["id"]: c for c in configs
+            if isinstance(c.get("id"), str) and c["id"].strip()
+        }
 
         cfg = config_map.get(model)
         if not cfg and not model_type:
             # Model IDs come from the UI (e.g. "deepseek-flash"), so a fixed default name rarely
             # exists; without this, post-run analysis failed for anyone who had not set one.
-            cfg = next((c for c in configs if c.get("enabled", True)), None)
+            cfg = next(
+                (c for c in configs if c.get("enabled", True) and isinstance(c.get("id"), str) and c["id"].strip()),
+                None,
+            )
             if cfg is None:
                 raise ValueError("No AI model configured; add one in Settings -> AI models")
             model = cfg["id"]
@@ -100,7 +106,9 @@ class AIAdapterFactory:
         adapter_type = cfg.get("adapter_type", OPENAI_COMPATIBLE)
         from app.core.config import resolve_api_key
         api_key = resolve_api_key(cfg.get("api_key"))
-        model_name = cfg["model"]
+        model_name = cfg.get("model")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError(f"AI model name not configured: {model}")
         api_base = cfg.get("api_base")
 
         if not api_key:
@@ -152,14 +160,18 @@ class AIAdapterFactory:
     def get_available_models() -> list:
         configs = get_all_model_configs()
         return [
-            {"id": c["id"], "name": c["name"], "model": c["model"]}
-            for c in configs if c.get("enabled", True)
+            {"id": c["id"], "name": c.get("name") or c["id"], "model": c["model"]}
+            for c in configs
+            if isinstance(c, dict)
+            and c.get("enabled", True)
+            and isinstance(c.get("id"), str) and c["id"].strip()
+            and isinstance(c.get("model"), str) and c["model"].strip()
         ]
 
     @staticmethod
     def get_model_config(model_id: str) -> Optional[dict]:
         configs = get_all_model_configs()
         for cfg in configs:
-            if cfg["id"] == model_id:
+            if isinstance(cfg, dict) and cfg.get("id") == model_id:
                 return cfg
         return None

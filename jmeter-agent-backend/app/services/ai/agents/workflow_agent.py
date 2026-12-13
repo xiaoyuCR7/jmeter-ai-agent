@@ -612,7 +612,7 @@ give; fill it in from its parameters. "auth" is the documented authentication.
         try:
             await db_store.delete_project(draft.project_id)
             store.projects.pop(draft.project_id, None)
-            shutil.rmtree(os.path.join(settings.TEST_PLANS_DIR, draft.project_id), ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, os.path.join(settings.TEST_PLANS_DIR, draft.project_id), ignore_errors=True)
         except Exception as error:
             logger.warning('Empty project %s was not removed: %s', draft.project_id, error)
 
