@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.services.goal_runtime import goal_runtime
 
@@ -22,6 +22,13 @@ class CreateWatchGoalRequest(BaseModel):
     cooldown_seconds: int = Field(default=1800, ge=0)
     deterministic_only: bool = Field(default=True)
     callback_url: Optional[str] = Field(default=None, max_length=2048)
+
+    @field_validator("interval_seconds", "max_runs", "cooldown_seconds", mode="before")
+    @classmethod
+    def _reject_bool_int(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("must be an integer, not a boolean")
+        return v
 
 
 @router.get("/goals")

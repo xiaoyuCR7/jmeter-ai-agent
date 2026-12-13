@@ -203,9 +203,19 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
             endpoints_count=len(request.endpoints) if request.endpoints else 0
         )
 
+        persist_task = asyncio.create_task(_persist_test_plan(info))
         try:
-            await _persist_test_plan(info)
-        except Exception:
+            await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            def _cleanup_if_failed(done_task: asyncio.Task) -> None:
+                if not done_task.cancelled() and done_task.exception() is not None:
+                    _release_unregistered_jmx(jmx_path)
+            if persist_task.done():
+                _cleanup_if_failed(persist_task)
+            else:
+                persist_task.add_done_callback(_cleanup_if_failed)
+            raise
+        except BaseException:
             _release_unregistered_jmx(jmx_path)
             raise
         return info
@@ -376,8 +386,12 @@ async def parse_test_plan(plan_id: str):
         raise HTTPException(status_code=404, detail="JMX file not found")
 
     def _read_and_parse_jmx(path: str):
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            content = raw.decode('utf-16')
+        else:
+            content = raw.decode('utf-8-sig')
         return parse_jmx(content, allow_file_path=False)
 
     try:

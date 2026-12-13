@@ -39,6 +39,13 @@ def load_paths_config() -> Dict[str, str]:
             config = json.load(f)
         if not isinstance(config, dict):
             raise ValueError('expected a JSON object')
+        cleaned: Dict[str, str] = {}
+        for k, v in config.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip() and "\x00" not in v:
+                cleaned[k] = v
+            else:
+                logger.warning("Ignoring invalid entry %r in %s", k, PATHS_CONFIG_FILE)
+        config = cleaned
     except Exception as error:
         # Not silent: the app would quietly fall back to default folders and the user's choice is lost.
         logger.warning("Ignoring unreadable %s: %s", PATHS_CONFIG_FILE, error)
