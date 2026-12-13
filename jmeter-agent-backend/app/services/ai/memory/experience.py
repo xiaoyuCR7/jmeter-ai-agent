@@ -413,7 +413,10 @@ def _score_lesson(
             cited = max(0, int(raw_cited))
         except (TypeError, ValueError, OverflowError):
             cited = 0
-    cite_boost = math.log1p(cited) * 0.35
+    try:
+        cite_boost = math.log1p(cited) * 0.35
+    except OverflowError:
+        cite_boost = math.log1p(10**9) * 0.35
     decay = 0.5 ** (_age_days(doc, now=now) / HALF_LIFE_DAYS)
     review_factor = 0.35 if needs_review(doc, now=now) else 1.0
     return (base + fts_score * 2.5 + cite_boost) * (0.4 + 0.6 * decay) * review_factor

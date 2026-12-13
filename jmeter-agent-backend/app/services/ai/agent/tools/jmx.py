@@ -19,6 +19,7 @@ from app.models.schemas import (
 # A closed loop with no pause measures how fast the threads spin, not how users behave.
 # Load-limit tests want exactly that spin; the rest default to a user's pace.
 DEFAULT_THINK_TIME_MS = {'baseline': 1000, 'ramp_up': 1000, 'stability': 1000, 'custom': 1000}
+_MAX_IMPORT_JMX_BYTES = 10 * 1024 * 1024
 
 
 async def create_jmx(
@@ -362,14 +363,17 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
         return {"error": str(e), "error_category": "input_error"}
     if not trial_run._SIMPLE_PATH.fullmatch(json_path or ''):
         return {"error": "json_path must be a plain path such as $.data.token", "error_category": "input_error"}
+    def _read_bytes(path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
     try:
-        with open(jmx_path, "rb") as f:
-            before = f.read()
+        before = await asyncio.to_thread(_read_bytes, jmx_path)
     except OSError as e:
         return {"error": f"JMX file not found: {e}", "error_category": "input_error"}
     import xml.etree.ElementTree as ET
     try:
-        samplers = trial_run.outline(before)['samplers']
+        samplers = (await asyncio.to_thread(trial_run.outline, before))['samplers']
     except ValueError as e:
         return {"error": str(e), "error_category": "input_error"}
     except ET.ParseError as e:
@@ -399,27 +403,33 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
         }
     replaced = next((item for item in existing['extractors'] if item['variable'] == variable), None)
     try:
-        content = trial_run.with_json_extractor(before, sampler, variable, json_path, replace=replaced is not None)
+        content = await asyncio.to_thread(
+            trial_run.with_json_extractor, before, sampler, variable, json_path, replace=replaced is not None
+        )
     except ValueError as e:
         return {"error": str(e), "error_category": "input_error"}
     failures, _issues = await asyncio.to_thread(jmx_lint.check, content.decode("utf-8"))
     if failures:
         return {"error": "The plan was not changed: " + jmx_lint.describe(failures), "issues": failures}
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=os.path.dirname(os.path.abspath(jmx_path)),
-            prefix=".jmx_",
-            suffix=".tmp",
-            delete=False,
-        ) as f:
-            temp_path = f.name
-            f.write(content)
-        os.replace(temp_path, jmx_path)
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+
+    def _atomic_write_bytes() -> None:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=os.path.dirname(os.path.abspath(jmx_path)),
+                prefix=".jmx_",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = f.name
+                f.write(content)
+            os.replace(temp_path, jmx_path)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    await asyncio.to_thread(_atomic_write_bytes)
     return {"jmx_path": jmx_path, "updated": True, "sampler": sampler, "variable": variable, "json_path": json_path,
             "replaced": {"kind": replaced["kind"], "expression": replaced["expression"]} if replaced else None}
 
@@ -445,13 +455,16 @@ async def validate_jmx(jmx_path: str) -> dict:
     except ValueError as e:
         return {"valid": False, "error": str(e)}
 
-    if not os.path.exists(jmx_path):
+    if not await asyncio.to_thread(os.path.exists, jmx_path):
         return {"valid": False, "error": f"File not found: {jmx_path}"}
 
-    try:
+    def _read_and_lint() -> tuple[str, list]:
         with open(jmx_path, "r", encoding="utf-8") as stream:
-            content = stream.read()
-        issues = jmx_lint.lint(content)
+            text = stream.read()
+        return text, jmx_lint.lint(text)
+
+    try:
+        content, issues = await asyncio.to_thread(_read_and_lint)
         failures = jmx_lint.errors(issues)
         # A plan with its problems found already needs no JMeter start to confirm them.
         loaded = await asyncio.to_thread(jmx_lint.load_check, content) if not failures else None
@@ -489,11 +502,11 @@ async def update_jmx(
     except ValueError as e:
         return {"error": str(e)}
 
-    if not os.path.exists(jmx_path):
+    if not await asyncio.to_thread(os.path.exists, jmx_path):
         return {"error": f"JMX file not found: {jmx_path}"}
 
     try:
-        tree = parse_jmx(jmx_path)
+        tree = await asyncio.to_thread(parse_jmx, jmx_path)
 
         def _walk(node):
             """Yield all nodes in the JMX tree at any depth."""
@@ -572,27 +585,31 @@ async def update_jmx(
             else:
                 skipped.append("think_time_ms")
 
-        new_xml = build_jmx(tree)
+        new_xml = await asyncio.to_thread(build_jmx, tree)
         # The changed plan passes the same checks as a new one, or the file stays as it was.
         failures, _issues = await asyncio.to_thread(jmx_lint.check, new_xml)
         if failures:
             return {"error": "The plan was not changed: " + jmx_lint.describe(failures), "issues": failures}
-        temp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=os.path.dirname(os.path.abspath(jmx_path)),
-                prefix=".jmx_",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                temp_path = f.name
-                f.write(new_xml)
-            os.replace(temp_path, jmx_path)  # A failed write leaves the old plan whole.
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
+
+        def _atomic_write_text() -> None:
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=os.path.dirname(os.path.abspath(jmx_path)),
+                    prefix=".jmx_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    temp_path = f.name
+                    f.write(new_xml)
+                os.replace(temp_path, jmx_path)  # A failed write leaves the old plan whole.
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.remove(temp_path)
+
+        await asyncio.to_thread(_atomic_write_text)
         await _record_load(jmx_path, applied)
 
         result = {
@@ -649,30 +666,40 @@ async def import_jmx(source_path: str, project_id: str = "default",
     except ValueError as error:
         return {"error": str(error)}
 
-    if not os.path.exists(source_path):
+    if not await asyncio.to_thread(os.path.exists, source_path):
         return {"error": f"Source file not found: {source_path}"}
 
     if not source_path.endswith(".jmx"):
         return {"error": "File must be a .jmx file"}
 
     try:
+        source_size = await asyncio.to_thread(os.path.getsize, source_path)
+    except OSError as error:
+        return {"error": str(error)}
+    if source_size > _MAX_IMPORT_JMX_BYTES:
+        return {"error": f"JMX file too large (max {_MAX_IMPORT_JMX_BYTES // (1024 * 1024)} MB)"}
+
+    try:
         # Validate the source before creating a destination; existing files are
         # never overwritten or deleted on validation failure.
-        parse_jmx(source_path)
+        await asyncio.to_thread(parse_jmx, source_path)
     except Exception as error:
         return {"error": f"Invalid JMX import: {error}"}
     from app.services.storage import store
     if project_id != "default" and store.get_project(project_id) is None:
         return {"error": f"Project not found: {project_id}"}
     from pathlib import Path
-    try:
+
+    def _copy_jmx_exclusive() -> None:
         source_content = Path(source_path).read_bytes()
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
         with open(target_path, "xb") as destination:
             destination.write(source_content)
-    except (ValueError, FileExistsError) as error:
+
+    try:
+        await asyncio.to_thread(_copy_jmx_exclusive)
+    except (ValueError, OSError) as error:
         return {"error": str(error)}
-    import asyncio
     reg_task = asyncio.create_task(
         execution_lifecycle.register_path(target_path, project_id=project_id, name=name)
     )

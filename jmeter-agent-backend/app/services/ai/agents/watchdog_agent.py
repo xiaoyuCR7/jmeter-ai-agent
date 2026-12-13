@@ -264,7 +264,12 @@ class WatchdogAgent:
         persist_hypotheses: bool = True,
     ) -> WatchdogReport:
         validate_id(execution_id)
-        execution = store.get_execution(execution_id)
+        try:
+            execution = await store.get_execution_full(execution_id)
+        except Exception:
+            execution = None
+        if execution is None:
+            execution = store.get_execution(execution_id)
         if execution is None:
             raise LookupError(f'Execution not found: {execution_id}')
         if not execution.summary or not execution.summary.total_requests:

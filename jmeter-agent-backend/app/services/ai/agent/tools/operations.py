@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import datetime, timezone
 from typing import Optional
@@ -144,10 +145,10 @@ async def list_capacity_searches(
     offset: int = 0,
 ) -> dict:
     """List capacity search experiments, optionally filtered by plan, project, or status."""
-    searches = []
-    if plan_id and plan_id.strip():
-        searches = experiments.list_searches(plan_id.strip())
-    else:
+    def _load_searches() -> list:
+        if plan_id and plan_id.strip():
+            return experiments.list_searches(plan_id.strip())
+        loaded = []
         search_dir = experiments._searches_dir()
         if os.path.isdir(search_dir):
             for fname in os.listdir(search_dir):
@@ -159,11 +160,14 @@ async def list_capacity_searches(
                 except (ValueError, OSError):
                     continue
                 if s is not None:
-                    searches.append(s)
-        searches.sort(
+                    loaded.append(s)
+        loaded.sort(
             key=lambda s: s.created_at.isoformat() if hasattr(getattr(s, "created_at", None), "isoformat") else str(getattr(s, "created_at", "") or ""),
             reverse=True,
         )
+        return loaded
+
+    searches = await asyncio.to_thread(_load_searches)
 
     if project_id and project_id.strip():
         pid = project_id.strip()
@@ -202,7 +206,7 @@ async def list_capacity_searches(
 async def cancel_capacity_search(search_id: str) -> dict:
     """Cancel a running capacity search experiment."""
     sid = search_id.strip()
-    existing = experiments.load_search(sid)
+    existing = await asyncio.to_thread(experiments.load_search, sid)
     if existing is None:
         return {"error": f"Capacity search not found: {sid}", "code": "not_found"}
     cancelled = await experiments.cancel_search(sid)

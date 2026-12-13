@@ -438,9 +438,17 @@ async def diagnose(plan, adapter, lang: str = 'zh-CN') -> dict:
                                     AIChatMessage(role='user', content=_diagnosis_input(trial))],
                                    temperature=0, max_tokens=2000, json_mode=True)
     data = _json_object(reply if isinstance(reply, str) else str(reply))
-    fixes = [check_fix(fix, trial) for fix in data.get('fixes') or [] if isinstance(fix, dict)]
+    raw_fixes = data.get('fixes')
+    fixes = [check_fix(fix, trial) for fix in (raw_fixes if isinstance(raw_fixes, list) else []) if isinstance(fix, dict)]
+    raw_advice = data.get('advice')
+    if isinstance(raw_advice, list):
+        advice = [str(item) for item in raw_advice]
+    elif isinstance(raw_advice, str) and raw_advice.strip():
+        advice = [raw_advice.strip()]
+    else:
+        advice = []
     trial['fixes'] = fixes
-    return {'summary': str(data.get('summary') or ''), 'advice': [str(item) for item in data.get('advice') or []],
+    return {'summary': str(data.get('summary') or ''), 'advice': advice,
             'fixes': [{'id': index, **fix} for index, fix in enumerate(fixes)]}
 
 
