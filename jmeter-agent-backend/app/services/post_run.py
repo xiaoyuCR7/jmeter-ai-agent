@@ -575,10 +575,14 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
             )
             persisted_ok = True
             if analysis_written:
-                current = await store.get_execution_full(execution.id)
-                if current is None:
-                    persisted_ok = False
-                else:
+                try:
+                    current = await store.get_execution_full(execution.id)
+                except Exception as error:
+                    current = store.get_execution(execution.id)
+                    if current is None and execution.id in store.executions:
+                        persisted_ok = False
+                    logger.warning("Post-run analysis lookup skipped for %s: %s", execution.id, error)
+                if current is not None:
                     if hasattr(execution, 'storage_version') and hasattr(current, 'storage_version'):
                         execution.storage_version = current.storage_version
                     from app.services.execution_lifecycle import persist_execution
@@ -587,6 +591,8 @@ async def finish_run(execution: TestExecutionInfo, ai_model=None):
                     except Exception as error:
                         persisted_ok = False
                         logger.warning("Post-run analysis persist skipped for %s: %s", execution.id, error)
+                elif execution.id in store.executions:
+                    persisted_ok = False
             analysis_written = analysis_written and persisted_ok
     try:
         await record_facts(execution)
