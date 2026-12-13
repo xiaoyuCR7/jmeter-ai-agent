@@ -73,22 +73,49 @@ async def _protected() -> set:
     return {item['execution_id'] for item in baselines if item.get('is_active') and item.get('execution_id')}
 
 
+def _has_symlink_under_root(raw_path: str, root: str) -> bool:
+    if not raw_path:
+        return False
+    stripped = raw_path.rstrip('/\\')
+    if stripped and os.path.islink(stripped):
+        return True
+    raw = Path(stripped or raw_path)
+    for base in (Path(os.path.abspath(root)), Path(os.path.realpath(root))):
+        try:
+            rel = raw.relative_to(base)
+        except ValueError:
+            continue
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+    return False
+
+
 def _has_prunable_jtl(execution) -> bool:
+    raw_dir = execution.report_dir or ''
+    if _has_symlink_under_root(raw_dir, settings.REPORTS_DIR):
+        return False
     try:
-        run_dir = safe_path(execution.report_dir or '', [settings.REPORTS_DIR])
+        run_dir = safe_path(raw_dir, [settings.REPORTS_DIR])
     except ValueError:
         return False
-    if not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
+    if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
         return False
-    return (
-        os.path.isfile(os.path.join(run_dir, 'result.jtl'))
-        or os.path.isfile(os.path.join(run_dir, 'stream_metrics.jsonl'))
+    return any(
+        os.path.isfile(os.path.join(run_dir, fname)) and not os.path.islink(os.path.join(run_dir, fname))
+        for fname in ('result.jtl', 'stream_metrics.jsonl')
     )
 
 
 def _prune_run(execution, include_jtl: bool) -> int:
+    raw_dir = execution.report_dir or ''
+    if _has_symlink_under_root(raw_dir, settings.REPORTS_DIR):
+        return 0
     try:
-        run_dir = safe_path(execution.report_dir or '', [settings.REPORTS_DIR])
+        run_dir = safe_path(raw_dir, [settings.REPORTS_DIR])
     except ValueError:
         return 0  # A legacy run outside the reports folder is left alone.
     if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
@@ -230,7 +257,15 @@ async def _load_all_db_executions(page_size: int = 200) -> tuple[list[dict], boo
             batch = page.get('executions') if isinstance(page, dict) else None
             if not isinstance(batch, list) or not batch:
                 break
-            rows.extend(item for item in batch if isinstance(item, dict))
+            for item in batch:
+                if isinstance(item, dict):
+                    rows.append({
+                        'id': item.get('id'),
+                        'status': item.get('status'),
+                        'start_time': item.get('start_time'),
+                        'end_time': item.get('end_time'),
+                        'report_dir': item.get('report_dir'),
+                    })
             total = page.get('total') if isinstance(page, dict) else None
             offset += len(batch)
             if len(batch) < page_size or (isinstance(total, int) and offset >= total):
@@ -252,7 +287,9 @@ async def _load_all_db_test_plans(page_size: int = 200) -> tuple[list[dict], boo
             batch = page.get('test_plans') if isinstance(page, dict) else None
             if not isinstance(batch, list) or not batch:
                 break
-            rows.extend(item for item in batch if isinstance(item, dict))
+            for item in batch:
+                if isinstance(item, dict):
+                    rows.append({'jmx_path': item.get('jmx_path')})
             total = page.get('total') if isinstance(page, dict) else None
             offset += len(batch)
             if len(batch) < page_size or (isinstance(total, int) and offset >= total):
@@ -269,7 +306,7 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
         raise ValueError(f'days must be an integer between 1 and {MAX_RETENTION_DAYS}')
     cutoff = _as_naive_utc(now or datetime.now(timezone.utc)) - timedelta(days=days)
     protected = await _protected()
-    executions_by_id: dict[str, Any] = dict(store.executions)
+    executions_by_id: dict[str, Any] = dict(store.executions.items())
     db_execs, db_execs_ok = await _load_all_db_executions()
     for row in db_execs:
         exec_id = row.get('id')
