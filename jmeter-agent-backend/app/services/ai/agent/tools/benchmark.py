@@ -190,9 +190,15 @@ async def _submit_jmeter_with_production_confirmation(
             if _active is not None
             else {"id": None, "kind": "none", "base_url": ""}
         )
+        import hashlib
+        from pathlib import Path
+
+        effective_project_id = submit_kwargs.get("project_id") or "default"
+        jmx_file = Path(jmx_path)
+        approved_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest() if jmx_file.is_file() else None
         decision = await confirmations.ask(
             tool_name,
-            {"target_url": target_url},
+            {"target_url": target_url, "project_id": effective_project_id},
             {
                 "production_environment": error.environment,
                 "base_url": error.base_url,
@@ -207,6 +213,16 @@ async def _submit_jmeter_with_production_confirmation(
                 else "Nobody answered in the JMeter Agent window in time; ask the user to open it, then try again."
             )
             raise ValueError(f"{error} {reason}") from error
+        if approved_digest is not None:
+            if not jmx_file.is_file():
+                raise ValueError(
+                    "Test plan file disappeared while awaiting production confirmation; re-approval is required."
+                ) from error
+            current_digest = hashlib.sha256(jmx_file.read_bytes()).hexdigest()
+            if current_digest != approved_digest:
+                raise ValueError(
+                    "Test plan content changed while awaiting production confirmation; re-approval is required."
+                ) from error
         submit_kwargs["confirm_production"] = True
         submit_kwargs["expected_env_fingerprint"] = prompted_env_fp
         return await execution_lifecycle.submit(jmx_path, **submit_kwargs)
@@ -595,7 +611,7 @@ async def run_mcp_benchmark(
             callback_url=callback_url,
             callback_tag=callback_tag,
             git_context=git_context,
-            forbid_environment_credentials=off_allowlist,
+            forbid_environment_credentials=True,
         )
         return {
             "execution_id": execution.id,
