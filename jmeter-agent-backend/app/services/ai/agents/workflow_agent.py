@@ -527,7 +527,7 @@ give; fill it in from its parameters. "auth" is the documented authentication.
     async def _run(self, document: str, goal: str, progress) -> dict:
         t = _texts(self.en)
         from app.services.openapi_importer import endpoints_from_document
-        parsed = endpoints_from_document(document)
+        parsed = await asyncio.to_thread(endpoints_from_document, document)
         try:
             self.check_document_size(self.build_task(document, goal, parsed=parsed))
         except DocumentTooLarge as error:

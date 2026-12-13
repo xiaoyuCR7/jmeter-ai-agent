@@ -196,6 +196,7 @@ def target_hosts(snapshot: Optional[dict], jmx_content) -> list[str]:
 
 def planned_requests(content) -> list[dict]:
     """Enabled HTTP samplers: label, method, and path without the query."""
+    from app.services.policy import _local_tag
     if not content:
         return []
     payload = content if isinstance(content, bytes) else str(content).encode()
@@ -203,18 +204,36 @@ def planned_requests(content) -> list[dict]:
         root = ET.fromstring(payload)
     except ET.ParseError:
         return []
-    found = []
-    for element in root.iter():
-        if not str(element.tag).endswith('HTTPSamplerProxy') or element.get('enabled') == 'false':
-            continue
-        path, method = '', 'GET'
-        for child in list(element):
-            name = child.get('name')
-            if name == 'HTTPSampler.path':
-                path = (child.text or '').split('?', 1)[0]
-            elif name == 'HTTPSampler.method':
-                method = (child.text or 'GET').upper()
-        found.append({'label': element.get('testname') or '', 'method': method, 'path': path})
+    found: list[dict] = []
+
+    def _scan(element: ET.Element) -> None:
+        children = list(element)
+        index = 0
+        while index < len(children):
+            child = children[index]
+            followed = index + 1 < len(children) and _local_tag(children[index + 1].tag) == 'hashTree'
+            if not _enabled(child):
+                index += 2 if followed else 1
+                continue
+            tree = children[index + 1] if followed else None
+            tag = _local_tag(child.tag)
+            if tag == 'hashTree':
+                _scan(child)
+            else:
+                if tag in _HTTP_SAMPLERS:
+                    path, method = '', 'GET'
+                    for prop in list(child):
+                        name = prop.get('name')
+                        if name == 'HTTPSampler.path':
+                            path = (prop.text or '').split('?', 1)[0]
+                        elif name == 'HTTPSampler.method':
+                            method = (prop.text or 'GET').upper()
+                    found.append({'label': child.get('testname') or '', 'method': method, 'path': path})
+                if tree is not None:
+                    _scan(tree)
+            index += 2 if followed else 1
+
+    _scan(root)
     return found
 
 
