@@ -260,6 +260,7 @@ async def api(memory, monkeypatch):
     async def _get_full(execution_id):
         return current if execution_id == 'now' else None
     monkeypatch.setattr(memory_routes.store, 'get_execution_full', _get_full)
+    monkeypatch.setattr(memory_routes.store, 'get_execution', lambda eid: current if eid == 'now' else None)
     app = FastAPI()
     app.include_router(memory_routes.router)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture') as client:
