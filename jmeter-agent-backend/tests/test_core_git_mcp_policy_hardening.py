@@ -29,7 +29,10 @@ def test_local_access_cleans_temp_file_on_replace_failure(tmp_path, monkeypatch)
     monkeypatch.setattr(local_access.settings, "BASE_DIR", str(tmp_path))
     local_access.clear_token_cache()
 
-    with patch("app.core.local_access.os.replace", side_effect=OSError("disk full")):
+    with (
+        patch("app.core.local_access.os.link", side_effect=OSError("unsupported")),
+        patch("app.core.local_access.os.replace", side_effect=OSError("disk full")),
+    ):
         with pytest.raises(OSError, match="disk full"):
             local_access.get_token()
 
