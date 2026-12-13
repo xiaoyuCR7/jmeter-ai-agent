@@ -637,6 +637,9 @@ async def import_jmx(source_path: str, project_id: str = "default",
         parse_jmx(source_path)
     except Exception as error:
         return {"error": f"Invalid JMX import: {error}"}
+    from app.services.storage import store
+    if project_id != "default" and store.get_project(project_id) is None:
+        return {"error": f"Project not found: {project_id}"}
     from pathlib import Path
     try:
         source_content = Path(source_path).read_bytes()
@@ -645,7 +648,20 @@ async def import_jmx(source_path: str, project_id: str = "default",
             destination.write(source_content)
     except (ValueError, FileExistsError) as error:
         return {"error": str(error)}
-    plan = await execution_lifecycle.register_path(target_path, project_id=project_id, name=name)
+    try:
+        plan = await execution_lifecycle.register_path(target_path, project_id=project_id, name=name)
+    except BaseException:
+        try:
+            real_target = os.path.realpath(target_path)
+            registered = any(
+                getattr(existing, "jmx_path", None) and os.path.realpath(existing.jmx_path) == real_target
+                for existing in store.test_plans.values()
+            )
+            if not registered and os.path.isfile(target_path):
+                os.remove(target_path)
+        except OSError:
+            pass
+        raise
 
     return {
         "source_path": source_path,
