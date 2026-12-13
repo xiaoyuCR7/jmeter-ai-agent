@@ -167,7 +167,7 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
             try:
                 source = await store.get_execution_full(base_exec_id)
             except Exception:
-                source = None
+                source = store.executions.get(base_exec_id)
         else:
             source = None
         base_summary = (source.summary if source is not None and source.summary is not None
