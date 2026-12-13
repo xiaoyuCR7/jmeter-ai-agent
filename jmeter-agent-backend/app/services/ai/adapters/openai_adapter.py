@@ -112,8 +112,10 @@ class OpenAIAdapter(BaseAIAdapter):
         if choice.message.tool_calls:
             for tc in choice.message.tool_calls:
                 try:
-                    args = json.loads(tc.function.arguments)
-                except (json.JSONDecodeError, TypeError):
+                    def _reject_non_finite(_token: str):
+                        raise ValueError("Non-finite JSON constant")
+                    args = json.loads(tc.function.arguments, parse_constant=_reject_non_finite)
+                except (json.JSONDecodeError, TypeError, ValueError):
                     args = None  # Invalid JSON must fail schema validation, never become valid defaults.
                 tool_calls.append(ToolCallRequest(
                     id=tc.id,
