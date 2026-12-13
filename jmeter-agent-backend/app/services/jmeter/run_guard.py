@@ -201,8 +201,9 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
             try:
                 ts = int(row['timeStamp'])
                 elapsed = row.get('elapsed') or 0
-                window.add(ts, str(row.get('success', '')).lower() == 'true',
-                           int(elapsed) if str(elapsed).isdigit() else 0)
+                raw_elapsed = str(elapsed)
+                elapsed_ms = int(raw_elapsed) if (raw_elapsed.isascii() and raw_elapsed.isdigit()) else 0
+                window.add(ts, str(row.get('success', '')).lower() == 'true', elapsed_ms)
                 if ts > max_ts:
                     max_ts = ts
             except (KeyError, TypeError, ValueError):

@@ -372,11 +372,11 @@ async def _iter_bounded_sse_lines(
             cr_idx = buf.find(b"\r")
             if lf_idx == -1 and cr_idx == -1:
                 if len(buf) > MAX_SSE_LINE_BYTES:
-                    raise _SSEFrameTooLarge()
+                    raise _SSEFrameTooLarge() from None
                 break
             if cr_idx != -1 and (lf_idx == -1 or cr_idx < lf_idx):
                 if cr_idx > MAX_SSE_LINE_BYTES:
-                    raise _SSEFrameTooLarge()
+                    raise _SSEFrameTooLarge() from None
                 raw_line = bytes(buf[:cr_idx])
                 if cr_idx + 1 < len(buf) and buf[cr_idx + 1] == ord(b"\n"):
                     del buf[: cr_idx + 2]
@@ -387,7 +387,7 @@ async def _iter_bounded_sse_lines(
                 out.append(raw_line.decode("utf-8", errors="replace"))
             else:
                 if lf_idx > MAX_SSE_LINE_BYTES:
-                    raise _SSEFrameTooLarge()
+                    raise _SSEFrameTooLarge() from None
                 raw_line = bytes(buf[:lf_idx])
                 del buf[: lf_idx + 1]
                 out.append(raw_line.decode("utf-8", errors="replace"))
@@ -403,19 +403,32 @@ async def _iter_bounded_sse_lines(
             raw_chunk = await asyncio.wait_for(chunk_iter.__anext__(), timeout=timeout)
         except StopAsyncIteration:
             if decomp is not None:
+                pending = decomp.unconsumed_tail
+                while pending:
+                    try:
+                        decoded = decomp.decompress(pending, MAX_SSE_LINE_BYTES + 1)
+                    except zlib.error as exc:
+                        raise httpx.DecodingError("Invalid compressed SSE stream") from exc
+                    if decoded:
+                        buf.extend(decoded)
+                        for ln in _extract_lines():
+                            yield ln
+                    pending = decomp.unconsumed_tail
+                    if pending and len(buf) > MAX_SSE_LINE_BYTES:
+                        raise _SSEFrameTooLarge() from None
                 try:
                     tail = decomp.flush(MAX_SSE_LINE_BYTES + 1)
                 except zlib.error as exc:
                     raise httpx.DecodingError("Invalid compressed SSE stream") from exc
                 if len(tail) > MAX_SSE_LINE_BYTES:
-                    raise _SSEFrameTooLarge()
+                    raise _SSEFrameTooLarge() from None
                 if tail:
                     buf.extend(tail)
                     for ln in _extract_lines():
                         yield ln
             if buf:
                 if len(buf) > MAX_SSE_LINE_BYTES:
-                    raise _SSEFrameTooLarge()
+                    raise _SSEFrameTooLarge() from None
                 yield buf.decode("utf-8", errors="replace")
             return
         if not raw_chunk:
@@ -446,4 +459,4 @@ async def _iter_bounded_sse_lines(
                         yield ln
                 pending = decomp.unconsumed_tail
                 if pending and len(buf) > MAX_SSE_LINE_BYTES:
-                    raise _SSEFrameTooLarge()
+                    raise _SSEFrameTooLarge() from None
