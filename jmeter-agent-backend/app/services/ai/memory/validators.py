@@ -54,7 +54,7 @@ _OVERALL = re.compile(r"整体|总体|全部请求|所有请求|全局|overall|i
 _SEGMENT_END = re.compile(r"[，,、]")
 _CONTINUATION_SEP_RE = re.compile(r'[\s,;:、，；：\-–—/|()（）\[\]【】]+')
 _CONTINUATION_EN_WORDS = frozenset({
-    "and", "or", "with", "plus", "while", "whereas", "then", "also",
+    "and", "or", "but", "with", "plus", "while", "whereas", "then", "also",
     "vs", "vs.", "versus", "compared", "than", "from", "to", "at", "of",
     "for", "in", "is", "was", "are", "were", "the", "a", "an",
 })
@@ -64,9 +64,13 @@ _CONTINUATION_ZH_TOKENS = (
 )
 
 
+_MARKDOWN_EMPHASIS_RE = re.compile(r'(?<!\w)[*_]+|[*_]+(?!\w)')
+
+
 def _is_continuation_only(text: str) -> bool:
     """Linear-time check that intervening text contains only continuation words/punctuation."""
-    for part in _CONTINUATION_SEP_RE.split(text):
+    normalized = _MARKDOWN_EMPHASIS_RE.sub(' ', text)
+    for part in _CONTINUATION_SEP_RE.split(normalized):
         if not part:
             continue
         if part.lower() in _CONTINUATION_EN_WORDS:

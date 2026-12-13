@@ -403,6 +403,9 @@ async def save_experience(
         return {"error": "title is required"}
     if len(clean_content) < 20:
         return {"error": "content must be at least 20 characters describing symptom, root cause, or standard"}
+    project_gen = experience.project_generation(clean_proj)
+    project_existed = clean_proj in store.projects
+    verify_exists = (lambda: clean_proj in store.projects) if project_existed else None
     try:
         doc = await asyncio.to_thread(
             experience.save,
@@ -413,8 +416,10 @@ async def save_experience(
             list(labels or []),
             (source_execution_id or "").strip() or None,
             (source_plan_id or "").strip() or None,
+            expected_generation=project_gen,
+            verify_exists=verify_exists,
         )
-    except ValueError as err:
+    except (ValueError, LookupError) as err:
         return {"error": str(err)}
     return {"experience": experience.view(doc)}
 

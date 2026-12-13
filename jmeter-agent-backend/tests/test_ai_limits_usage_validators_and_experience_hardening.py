@@ -514,7 +514,7 @@ def test_validator_records_missing_when_named_label_has_only_non_finite_metric()
         tpot_p95_ms=None,
         tokens_per_sec=None,
         stream_interruption_rate=None,
-        per_label={"checkout": {"ttft_avg_ms": float("nan")}},
+        per_label={"checkout": {"ttft_avg": float("nan")}},
     )
     res = FactValidator().validate("checkout TTFT 120ms", fact)
     assert not res.is_valid
@@ -530,6 +530,8 @@ def test_validator_continuation_matcher_linear_on_overlapping_zh_tokens():
     assert _is_continuation_only(adversarial) is False
     assert time.monotonic() - t0 < 0.2
     assert _is_continuation_only("，并且同时对比") is True
+    assert _is_continuation_only(", but **also** ") is True
+    assert _is_continuation_only(" ** ") is True
 
 
 def test_experience_save_rejects_stale_generation_or_missing_project(monkeypatch, tmp_path):
