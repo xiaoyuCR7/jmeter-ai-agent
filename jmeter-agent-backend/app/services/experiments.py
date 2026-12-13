@@ -432,6 +432,38 @@ def _check_step_policy(
     return None
 
 
+def validate_capacity_search_preflight(
+    plan_id: str,
+    *,
+    start_threads: int,
+    max_threads: int,
+    factor: float = 1.5,
+    step_duration_seconds: Optional[int] = None,
+) -> None:
+    """Validate plan existence, active search conflict, and schedule bounds before consuming an approval ticket."""
+    plan = store.get_test_plan(plan_id)
+    if plan is None:
+        raise LookupError('Test plan not found')
+    if any(not task.done() for task in _running.values()):
+        raise RuntimeError(tr('已有一个容量探索在运行，等它结束或取消后再开始',
+                              'A capacity search is already running; wait for it to end or cancel it first'))
+    if step_duration_seconds is not None and not _is_native_plan(plan):
+        raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
+    if _is_native_plan(plan):
+        from app.services.engines.async_stream_engine import MAX_WORKLOAD_CONCURRENCY
+        if (
+            isinstance(start_threads, bool)
+            or isinstance(max_threads, bool)
+            or max_threads > MAX_WORKLOAD_CONCURRENCY
+            or start_threads > MAX_WORKLOAD_CONCURRENCY
+        ):
+            raise ValueError(
+                f'Native capacity search load ({max(start_threads, max_threads)}) exceeds '
+                f'engine limit ({MAX_WORKLOAD_CONCURRENCY})'
+            )
+    capacity_steps(start_threads, max_threads, factor)
+
+
 async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads: int, factor: float = 1.5,
                                 max_error_rate: float = 1.0, confirm_stop: bool = True, refine_steps: int = 2,
                                 step_duration_seconds: Optional[int] = None,
@@ -912,7 +944,7 @@ async def gate(execution_id: str, strict: bool = True) -> dict:
     """
     from app.services import baseline_compare
     exec_id = validate_id(execution_id)
-    execution = store.get_execution(exec_id) or await store.get_execution_full(exec_id)
+    execution = await store.get_execution_full(exec_id)
     if execution is None:
         raise LookupError('Execution not found')
     result = {'execution_id': execution.id, 'status': execution.status.value, 'reasons': []}
