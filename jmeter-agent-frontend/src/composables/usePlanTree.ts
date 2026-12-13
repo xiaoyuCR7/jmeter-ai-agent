@@ -133,7 +133,8 @@ export function usePlanTree(state: PlanTreeState) {
     if (node.children) {
       for (const child of node.children) {
         if (child.testclass === 'HeaderManager') {
-          const hlist = child.properties?.['HeaderManager.headers'] || []
+          const rawHeaders = child.properties?.['HeaderManager.headers']
+          const hlist = Array.isArray(rawHeaders) ? rawHeaders : []
           for (const h of hlist) {
             headers.push({
               name: h['Header.name'] || '',
@@ -157,7 +158,7 @@ export function usePlanTree(state: PlanTreeState) {
           const testField = child.properties?.['Assertion.test_field'] || 'Assertion.response_code'
           const testType = child.properties?.['Assertion.test_type']
           assertions.push({
-            type: testField.includes('response_code') ? 'status_code' : 'body_contains',
+            type: String(testField).includes('response_code') ? 'status_code' : 'body_contains',
             operator: testType === 16 ? 'neq' : 'eq',
             field: '',
             expected: '',
@@ -202,7 +203,7 @@ export function usePlanTree(state: PlanTreeState) {
       protocol: props['HTTPSampler.protocol'] || '',
       headers,
       cookies: [],
-      queryParams: (props['__http_params'] || []).map((p: any) => ({
+      queryParams: (Array.isArray(props['__http_params']) ? props['__http_params'] : []).map((p: any) => ({
         name: p['Argument.name'] || '', value: p['Argument.value'] || '', description: '',
       })),
       bodyType,
@@ -358,7 +359,7 @@ export function usePlanTree(state: PlanTreeState) {
       }
       const properties = child.properties ||= {}
       if (field === 'headers') {
-        const oldHeaders = properties['HeaderManager.headers'] || []
+        const oldHeaders = Array.isArray(properties['HeaderManager.headers']) ? properties['HeaderManager.headers'] : []
         if (oldHeaders.length !== ep.headers.length && oldHeaders.length) unsupportedEdit('请求头集合增删')
         properties['HeaderManager.headers'] = ep.headers.map((h: any, i: number) => ({
           ...(oldHeaders[i] || { _elementType: 'Header', _name: h.name }), 'Header.name': h.name, 'Header.value': h.value,
