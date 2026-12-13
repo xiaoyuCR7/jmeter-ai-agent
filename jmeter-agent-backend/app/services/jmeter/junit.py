@@ -42,13 +42,18 @@ def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp
         rate = _finite(stats.get('error_rate'), 0.0)
         if rate > 0:
             failures += 1
-            count = int(stats.get('count') or stats.get('total_requests') or 0)
+            raw_count = stats.get('count')
+            if raw_count is None:
+                raw_count = stats.get('total_requests')
+            count = max(0, int(_finite(raw_count, 0.0)))
             failed = f'{_failed(count, rate)} of {count} requests failed' if count else 'requests failed'
             failure = ET.SubElement(case, 'failure', message=f'Error rate: {rate:g}% ({failed})')
             failure.text = (f"P95: {stats.get('p95_response_time', 'N/A')}ms, "
                             f"P99: {stats.get('p99_response_time', 'N/A')}ms")
     throughput = _finite(summary.throughput, 0.0)
-    duration = summary.total_requests / throughput if throughput > 0 else 0.0
+    total_requests = max(0, int(_finite(summary.total_requests, 0.0)))
+    raw_duration = total_requests / throughput if throughput > 0 and total_requests > 0 else 0.0
+    duration = raw_duration if math.isfinite(raw_duration) else 0.0
     suite.set('tests', str(len(cases)))
     suite.set('failures', str(failures))
     suite.set('time', f'{duration:.3f}')

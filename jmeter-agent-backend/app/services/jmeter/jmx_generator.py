@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import copy
 import re
 import uuid
 from dataclasses import dataclass
@@ -801,11 +802,22 @@ class JMXGenerator:
 
     def _create_header_extractor(self, parent: ET.Element, extraction):
         """Extract a value from a response header (uses Regex Extractor in header mode)."""
-        extraction.target_field = "headers"
-        extraction.expression = extraction.expression or "(.+)"
-        extraction.template = "$1$"
-        extraction.match_number = 1
-        self._create_regex_extractor(parent, extraction)
+        if hasattr(extraction, "model_copy"):
+            header_ext = extraction.model_copy(
+                update={
+                    "target_field": "headers",
+                    "expression": extraction.expression or "(.+)",
+                    "template": "$1$",
+                    "match_number": 1,
+                }
+            )
+        else:
+            header_ext = copy.copy(extraction)
+            header_ext.target_field = "headers"
+            header_ext.expression = extraction.expression or "(.+)"
+            header_ext.template = "$1$"
+            header_ext.match_number = 1
+        self._create_regex_extractor(parent, header_ext)
 
     # ── Request Correlation: Binding Resolution ─────────────
 
@@ -834,52 +846,59 @@ class JMXGenerator:
         if not endpoints:
             return []
 
-        ep_map = {ep.name: ep for ep in endpoints}
-        # name → index for stable ordering tie-breaker
-        name_to_order = {
-            ep.name: ep.order_hint if ep.order_hint is not None else i
-            for i, ep in enumerate(endpoints)
-        }
+        name_to_indices: dict[str, list[int]] = {}
+        for i, ep in enumerate(endpoints):
+            name_to_indices.setdefault(ep.name, []).append(i)
 
-        # Build dependency graph
-        in_degree = {ep.name: 0 for ep in endpoints}
-        dependents = {ep.name: [] for ep in endpoints}
-        for ep in endpoints:
+        # (order_hint or position, position) for deterministic tie-breaking
+        order_key = [
+            (ep.order_hint if ep.order_hint is not None else i, i)
+            for i, ep in enumerate(endpoints)
+        ]
+
+        # Build dependency graph indexed by list position so duplicate names are never dropped
+        in_degree = [0] * len(endpoints)
+        dependents: list[list[int]] = [[] for _ in endpoints]
+        for i, ep in enumerate(endpoints):
+            seen_deps: set[int] = set()
             for dep in (ep.depends_on or []):
-                if dep in ep_map:
-                    in_degree[ep.name] += 1
-                    dependents[dep].append(ep.name)
+                for dep_idx in name_to_indices.get(dep, ()):
+                    if dep_idx in seen_deps:
+                        continue
+                    seen_deps.add(dep_idx)
+                    in_degree[i] += 1
+                    dependents[dep_idx].append(i)
 
         # Start with endpoints that have no dependencies
         queue = sorted(
-            [ep for ep in endpoints if in_degree[ep.name] == 0],
-            key=lambda e: name_to_order.get(e.name, 999),
+            [i for i in range(len(endpoints)) if in_degree[i] == 0],
+            key=lambda idx: order_key[idx],
         )
         result = []
-        placed = set()
+        placed: set[int] = set()
 
         while queue:
-            ep = queue.pop(0)
-            result.append(ep)
-            placed.add(ep.name)
-            for dep_name in dependents.get(ep.name, []):
-                in_degree[dep_name] -= 1
-                if in_degree[dep_name] == 0 and dep_name not in placed:
-                    queue.append(ep_map[dep_name])
-            queue.sort(key=lambda e: name_to_order.get(e.name, 999))
+            idx = queue.pop(0)
+            result.append(endpoints[idx])
+            placed.add(idx)
+            for dep_idx in dependents[idx]:
+                in_degree[dep_idx] -= 1
+                if in_degree[dep_idx] == 0 and dep_idx not in placed:
+                    queue.append(dep_idx)
+            queue.sort(key=lambda i: order_key[i])
 
         # Append any remaining endpoints (cycle detected); keep deterministic order
         remaining = sorted(
-            [ep for ep in endpoints if ep.name not in placed],
-            key=lambda e: name_to_order.get(e.name, 999),
+            [i for i in range(len(endpoints)) if i not in placed],
+            key=lambda idx: order_key[idx],
         )
         if remaining:
             import logging
             logging.getLogger(__name__).warning(
                 "Circular dependency detected among endpoints: %s",
-                [ep.name for ep in remaining]
+                [endpoints[i].name for i in remaining]
             )
-            result.extend(remaining)
+            result.extend(endpoints[i] for i in remaining)
 
         return result
 
@@ -937,7 +956,7 @@ class JMXGenerator:
     def _resolve_header_bindings(self, endpoint) -> dict:
         """Return per-endpoint headers that include variable-based auth tokens."""
         if not endpoint.bindings:
-            return endpoint.headers or {}
+            return dict(endpoint.headers or {})
 
         headers = dict(endpoint.headers or {})
         for binding in endpoint.bindings:
