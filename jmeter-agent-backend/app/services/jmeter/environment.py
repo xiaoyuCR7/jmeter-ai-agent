@@ -199,9 +199,10 @@ def _sync_pinned_dns_for_retargeted_plan(
         ipv4 = [ip for ip in validated_ips if ipaddress.ip_address(ip).version == 4]
         chosen_ip = ipv4[0] if ipv4 else validated_ips[0]
 
-    updated_any = False
+    top_level_dns = {el for el in list(tree) if el.tag == 'DNSCacheManager'}
+    has_top_level_pin = False
     for dns in dns_managers:
-        if dns.get('enabled') == 'false':
+        if (dns.get('enabled') or '').strip().lower() == 'false':
             continue
         hosts_coll = dns.find("collectionProp[@name='DNSCacheManager.hosts']")
         if hosts_coll is None:
@@ -217,9 +218,10 @@ def _sync_pinned_dns_for_retargeted_plan(
             n_prop.text = domain
             a_prop = ET.SubElement(entry, 'stringProp', {'name': 'StaticHost.Address'})
             a_prop.text = chosen_ip
-            updated_any = True
+            if dns in top_level_dns:
+                has_top_level_pin = True
 
-    if chosen_ip is not None and not updated_any:
+    if chosen_ip is not None and not has_top_level_pin:
         holder = ET.Element('hashTree')
         _add_dns_cache_manager(holder, domain, chosen_ip)
         for offset, node in enumerate(list(holder)):
