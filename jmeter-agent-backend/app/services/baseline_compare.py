@@ -142,7 +142,10 @@ async def _previous_run(execution_id: str, project_id: str, test_plan_id: Option
     if latest is None:
         return None
     # Chosen from headline copies; the comparison needs the run's per-request numbers.
-    return await store.get_execution_full(latest.id) or latest
+    try:
+        return await store.get_execution_full(latest.id) or latest
+    except Exception:
+        return latest
 
 
 async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
@@ -160,7 +163,13 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
     baseline = await _active_baseline(project_id, plan_id)
     if baseline and baseline.get('execution_id') != execution_id:
         base_exec_id = baseline.get('execution_id') or ''
-        source = await store.get_execution_full(base_exec_id) if base_exec_id else None
+        if base_exec_id:
+            try:
+                source = await store.get_execution_full(base_exec_id)
+            except Exception:
+                source = None
+        else:
+            source = None
         base_summary = (source.summary if source is not None and source.summary is not None
                         else _summary_from_snapshot(baseline.get('metrics_snapshot') or {}))
         if base_summary is not None and base_summary.total_requests > 0:

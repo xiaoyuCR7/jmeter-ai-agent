@@ -298,9 +298,9 @@ async def _query_range(client: httpx.AsyncClient, base: str, promql: str, start:
     if body.get('status') != 'success':
         raise ValueError(body.get('error') or 'Prometheus query failed')
     data = body.get('data')
-    results = data.get('result') if isinstance(data, dict) else None
-    if not isinstance(results, list):
-        return []
+    if not isinstance(data, dict) or not isinstance(data.get('result'), list):
+        raise ValueError('Prometheus query returned malformed data')
+    results = data['result']
     series = []
     for item in results[:MAX_SERIES_PER_QUERY]:
         if not isinstance(item, dict):

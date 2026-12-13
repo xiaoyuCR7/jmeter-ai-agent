@@ -81,8 +81,8 @@ async def test_server_metrics_probe_and_query_range_handle_null_and_non_dict_jso
     async with httpx.AsyncClient(
         transport=make_transport('{"status":"success","data":{"result":null}}')
     ) as client:
-        series = await server_metrics._query_range(client, "http://prom.local:9090", "up", 0, 10, 5)
-        assert series == []
+        with pytest.raises(ValueError, match="malformed"):
+            await server_metrics._query_range(client, "http://prom.local:9090", "up", 0, 10, 5)
 
 
 def test_server_metrics_analyze_and_pearson_handle_non_finite_values():

@@ -55,7 +55,8 @@ async def test_resource_monitor_honors_instance_thresholds():
     assert zero_monitor.is_safe(use_average=False) is False
 
 
-def test_baseline_compare_previous_run_handles_mixed_timezones():
+@pytest.mark.asyncio
+async def test_baseline_compare_previous_run_handles_mixed_timezones():
     plan_id = "plan-tz-mix"
     project_id = "proj-tz-mix"
     summary = DetailedTestSummary(
@@ -84,11 +85,11 @@ def test_baseline_compare_previous_run_handles_mixed_timezones():
     store.executions[earlier.id] = earlier
     try:
         # Naive datetime compared against tz-aware earlier execution must not raise TypeError
-        prev = baseline_compare._previous_run(
+        prev = await baseline_compare._previous_run(
             "exec-tz-2",
             project_id,
             plan_id,
-            datetime(2026, 1, 1, 11, 0, 0),
+            datetime(2026, 1, 2, 11, 0, 0),
         )
         assert prev is not None
         assert prev.id == earlier.id
