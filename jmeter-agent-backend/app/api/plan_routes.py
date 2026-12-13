@@ -203,8 +203,18 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
             endpoints_count=len(request.endpoints) if request.endpoints else 0
         )
 
+        persist_task = asyncio.create_task(_persist_test_plan(info))
         try:
-            await _persist_test_plan(info)
+            await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            def _cleanup_if_failed(done_task: asyncio.Task) -> None:
+                if done_task.cancelled() or done_task.exception() is not None:
+                    _release_unregistered_jmx(jmx_path)
+            if persist_task.done():
+                _cleanup_if_failed(persist_task)
+            else:
+                persist_task.add_done_callback(_cleanup_if_failed)
+            raise
         except BaseException:
             _release_unregistered_jmx(jmx_path)
             raise
