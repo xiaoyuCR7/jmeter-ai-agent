@@ -85,10 +85,12 @@ function command(cmd: string, plan: any) {
 }
 
 let loadSeq = 0
+let projectGen = 0
 let disposed = false
 onUnmounted(() => {
   disposed = true
   loadSeq += 1
+  projectGen += 1
 })
 
 async function load() {
@@ -108,28 +110,32 @@ async function load() {
 let removing = false
 let confirming = false
 watch(() => props.projectId, () => {
+  projectGen += 1
   running.value = null
   removing = false
+  trialPlan.value = null
+  capacityPlan.value = null
   load()
 }, { immediate: true })
 
-const openEditor = (planId: string) => router.push(`/projects/${props.projectId}/editor/${planId}`)
+const openEditor = (planId: string) => router.push(`/projects/${encodeURIComponent(props.projectId)}/editor/${encodeURIComponent(planId)}`)
 
 async function run(planId: string) {
   if (running.value) return
   const id = props.projectId
+  const gen = projectGen
   running.value = planId
   try {
     await api.executeTest(planId)
-    if (disposed || id !== props.projectId) return
+    if (disposed || gen !== projectGen || id !== props.projectId) return
     ElMessage.success(L('已开始执行', 'Run started'))
-    router.push(`/executions?projectId=${id}`)
+    router.push({ path: '/executions', query: { projectId: id } })
   } catch (e: any) {
-    if (!disposed && id === props.projectId) {
+    if (!disposed && gen === projectGen && id === props.projectId) {
       ElMessage.error(e.response?.data?.detail || L('启动执行失败', 'Failed to start the run'))
     }
   } finally {
-    if (!disposed && running.value === planId) running.value = null
+    if (!disposed && gen === projectGen && running.value === planId) running.value = null
   }
 }
 
@@ -151,6 +157,7 @@ async function download(plan: any) {
 async function remove(plan: any) {
   if (removing || confirming) return
   const id = props.projectId
+  const gen = projectGen
   confirming = true
   try {
     await ElMessageBox.confirm(L(`确定删除测试计划「${plan.name}」吗？`, `Delete test plan "${plan.name}"?`),
@@ -158,29 +165,34 @@ async function remove(plan: any) {
   } catch { return } finally {
     confirming = false
   }
-  if (disposed || id !== props.projectId || removing) return
+  if (disposed || gen !== projectGen || id !== props.projectId || removing) return
   removing = true
   try {
     const response = await api.deleteTestPlan(plan.id)
-    if (disposed || id !== props.projectId) return
-    const kept = retainedFilePaths(response.data)
-    if (kept.length) {
-      ElMessage.warning(L(
-        `记录已删除，这些文件仍留在磁盘上：${kept.join('，')}`,
-        `The record was deleted. These files were kept: ${kept.join(', ')}`,
-      ))
-    } else {
-      ElMessage.success(L('已删除', 'Deleted'))
+    if (disposed) return
+    if (gen === projectGen && id === props.projectId) {
+      const kept = retainedFilePaths(response.data)
+      if (kept.length) {
+        ElMessage.warning(L(
+          `记录已删除，这些文件仍留在磁盘上：${kept.join('，')}`,
+          `The record was deleted. These files were kept: ${kept.join(', ')}`,
+        ))
+      } else {
+        ElMessage.success(L('已删除', 'Deleted'))
+      }
     }
-    await load()
-    if (disposed || id !== props.projectId) return
-    emit('changed')
+    if (id === props.projectId) {
+      await load()
+      if (!disposed && id === props.projectId) {
+        emit('changed')
+      }
+    }
   } catch (e: any) {
-    if (!disposed && id === props.projectId) {
+    if (!disposed && gen === projectGen && id === props.projectId) {
       ElMessage.error(e.response?.data?.detail || L('删除失败', 'Delete failed'))
     }
   } finally {
-    if (!disposed && id === props.projectId) removing = false
+    if (!disposed && gen === projectGen && id === props.projectId) removing = false
   }
 }
 </script>
