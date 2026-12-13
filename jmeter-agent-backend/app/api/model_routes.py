@@ -98,6 +98,8 @@ async def add_model_config(model: AIModelConfig):
                 saved_cfg = final_cfg
                 break
         else:
+            if model.api_key == "***":
+                raise HTTPException(status_code=404, detail=tr("模型配置不存在", "Model config not found"))
             was_empty = not configs
             configs.append(prepared)
             save_user_model_configs(configs)

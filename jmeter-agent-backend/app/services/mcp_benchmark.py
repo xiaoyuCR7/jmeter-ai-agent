@@ -511,7 +511,8 @@ async def discover_mcp_server(
         (parsed_cleaned.scheme or "").lower() == "http"
         and (bool(runtime_headers) or bool(parsed_cleaned.query))
     )
-    transport = _build_pinned_stream_transport(
+    transport = await asyncio.to_thread(
+        _build_pinned_stream_transport,
         target_host,
         pinned_ips,
         limits=limits,
