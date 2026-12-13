@@ -3,6 +3,7 @@
 They expose the same deterministic evidence the report page shows, so an
 external assistant (Claude Code, Cursor, …) analyses identical numbers.
 """
+import asyncio
 import math
 
 from app.services.ai.agent.tool_registry import Tool
@@ -378,7 +379,10 @@ async def start_capacity_search(plan_id: str, start_threads: int, max_threads: i
 
 async def get_capacity_search(search_id: str) -> dict:
     from app.services.experiments import load_search
-    search = load_search(search_id)
+    try:
+        search = await asyncio.to_thread(load_search, search_id)
+    except ValueError as error:
+        return {'error': str(error)}
     if search is None:
         return {'error': f'Capacity search not found: {search_id}'}
     return search.model_dump(mode='json')
