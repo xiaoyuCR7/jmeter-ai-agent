@@ -121,7 +121,7 @@ def _prune_run_detailed(execution, include_jtl: bool) -> tuple[int, bool]:
     if os.path.islink(run_dir) or not os.path.isdir(run_dir) or os.path.basename(run_dir) != execution.id:
         return 0, False
     freed = 0
-    jtl_removed_ok = True
+    any_jtl_removed = False
     html = os.path.join(run_dir, 'html')
     if os.path.isdir(html) and not os.path.islink(html):
         size = _size(html)
@@ -129,19 +129,17 @@ def _prune_run_detailed(execution, include_jtl: bool) -> tuple[int, bool]:
         freed += size - _size(html)
     if include_jtl:
         raw_paths = [os.path.join(run_dir, fname) for fname in ('result.jtl', 'stream_metrics.jsonl')]
-        if any(os.path.islink(fpath) for fpath in raw_paths):
-            jtl_removed_ok = False
-        else:
+        if not any(os.path.islink(fpath) for fpath in raw_paths):
             for fpath in raw_paths:
                 if os.path.isfile(fpath):
                     size = _size(fpath)
                     try:
                         os.remove(fpath)
                         freed += size
+                        any_jtl_removed = True
                     except OSError as error:
-                        jtl_removed_ok = False
                         logger.warning('Could not remove %s: %s', fpath, error)
-    return freed, jtl_removed_ok
+    return freed, any_jtl_removed
 
 
 def _prune_run(execution, include_jtl: bool) -> int:
@@ -353,8 +351,8 @@ async def prune(days: int, include_jtl: bool = False, now: Optional[datetime] = 
                     effective_include_jtl = False
             else:
                 effective_include_jtl = False
-        released, jtl_removed_ok = await asyncio.to_thread(_prune_run_detailed, execution, effective_include_jtl)
-        if marked_pruned and not jtl_removed_ok:
+        released, any_jtl_removed = await asyncio.to_thread(_prune_run_detailed, execution, effective_include_jtl)
+        if marked_pruned and not any_jtl_removed:
             from app.services.ai.memory.fact_ledger import fact_ledger
             await fact_ledger.unmark_pruned(execution.id)
         if released:

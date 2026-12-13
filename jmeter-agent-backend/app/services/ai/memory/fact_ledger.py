@@ -334,12 +334,15 @@ class FactLedger(MemoryDatabase):
                 )
                 await db.commit()
                 return True
-            except Exception as e:
-                logger.warning('Failed to restore fact %s jtl_status to intact: %s', execution_id, e)
+            except (Exception, asyncio.CancelledError) as e:
+                if not isinstance(e, asyncio.CancelledError):
+                    logger.warning('Failed to restore fact %s jtl_status to intact: %s', execution_id, e)
                 try:
                     await db.rollback()
                 except Exception:
                     await self.close()
+                if isinstance(e, asyncio.CancelledError):
+                    raise
                 return False
 
     async def load(
