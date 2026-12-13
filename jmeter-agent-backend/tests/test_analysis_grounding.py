@@ -184,6 +184,89 @@ def test_a_period_after_a_number_is_a_sentence_boundary():
     assert 'Successful requests' not in grounded.overall_assessment
 
 
+def test_a_failed_request_in_the_same_item_keeps_the_diagnosis():
+    users = '''<jmeterTestPlan><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="List users">
+        <stringProp name="HTTPSampler.path">/api/users</stringProp>
+        <stringProp name="HTTPSampler.method">GET</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+      <HTTPSamplerProxy enabled="true" testname="Create user">
+        <stringProp name="HTTPSampler.path">/api/users</stringProp>
+        <stringProp name="HTTPSampler.method">POST</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+    </hashTree></jmeterTestPlan>'''
+    found = ground.request_outcomes(
+        {'per_label': {'List users': {'count': 1, 'error_rate': 0}, 'Create user': {'count': 1, 'error_rate': 100}}},
+        users)
+    kept = [
+        'GET /api/users succeeded but POST /api/users is misconfigured',
+        'POST /api/users is misconfigured; GET /api/users returned 200',
+        'POST /api/users 配错了，GET /api/users 成功',
+    ]
+    grounded = ground.ground_report(report(error_analysis=kept), outcomes=found, hosts=['api.shop.test'], load=LOAD)
+    assert grounded.error_analysis == kept
+    unknown = 'GET /api/unknown 路径存在但未定义语义，若为非法路径却返回2xx'
+    grounded = ground.ground_report(report(risk_areas=[unknown]), outcomes=outcomes(), hosts=['reqres.in'], load=LOAD)
+    assert unknown not in grounded.risk_areas
+
+
+def test_sampler_hosts_ignore_unused_defaults_and_unresolved_names():
+    explicit = '''<jmeterTestPlan><hashTree>
+      <ConfigTestElement guiclass="HttpDefaultsGui" testclass="ConfigTestElement" testname="HTTP Request Defaults" enabled="true">
+        <stringProp name="HTTPSampler.domain">api.shop.test</stringProp>
+      </ConfigTestElement>
+      <hashTree/>
+      <HTTPSamplerProxy enabled="true" testname="List resources">
+        <stringProp name="HTTPSampler.domain">reqres.in</stringProp>
+        <stringProp name="HTTPSampler.path">/api/unknown</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+    </hashTree></jmeterTestPlan>'''
+    hosts = ground.target_hosts({}, explicit)
+    assert hosts == ['reqres.in'] and ground.is_public_demo(hosts)
+    grounded = ground.ground_report(
+        report(recommendations=['建议部署 Prometheus，观察连接池']),
+        outcomes=outcomes(), hosts=hosts, load=LOAD)
+    assert not any('Prometheus' in item for item in grounded.recommendations)
+
+    inherited = '''<jmeterTestPlan><hashTree>
+      <ConfigTestElement guiclass="HttpDefaultsGui" testclass="ConfigTestElement" enabled="true" testname="HTTP Request Defaults">
+        <stringProp name="HTTPSampler.domain">api.shop.test</stringProp>
+      </ConfigTestElement>
+      <hashTree/>
+      <HTTPSamplerProxy enabled="true" testname="Inherited">
+        <stringProp name="HTTPSampler.domain"></stringProp>
+        <stringProp name="HTTPSampler.path">/api/users</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+      <HTTPSamplerProxy enabled="true" testname="Public">
+        <stringProp name="HTTPSampler.domain">reqres.in</stringProp>
+        <stringProp name="HTTPSampler.path">/api/unknown</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+    </hashTree></jmeterTestPlan>'''
+    mixed = ground.target_hosts({}, inherited)
+    assert mixed == ['api.shop.test', 'reqres.in'] and not ground.is_public_demo(mixed)
+
+    unresolved = '''<jmeterTestPlan><hashTree>
+      <HTTPSamplerProxy enabled="true" testname="Templated">
+        <stringProp name="HTTPSampler.domain">${host}</stringProp>
+        <stringProp name="HTTPSampler.path">/get</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+      <HTTPSamplerProxy enabled="true" testname="Public">
+        <stringProp name="HTTPSampler.domain">reqres.in</stringProp>
+        <stringProp name="HTTPSampler.path">/api/unknown</stringProp>
+      </HTTPSamplerProxy>
+      <hashTree/>
+    </hashTree></jmeterTestPlan>'''
+    named = ground.target_hosts({'policy_source_hosts': ['reqres.in']}, unresolved)
+    assert 'reqres.in' in named and any('${' in host for host in named)
+    assert not ground.is_public_demo(named)
+
+
 def test_executed_jmx_hosts_win_over_hosts_recorded_before_the_environment_rewrite():
     executed = b'''<jmeterTestPlan><hashTree>
       <HTTPSamplerProxy enabled="true" testname="Get">

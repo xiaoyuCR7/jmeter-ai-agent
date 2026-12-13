@@ -113,6 +113,11 @@ def test_a_duration_after_a_response_time_goal_is_kept():
         'response time between 1 and 2 seconds and hold for 60 seconds, 5 users')['duration_seconds'] == 60
     assert workflow_agent.stated_load(
         'response time between 1 and 2 seconds, run for 60 seconds')['duration_seconds'] == 60
+    assert workflow_agent.stated_load('运行 60 秒，并发 5 用户')['duration_seconds'] == 60
+    assert workflow_agent.stated_load(
+        '目标响应时间小于 500ms，并且运行 60 秒，并发 5 用户')['duration_seconds'] == 60
+    assert workflow_agent.stated_load(
+        '目标响应时间小于 500ms，运行 60 秒，并发 5 用户')['duration_seconds'] == 60
     # A paraphrased quote still cannot invent a duration the goal never stated.
     invented = workflow_agent.stated_load('只测连通', {'duration_seconds': 60, 'quote': '持续 60 秒'})
     assert 'duration_seconds' not in invented

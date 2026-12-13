@@ -33,7 +33,11 @@ _RAISE_LOAD = re.compile(
     r'(?:提高|提升|增加|加大|调高|调到|raise|increas(?:e|ing))')
 _DECLINES = re.compile(r'(?i)不要|不应|不宜|避免|do not|don\'t|never')
 _CLAUSE_BREAK = re.compile(r'[;；。\n]+')
+# Doubt is tied to the request in the same clause. Chinese 但 stays inside the clause
+# (「路径存在但未定义语义」); English but and commas separate two requests.
+_DOUBT_SPLIT = re.compile(r'(?i)[;；。\n，,]+|\bbut\b|但是')
 _METHOD_WORD = re.compile(r'(?i)(?<![A-Za-z])(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)(?![A-Za-z])')
+_HTTP_SAMPLERS = frozenset({'HTTPSamplerProxy', 'HTTPSampler'})
 
 _LIST_FIELDS = (
     'key_findings', 'specific_issues', 'resource_bottlenecks', 'performance_bottlenecks',
@@ -77,19 +81,87 @@ def _dedupe(hosts: list[str]) -> list[str]:
     return seen
 
 
+def _enabled(element: ET.Element) -> bool:
+    return (element.get('enabled') or '').strip().lower() != 'false'
+
+
+def _is_http_defaults(element: ET.Element) -> bool:
+    from app.services.policy import _local_tag
+    if _local_tag(element.tag) != 'ConfigTestElement':
+        return False
+    gui = (element.get('guiclass') or '')
+    return gui == 'HttpDefaultsGui' or element.get('testclass') == 'ConfigTestElement'
+
+
+def _sampler_hosts(content) -> tuple[list[str], bool]:
+    """Hosts each enabled sampler calls, and whether any of those hosts is unresolved.
+
+    A defaults host counts only when a sampler leaves its domain empty and inherits it.
+    An explicit sampler domain replaces the defaults. ``${host}`` is unresolved.
+    A disabled element and the hashTree that follows it are skipped, matching JMeter.
+    """
+    from app.services.policy import _local_tag, _normalize_host, _prop_text
+    payload = content if isinstance(content, bytes) else str(content).encode()
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return [], False
+    found: list[str] = []
+    unresolved = False
+    inherited = ''
+
+    def note(chosen: str) -> None:
+        nonlocal unresolved
+        if not chosen:
+            return
+        normalized = _normalize_host(chosen)
+        if normalized:
+            found.append(normalized)
+        else:
+            unresolved = True
+            found.append(chosen)
+
+    def scan(element: ET.Element) -> None:
+        nonlocal inherited
+        children = list(element)
+        index = 0
+        while index < len(children):
+            child = children[index]
+            if not _enabled(child):
+                if index + 1 < len(children) and _local_tag(children[index + 1].tag) == 'hashTree':
+                    index += 2
+                else:
+                    index += 1
+                continue
+            tag = _local_tag(child.tag)
+            if _is_http_defaults(child):
+                domain = _prop_text(child, 'HTTPSampler.domain')
+                if domain:
+                    inherited = domain
+            elif tag in _HTTP_SAMPLERS:
+                path = _prop_text(child, 'HTTPSampler.path')
+                own = _prop_text(child, 'HTTPSampler.domain')
+                chosen = path if '://' in path else (own or inherited)
+                note(chosen)
+            scan(child)
+            index += 1
+
+    scan(root)
+    return found, unresolved
+
+
 def target_hosts(snapshot: Optional[dict], jmx_content) -> list[str]:
     """Hosts the run actually called.
 
-    ``policy_source_hosts`` is taken from the plan before an environment rewrite. The JMX
-    that ran (``execution.jmx_path``) wins when it names any host. The recorded list is
-    only the fallback when that file does not.
+    The JMX that ran wins. ``policy_source_hosts`` is the plan before an environment
+    rewrite, and is used only when that file names no sampler host. An unresolved
+    sampler host is kept so the run is not treated as public-only.
     """
     parsed: list[str] = []
+    unresolved = False
     if jmx_content:
-        from app.services.execution_persistence import _policy_source_hosts
-        payload = jmx_content if isinstance(jmx_content, bytes) else str(jmx_content).encode()
-        parsed, _unparsed = _policy_source_hosts(payload)
-    if parsed:
+        parsed, unresolved = _sampler_hosts(jmx_content)
+    if parsed or unresolved:
         return _dedupe(parsed)
     recorded = (snapshot or {}).get('policy_source_hosts')
     if isinstance(recorded, list):
@@ -184,11 +256,31 @@ def _mentions(text: str, outcome: dict) -> bool:
     return bool(method) and method in named
 
 
+def _doubt_clauses(text: str) -> list[str]:
+    parts = [part.strip() for part in _DOUBT_SPLIT.split(text) if part and part.strip()]
+    return parts or [text]
+
+
 def doubts_successful_request(text: str, outcomes: list[dict]) -> bool:
-    """A claim that a planned request which returned success is illegal, undefined, or misconfigured."""
+    """Drop only when the illegal/undefined/misconfigured wording is about a request that succeeded.
+
+    A clause that says a failed request is misconfigured keeps the whole item, even if another
+    clause names a request that succeeded.
+    """
     if not text or not _PATH_DOUBT.search(text):
         return False
-    return any(item.get('succeeded') and _mentions(text, item) for item in outcomes)
+    about_success = False
+    about_failure = False
+    for clause in _doubt_clauses(text):
+        if not _PATH_DOUBT.search(clause):
+            continue
+        if any(not item.get('succeeded') and _mentions(clause, item) for item in outcomes):
+            about_failure = True
+        elif any(item.get('succeeded') and _mentions(clause, item) for item in outcomes):
+            about_success = True
+    if about_failure:
+        return False
+    return about_success
 
 
 def _clause_is_ownership(clause: str) -> bool:
