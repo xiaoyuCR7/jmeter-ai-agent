@@ -178,7 +178,7 @@ async def tool_loop(adapter, messages: list[AIChatMessage], tools: ToolRegistry,
             if done is not None and done(results):
                 concluded = True
                 break
-        elif not (response.text or '').strip() and rounds < max_rounds:
+        elif not (response.text or '').strip():
             # A thinking model that ran out of budget returns nothing; that is not a conclusion.
             logger.warning('Empty model reply in round %s', rounds)
         elif require_tool and not results and not reminded and rounds < max_rounds:
