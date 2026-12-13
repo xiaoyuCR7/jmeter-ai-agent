@@ -83,14 +83,17 @@ async def run_preview(args: dict) -> Optional[dict]:
         raw_jmx = resolved or ''
     if not raw_jmx:
         return None
-    try:
-        path = safe_path(raw_jmx, allowed_dirs=[settings.TEST_PLANS_DIR])
-        with open(path, 'rb') as stream:
-            content = stream.read()
-    except (OSError, ValueError):
-        return None
-    findings = scan(content, os.path.dirname(path))
-    return {'runs_scripts_on_this_machine': findings, 'plan_sha256': content_hash(content)} if findings else None
+    def _scan_jmx_file(raw_path: str):
+        try:
+            path = safe_path(raw_path, allowed_dirs=[settings.TEST_PLANS_DIR])
+            with open(path, 'rb') as stream:
+                content = stream.read()
+        except (OSError, ValueError):
+            return None
+        findings = scan(content, os.path.dirname(path))
+        return {'runs_scripts_on_this_machine': findings, 'plan_sha256': content_hash(content)} if findings else None
+
+    return await asyncio.to_thread(_scan_jmx_file, raw_jmx)
 
 
 async def _start(tool_name: str, jmx_path: str, execution_id: str, **kwargs) -> dict:
@@ -360,21 +363,32 @@ async def cancel_execution(execution_id: str) -> dict:
 
 async def list_report_dir() -> dict:
     """List all test execution reports."""
-    if not os.path.exists(settings.REPORTS_DIR):
-        return {"reports": []}
-
-    reports = []
-    for item in os.listdir(settings.REPORTS_DIR):
-        item_path = os.path.join(settings.REPORTS_DIR, item)
-        if os.path.isdir(item_path):
-            jtl_path = os.path.join(item_path, "result.jtl")
-            has_jtl = os.path.exists(jtl_path)
+    def _scan_reports_dir(reports_dir: str) -> list[dict]:
+        if not os.path.exists(reports_dir):
+            return []
+        try:
+            entries = os.listdir(reports_dir)
+        except OSError:
+            return []
+        reports = []
+        for item in entries:
+            item_path = os.path.join(reports_dir, item)
+            try:
+                if not os.path.isdir(item_path):
+                    continue
+                jtl_path = os.path.join(item_path, "result.jtl")
+                has_jtl = os.path.exists(jtl_path)
+                modified = os.path.getmtime(item_path)
+            except OSError:
+                continue
             reports.append({
                 "execution_id": item,
                 "has_jtl": has_jtl,
-                "modified": os.path.getmtime(item_path),
+                "modified": modified,
             })
-    return {"reports": sorted(reports, key=lambda r: r["modified"], reverse=True)}
+        return sorted(reports, key=lambda r: r["modified"], reverse=True)
+
+    return {"reports": await asyncio.to_thread(_scan_reports_dir, settings.REPORTS_DIR)}
 
 
 

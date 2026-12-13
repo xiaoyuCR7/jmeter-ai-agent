@@ -15,7 +15,7 @@ def _finite(val: Any, default: float = 0.0) -> float:
         return default
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
 
@@ -32,8 +32,8 @@ def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp
     labels = summary.per_label or {}
     cases = labels or {'All Requests': {
         'avg_response_time': summary.avg_response_time, 'error_rate': summary.error_rate,
-        'count': summary.total_requests, 'p95_response_time': summary.percentiles.get('p95'),
-        'p99_response_time': summary.percentiles.get('p99')}}
+        'count': summary.total_requests, 'p95_response_time': (summary.percentiles or {}).get('p95'),
+        'p99_response_time': (summary.percentiles or {}).get('p99')}}
     failures = 0
     for label, stats in cases.items():
         avg_ms = max(0.0, _finite(stats.get('avg_response_time'), 0.0))
@@ -62,11 +62,11 @@ def junit_xml(summary: DetailedTestSummary, name: str = 'JMeter Test', timestamp
     # Whole-run numbers for jobs that plot them; JUnit readers ignore unknown properties.
     properties = ET.SubElement(suite, 'properties')
     for key, value in (('total_requests', summary.total_requests),
-                       ('failed_requests', _failed(summary.total_requests, summary.error_rate)),
+                       ('failed_requests', _failed(total_requests, summary.error_rate)),
                        ('error_rate_percent', summary.error_rate), ('throughput_per_second', summary.throughput),
                        ('avg_response_time_ms', summary.avg_response_time),
-                       ('p95_response_time_ms', summary.percentiles.get('p95')),
-                       ('p99_response_time_ms', summary.percentiles.get('p99'))):
+                       ('p95_response_time_ms', (summary.percentiles or {}).get('p95')),
+                       ('p99_response_time_ms', (summary.percentiles or {}).get('p99'))):
         if value is not None:
             if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
                 continue

@@ -231,13 +231,25 @@ class CapacitySearch(BaseModel):
     finished_at: Optional[datetime] = None
 
 
+def _parse_finite_float(value) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def capacity_steps(start: int, maximum: int, factor: float) -> list[int]:
     """Loads to try: from ``start`` multiplied by ``factor`` up to ``maximum``, which is always the last."""
     if isinstance(start, bool) or isinstance(maximum, bool) or start < 1 or maximum < start:
         raise ValueError(tr('起始线程数至少为 1，且不大于最大线程数',
                             'Start with at least 1 thread and no more than the maximum'))
-    if isinstance(factor, bool) or not math.isfinite(float(factor)) or not 1.1 <= float(factor) <= 4:
+    parsed_factor = _parse_finite_float(factor)
+    if parsed_factor is None or not 1.1 <= parsed_factor <= 4:
         raise ValueError(tr('每步倍数需要在 1.1 到 4 之间', 'The step factor must be between 1.1 and 4'))
+    factor = parsed_factor
     steps, current = [start], start
     while current < maximum and len(steps) < MAX_STEPS:
         current = min(maximum, max(current + 1, math.ceil(current * factor)))
@@ -384,7 +396,9 @@ async def requirement_verdict(execution) -> Optional[str]:
     from app.services import requirements as requirement_service
     try:
         stored = await requirement_service.get_requirements(execution.project_id)
-        return requirement_service.evaluate_run(stored, execution.summary, execution.jmx_path).verdict
+        return (await asyncio.to_thread(
+            requirement_service.evaluate_run, stored, execution.summary, execution.jmx_path
+        )).verdict
     except Exception as error:
         logger.warning('Requirements not evaluated for %s: %s', execution.id, error)
         return None
@@ -494,24 +508,18 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         if isinstance(refine_steps, bool) or not 0 <= refine_steps <= MAX_REFINE_STEPS:
             raise ValueError(tr(f'细化步数需要在 0 到 {MAX_REFINE_STEPS} 之间',
                                 f'Refinement steps must be between 0 and {MAX_REFINE_STEPS}'))
-        if (
-            isinstance(max_error_rate, bool)
-            or not isinstance(max_error_rate, (int, float))
-            or not math.isfinite(float(max_error_rate))
-            or not 0.0 <= float(max_error_rate) <= 100.0
-        ):
+        parsed_err = _parse_finite_float(max_error_rate) if isinstance(max_error_rate, (int, float)) else None
+        if parsed_err is None or not 0.0 <= parsed_err <= 100.0:
             raise ValueError('max_error_rate must be a finite number between 0 and 100')
         if step_duration_seconds is not None:
             if not _is_native_plan(plan):
                 raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
             if isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600:
                 raise ValueError('step_duration_seconds must be between 1 and 3600')
-        if max_ttft_p95_ms is not None and (
-            isinstance(max_ttft_p95_ms, bool)
-            or not math.isfinite(float(max_ttft_p95_ms))
-            or float(max_ttft_p95_ms) <= 0
-        ):
-            raise ValueError('max_ttft_p95_ms must be > 0')
+        if max_ttft_p95_ms is not None:
+            parsed_ttft = _parse_finite_float(max_ttft_p95_ms)
+            if parsed_ttft is None or parsed_ttft <= 0:
+                raise ValueError('max_ttft_p95_ms must be > 0')
         validated_callback_url: Optional[str] = None
         if callback_url is not None and str(callback_url).strip():
             from app.services import notifications

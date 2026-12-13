@@ -5,6 +5,7 @@ comparison with the active baseline and server-side metrics for the run's time
 window. The analysis model receives the same numbers the report page shows.
 """
 import json
+import asyncio
 import logging
 import math
 from typing import Any, Optional
@@ -214,7 +215,6 @@ async def build_evidence(execution, summary: DetailedTestSummary, *, force_refre
                     git_meta['base_sha'] = str(bl_git['git_sha'])
         if git_meta.get('base_sha') and git_meta.get('base_sha') != git_meta.get('git_sha') and not git_meta.get('diff_stat'):
             try:
-                import asyncio
                 from app.services import git_context as git_context_service
                 inspected = await asyncio.to_thread(
                     git_context_service.inspect_git_changes,
@@ -229,22 +229,35 @@ async def build_evidence(execution, summary: DetailedTestSummary, *, force_refre
                 pass
     plan_path = get('jmx_path')
     is_jmx = _is_jmx_path(plan_path)
-    content = _read(plan_path) if is_jmx else ''
-    merged_load, load_note = resolve_run_load(content, config if isinstance(config, dict) else None)
-    configured = configured_load_view(merged_load) if config or merged_load else None
-    recorded = {key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config and load_note else None
     sm_dict = summary.streaming_metrics.model_dump() if summary.streaming_metrics is not None else None
     from app.services.analysis_grounding import request_outcomes, target_hosts
-    hosts = target_hosts(snapshot if isinstance(snapshot, dict) else None, content if is_jmx else b'')
-    outcomes = request_outcomes(summary, content if is_jmx else b'')
+
+    def _analyze_plan_and_requirements():
+        content = _read(plan_path) if is_jmx else ''
+        merged_load, load_note = resolve_run_load(content, config if isinstance(config, dict) else None)
+        configured = configured_load_view(merged_load) if config or merged_load else None
+        recorded = {key: config.get(key) for key in CONFIGURED_LOAD_FIELDS} if config and load_note else None
+        hosts = target_hosts(snapshot if isinstance(snapshot, dict) else None, content if is_jmx else b'')
+        outcomes = request_outcomes(summary, content if is_jmx else b'')
+        unrun = _unrun_requests(content, summary) if (is_jmx and summary.total_requests) else []
+        tcap = requirement_service.throughput_cap(plan_path) if is_jmx else None
+        issues = _plan_issues(plan_path)
+        planned = jmx_lint.planned_load(content) if is_jmx else []
+        req_eval = requirement_service.evaluate_run(stored, summary, plan_path if is_jmx else None)
+        return configured, recorded, load_note, hosts, outcomes, unrun, tcap, issues, planned, req_eval
+
+    (
+        configured, recorded, load_note, hosts, outcomes,
+        unrun, tcap, issues, planned, req_eval,
+    ) = await asyncio.to_thread(_analyze_plan_and_requirements)
     return ExecutionEvidence(
-        unrun_requests=_unrun_requests(content, summary) if (is_jmx and summary.total_requests) else [],
-        throughput_cap=requirement_service.throughput_cap(plan_path) if is_jmx else None,
+        unrun_requests=unrun,
+        throughput_cap=tcap,
         execution_id=get('id'), project_id=project_id, test_plan_id=get('test_plan_id'), run=run,
-        plan_issues=_plan_issues(plan_path), planned_load=jmx_lint.planned_load(content) if is_jmx else [],
+        plan_issues=issues, planned_load=planned,
         configured_load=configured, recorded_load=recorded, load_note=load_note or None,
         load_generator=_load_generator(get('resource_snapshot_pre'), get('resource_snapshot_post')),
-        requirements=requirement_service.evaluate_run(stored, summary, plan_path if is_jmx else None),
+        requirements=req_eval,
         baseline=history, server_metrics=server, git_context=git_meta, streaming_metrics=sm_dict,
         target_hosts=hosts, request_outcomes=outcomes)
 

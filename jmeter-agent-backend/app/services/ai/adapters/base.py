@@ -276,7 +276,10 @@ class BaseAIAdapter(ABC):
         import re, uuid
 
         tool_calls = []
-        decoder = json.JSONDecoder()
+        def _reject_non_finite(token: str):
+            raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+        decoder = json.JSONDecoder(parse_constant=_reject_non_finite)
         spans = []
         consumed = 0
         batch_id = uuid.uuid4().hex
@@ -299,7 +302,7 @@ class BaseAIAdapter(ABC):
                         name=item['name'], arguments=arguments))
                 consumed = match.start() + length
                 spans.append((match.start(), consumed))
-            except (json.JSONDecodeError, TypeError, AttributeError):
+            except (json.JSONDecodeError, TypeError, AttributeError, ValueError):
                 continue
         remaining = text
         for start, end in reversed(spans):

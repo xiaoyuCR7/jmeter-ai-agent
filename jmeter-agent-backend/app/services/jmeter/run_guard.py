@@ -71,6 +71,8 @@ class Window:
 class JtlTail:
     """Reads the rows a CSV JTL gained since the last read; a partial last line waits for the next."""
 
+    MAX_TAIL_READ_BYTES = 4 * 1024 * 1024
+
     def __init__(self, path: str):
         self.path, self.offset, self.header, self.rest = path, 0, None, ''
 
@@ -78,7 +80,7 @@ class JtlTail:
         try:
             with open(self.path, 'rb') as stream:
                 stream.seek(self.offset)
-                raw = stream.read()
+                raw = stream.read(self.MAX_TAIL_READ_BYTES)
         except OSError:
             return []
         if not raw:
