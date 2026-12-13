@@ -54,8 +54,9 @@ async def _versioned_update(session, model, row, updates, expected_version, *, t
     expected = updates.get('storage_version', row.version) if expected_version is None else expected_version
     if type(expected) is not int or expected < 1:
         raise ServiceError(409, 'Business record version is stale')
+    column_names = set(model.__table__.columns.keys()) - {'id', 'version'}
     values = {key: val for key, val in updates.items()
-              if key != 'storage_version' and hasattr(row, key) and key != 'version'}
+              if key in column_names}
     if touch_updated:
         values['updated_at'] = utc_now_naive()
     values['version'] = model.version + 1

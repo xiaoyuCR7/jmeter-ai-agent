@@ -260,13 +260,13 @@ class ExecutionLifecycle:
         async with self._registration_lock:
             known = await db_store.find_test_plan_by_path(str(path))
             if known is not None:
-                plan = TestPlanInfo(**known)
+                plan = store._plan_value(known)
                 store.set_test_plan(plan.id, plan)
                 return plan
             plans = await db_store.list_test_plans(limit=100000)
             for data in plans['test_plans']:
                 if data.get('jmx_path') and Path(data['jmx_path']).resolve() == path:
-                    plan = TestPlanInfo(**data)
+                    plan = store._plan_value(data)
                     store.set_test_plan(plan.id, plan)
                     return plan
             return await self.register_plan(TestPlanInfo(
@@ -320,7 +320,7 @@ class ExecutionLifecycle:
                 data = await db_store.get_test_plan(test_plan_id)
                 if data is None:
                     raise LookupError(f'Test plan not found: {test_plan_id}')
-                plan = TestPlanInfo(**data)
+                plan = store._plan_value(data)
             if Path(plan.jmx_path).resolve() != path:
                 raise ValueError('Execution source does not match the registered plan')
             plan = await self.register_plan(plan)
@@ -1067,6 +1067,12 @@ class ExecutionLifecycle:
             stopper = getattr(executor, 'stop', None) or getattr(executor, 'cancel', None)
             if stopper is not None:
                 await stopper(execution_id)
+                return
+        # Signal cancellation without awaiting the run task: run()'s finally awaits this guard task,
+        # so awaiting the run task here would create a cancellation cycle.
+        task = self._tasks.get(execution_id)
+        if task is not None and not task.done():
+            task.cancel()
 
     async def execute(self, jmx_path, execution_id='', *, test_plan_id=None,
                       project_id='default', test_config=None, approved_sha256=None,
@@ -1183,6 +1189,11 @@ class ExecutionLifecycle:
             self._runtime_headers.pop(execution_id, None)
             self._runtime_target_urls.pop(execution_id, None)
             self._ticket_approved_executions.discard(execution_id)
+            if execution.jmx_path and str(execution.jmx_path).lower().endswith('.jmx'):
+                try:
+                    await asyncio.to_thread(environment_for_run.scrub, execution.jmx_path)
+                except Exception as exc:
+                    logger.warning('Failed to scrub cancelled snapshot %s: %s', execution.jmx_path, exc)
         return True
 
     async def shutdown(self):

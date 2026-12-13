@@ -74,8 +74,8 @@ async def prune_reports(request: dict):
     """Remove the HTML dashboard (and optionally the raw results) of runs older than ``days``."""
     from app.services import report_retention
     days, include = request.get("days"), request.get("include_results", False)
-    if type(days) is not int or days < 1 or not isinstance(include, bool):
-        raise HTTPException(422, "days must be a whole number of at least 1; include_results a JSON boolean")
+    if type(days) is not int or days < 1 or days > report_retention.MAX_RETENTION_DAYS or not isinstance(include, bool):
+        raise HTTPException(422, f"days must be a whole number between 1 and {report_retention.MAX_RETENTION_DAYS}; include_results a JSON boolean")
     return await report_retention.prune(days, include)
 
 

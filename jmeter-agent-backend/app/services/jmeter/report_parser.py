@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import hashlib
 import heapq
@@ -58,10 +59,8 @@ class ReportParser:
     @staticmethod
     def _bucket_sort_key(key: str) -> int:
         """Safe sort key for time-bucket strings like '0-30s' or '-30-0s'."""
-        try:
-            return int(key.split("-")[0])
-        except (ValueError, IndexError):
-            return 0
+        match = re.match(r"^\s*(-?\d+)", key or "")
+        return int(match.group(1)) if match else 0
 
     def parse_jtl(self, jtl_path: str) -> DetailedTestSummary:
         """解析JTL结果文件，返回详细的测试摘要"""
@@ -167,8 +166,11 @@ class ReportParser:
         import xml.etree.ElementTree as ET
 
         depth = 0
+        root = None
         try:
             for event, sample in ET.iterparse(file, events=("start", "end")):
+                if root is None and event == "start":
+                    root = sample
                 if sample.tag not in {"sample", "httpSample", "sampleResult"}:
                     continue
                 if event == "start":
@@ -194,6 +196,8 @@ class ReportParser:
                     threads=self._safe_int(sample.get("na")),
                 )
                 sample.clear()
+                if root is not None and root is not sample:
+                    root.clear()
         except ET.ParseError as exc:
             raise ValueError(f"Truncated or malformed XML JTL: {exc}") from exc
 
@@ -375,18 +379,26 @@ class ReportParser:
             return index_path
         return None
 
+    @staticmethod
+    def _validate_tail_lines(tail_lines: int) -> None:
+        if isinstance(tail_lines, bool) or not isinstance(tail_lines, int) or not 1 <= tail_lines <= 10000:
+            raise ValueError('tail_lines must be within [1, 10000]')
+
+    @classmethod
+    def _read_log_stream(cls, stream, tail_lines: int = 100) -> str:
+        cls._validate_tail_lines(tail_lines)
+        stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, stream.tell() - 65536))
+        text = stream.read(65536).decode('utf-8', errors='replace')
+        return ''.join(text.splitlines(keepends=True)[-tail_lines:])
+
     def read_log(self, log_path: str, tail_lines: int = 100) -> str:
         """读取日志文件尾部"""
+        self._validate_tail_lines(tail_lines)
         if not os.path.exists(log_path):
             return ""
-        
-        if not 1 <= tail_lines <= 10000:
-            raise ValueError('tail_lines must be within [1, 10000]')
         with open(log_path, 'rb') as stream:
-            stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, stream.tell() - 65536))
-            text = stream.read(65536).decode('utf-8', errors='replace')
-        return ''.join(text.splitlines(keepends=True)[-tail_lines:])
+            return self._read_log_stream(stream, tail_lines)
 
 
 from app.services.jmeter.jtl_accumulator import (  # noqa: E402,F401

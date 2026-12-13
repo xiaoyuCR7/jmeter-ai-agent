@@ -135,7 +135,7 @@ def judge(window: Window, now_ms: int) -> Optional[str]:
 def judge_latency(window: Window, now_ms: int) -> Optional[str]:
     """Responses many times slower than when the run began; None while the rule is off or has no baseline yet."""
     factor = settings.RUN_GUARD_LATENCY_FACTOR
-    if factor <= 1:
+    if factor <= 1 or window.first_ms is None:
         return None
     start = window.first_ms + (settings.RUN_GUARD_GRACE_SECONDS + window.seconds) * 1000
     if window.baseline_ms is None:
@@ -176,7 +176,8 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
     guarding = settings.RUN_GUARD_ENABLED
     if not guarding and live is None:
         return
-    tail, window, trips, max_ts = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0, 0
+    tail, window, max_ts = JtlTail(jtl_path), Window(settings.RUN_GUARD_WINDOW_SECONDS), 0
+    machine_trips, sample_trips = 0, 0
     last_wall_ms = int(time.time() * 1000)
     last_mono_ms = int(time.monotonic() * 1000)
     while True:
@@ -190,6 +191,13 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
             shift_ms = wall_delta - mono_delta
             max_ts = max(0, max_ts + shift_ms)
             window.rebase(shift_ms)
+        if guarding:
+            machine_reason = judge_machine(psutil.virtual_memory().percent)
+            machine_trips = machine_trips + 1 if machine_reason else 0
+            if machine_reason and machine_trips >= TRIPS_TO_STOP:
+                logger.warning('Run guard stopping %s: %s', jtl_path, machine_reason)
+                await stop(machine_reason)
+                return
         if not os.path.exists(jtl_path):
             continue
         rows = await asyncio.to_thread(tail.read)
@@ -201,21 +209,20 @@ async def watch(jtl_path: str, stop: Callable[[str], Awaitable[None]], *, live=N
             try:
                 ts = int(row['timeStamp'])
                 elapsed = row.get('elapsed') or 0
-                window.add(ts, str(row.get('success', '')).lower() == 'true',
-                           int(elapsed) if str(elapsed).isdigit() else 0)
+                raw_elapsed = str(elapsed)
+                elapsed_ms = int(raw_elapsed) if (raw_elapsed.isascii() and raw_elapsed.isdigit()) else 0
+                window.add(ts, str(row.get('success', '')).lower() == 'true', elapsed_ms)
                 if ts > max_ts:
                     max_ts = ts
             except (KeyError, TypeError, ValueError):
                 continue
-        if not guarding:
+        if not guarding or not window.samples:
             continue
-        reason = judge_machine(psutil.virtual_memory().percent)
-        if reason is None and window.samples:
-            now = max_ts or window.samples[-1][0]
-            window.trim(now)
-            reason = judge(window, now)
-        trips = trips + 1 if reason else 0
-        if reason and trips >= TRIPS_TO_STOP:
-            logger.warning('Run guard stopping %s: %s', jtl_path, reason)
-            await stop(reason)
+        now = max_ts or window.samples[-1][0]
+        window.trim(now)
+        sample_reason = judge(window, now)
+        sample_trips = sample_trips + 1 if sample_reason else 0
+        if sample_reason and sample_trips >= TRIPS_TO_STOP:
+            logger.warning('Run guard stopping %s: %s', jtl_path, sample_reason)
+            await stop(sample_reason)
             return

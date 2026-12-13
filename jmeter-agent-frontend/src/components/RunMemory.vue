@@ -39,7 +39,7 @@
       </div>
       <p class="detail">{{ lesson.content }}</p>
       <p class="meta">
-        {{ lesson.labels.length ? lesson.labels.join('、') : L('整个项目', 'Whole project') }}
+        {{ Array.isArray(lesson.labels) && lesson.labels.length ? lesson.labels.join('、') : L('整个项目', 'Whole project') }}
         · {{ L(`被引用 ${lesson.cited_count} 次`, `Used ${lesson.cited_count} times`) }}
       </p>
       <div class="actions">
@@ -85,6 +85,7 @@ const kindText = (kind: string) => ({
 
 let loadSeq = 0
 let disposed = false
+let confirming = false
 onUnmounted(() => {
   disposed = true
   loadSeq += 1
@@ -92,14 +93,17 @@ onUnmounted(() => {
 
 async function load() {
   const executionId = props.executionId
-  if (!executionId) return
+  if (!executionId) {
+    loading.value = false
+    return
+  }
   const seq = ++loadSeq
   loading.value = true
   try {
     const data = (await api.getRunMemory(executionId)).data
     if (disposed || seq !== loadSeq || props.executionId !== executionId) return
-    hypotheses.value = data.hypotheses
-    lessons.value = data.experiences
+    hypotheses.value = Array.isArray(data?.hypotheses) ? data.hypotheses : []
+    lessons.value = Array.isArray(data?.experiences) ? data.experiences : []
   } catch {
     if (disposed || seq !== loadSeq || props.executionId !== executionId) return
     ElMessage.error(L('读取经验与假设失败', 'Could not load lessons and hypotheses'))
@@ -113,8 +117,9 @@ async function load() {
 const router = useRouter()
 
 async function verify(hyp: any) {
-  if (busy.value) return
+  if (busy.value || confirming) return
   const executionId = props.executionId
+  confirming = true
   try {
     await ElMessageBox.confirm(
       L(`将按预测的负载重新运行这条假设的测试计划：${hyp.prediction}。运行结束后程序自动判定。`,
@@ -122,6 +127,8 @@ async function verify(hyp: any) {
       L('运行验证', 'Run a check'), { confirmButtonText: L('开始运行', 'Start the run'), type: 'info' })
   } catch {
     return
+  } finally {
+    confirming = false
   }
   if (disposed || props.executionId !== executionId || busy.value) return
   busy.value = hyp.id
@@ -129,7 +136,7 @@ async function verify(hyp: any) {
     const run = (await api.startVerificationRun(hyp.id)).data
     if (disposed || props.executionId !== executionId) return
     ElMessage.success(L('验证运行已开始', 'The check run has started'))
-    router.push(`/executions/${run.id}`)
+    router.push(`/executions/${encodeURIComponent(run.id)}`)
   } catch (e: any) {
     if (disposed || props.executionId !== executionId) return
     const detail = e.response?.data?.detail
@@ -140,14 +147,17 @@ async function verify(hyp: any) {
 }
 
 async function decide(hyp: any, status: 'confirmed' | 'refuted' | 'deprecated') {
-  if (busy.value) return
+  if (busy.value || confirming) return
   const executionId = props.executionId
   let note = ''
+  confirming = true
   try {
     note = (await ElMessageBox.prompt(L('写一句依据，之后的报告会看到它（可留空）', 'Say why; later reports will see it (optional)'),
       L(...DECIDE[status]), { confirmButtonText: L('保存判定', 'Save decision'), inputPlaceholder: L('例如：加大连接池后重测，P95 没有变化', 'e.g. retested with a larger pool; P95 did not change') }) as any).value || ''
   } catch {
     return
+  } finally {
+    confirming = false
   }
   if (disposed || props.executionId !== executionId || busy.value) return
   busy.value = hyp.id
@@ -164,15 +174,18 @@ async function decide(hyp: any, status: 'confirmed' | 'refuted' | 'deprecated') 
 }
 
 async function retire(lesson: any) {
-  if (busy.value) return
+  if (busy.value || confirming) return
   const executionId = props.executionId
   let reason = ''
+  confirming = true
   try {
     reason = (await ElMessageBox.prompt(L('停用后它不再进入报告，可以在设置的“记忆”里恢复。原因（可留空）：',
       'Retired lessons stay out of reports; you can restore them under Settings > Memory. Reason (optional):'),
       L('停用经验', 'Retire lesson')) as any).value || ''
   } catch {
     return
+  } finally {
+    confirming = false
   }
   if (disposed || props.executionId !== executionId || busy.value) return
   busy.value = lesson.id
@@ -188,7 +201,14 @@ async function retire(lesson: any) {
   }
 }
 
-watch([() => props.executionId, () => props.refreshKey], load, { immediate: true })
+watch([() => props.executionId, () => props.refreshKey], ([newId], oldVals) => {
+  if (!oldVals || newId !== oldVals[0]) {
+    hypotheses.value = []
+    lessons.value = []
+    busy.value = ''
+  }
+  load()
+}, { immediate: true })
 </script>
 
 <style scoped lang="scss">

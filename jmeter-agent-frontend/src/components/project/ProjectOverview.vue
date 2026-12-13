@@ -27,10 +27,10 @@
     <section class="panel">
       <div class="panel-head">
         <h3>{{ L('最近执行', 'Recent runs') }}</h3>
-        <router-link :to="`/executions?projectId=${projectId}`" class="more">{{ L('全部执行记录', 'All runs') }} →</router-link>
+        <router-link :to="{ path: '/executions', query: { projectId } }" class="more">{{ L('全部执行记录', 'All runs') }} →</router-link>
       </div>
       <el-table :data="recent" :empty-text="L('还没有执行记录', 'No runs yet')" class="clickable"
-        @row-click="(row: any) => row.status === 'completed' && router.push(`/executions/${row.id}`)">
+        @row-click="(row: any) => row.status === 'completed' && router.push(`/executions/${encodeURIComponent(row.id)}`)">
         <el-table-column :label="L('开始时间', 'Started')" width="170">
           <template #default="{ row }"><span class="num">{{ formatTime(row.start_time) }}</span></template>
         </el-table-column>
@@ -89,21 +89,29 @@ async function load() {
   ])
   if (disposed || seq !== loadSeq || id !== props.projectId) return
   requirements.value = reqs.status === 'fulfilled' ? reqs.value.data : null
-  planCount.value = plans.status === 'fulfilled' ? (plans.value.data || []).length : 0
+  planCount.value = plans.status === 'fulfilled' && Array.isArray(plans.value.data) ? plans.value.data.length : 0
   monitoring.value = mon.status === 'fulfilled' ? mon.value.data : null
-  baselines.value = bases.status === 'fulfilled' ? bases.value.data || [] : []
-  recent.value = runs.status === 'fulfilled' ? (runs.value.data?.executions || []).slice(0, 5) : []
+  baselines.value = bases.status === 'fulfilled' && Array.isArray(bases.value.data) ? bases.value.data : []
+  const execList = runs.status === 'fulfilled' && Array.isArray(runs.value.data?.executions) ? runs.value.data.executions : []
+  recent.value = execList.slice(0, 5)
   loading.value = false
 }
-watch(() => props.projectId, load, { immediate: true })
+watch(() => props.projectId, () => {
+  requirements.value = null
+  planCount.value = 0
+  monitoring.value = null
+  baselines.value = []
+  recent.value = []
+  load()
+}, { immediate: true })
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 const steps = computed(() => {
-  const base = `/projects/${props.projectId}`
-  const reqCount = requirements.value?.items.length || 0
+  const base = `/projects/${encodeURIComponent(props.projectId)}`
+  const reqCount = requirements.value?.items?.length || 0
   const active = baselines.value.filter(b => b.is_active)
-  const queries = monitoring.value?.queries.length || 0
+  const queries = monitoring.value?.queries?.length || 0
   return [
     { key: 'requirements', title: L('性能需求', 'Performance requirements'), done: reqCount > 0, to: `${base}/requirements`,
       action: L('从文档提取', 'Extract from document'),

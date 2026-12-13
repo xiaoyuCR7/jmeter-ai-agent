@@ -5,7 +5,7 @@
       {{ L(`正在运行 ${runs.length} 个`, `${runs.length} running`) }}
     </div>
     <div class="cards">
-      <router-link v-for="run in runs" :key="run.id" :to="`/executions/${run.id}`" class="card">
+      <router-link v-for="run in runs" :key="run.id" :to="`/executions/${encodeURIComponent(run.id)}`" class="card">
         <div class="card-top">
           <span class="plan" :title="run.test_plan_name">{{ run.test_plan_name || run.test_plan_id }}</span>
           <el-tag v-if="purposeOf(run.id)" size="small" type="info">{{ purposeOf(run.id) }}</el-tag>
@@ -21,7 +21,7 @@
         <div v-else class="figures muted">
           {{ run.status === 'pending' ? L('排队等待开始', 'Waiting to start') : L('等待第一批结果', 'Waiting for the first results') }}
         </div>
-        <el-progress v-if="live[run.id]?.planned_seconds" :percentage="live[run.id]!.progress" :stroke-width="4" :show-text="false" />
+        <el-progress v-if="live[run.id]?.planned_seconds" :percentage="progressOf(live[run.id]?.progress)" :stroke-width="4" :show-text="false" />
         <div class="time num muted">
           {{ L('已运行', 'Elapsed') }} {{ clock(live[run.id]?.elapsed_seconds) }}
           <template v-if="live[run.id]?.remaining_seconds != null"> · {{ L('剩余约', 'about') }} {{ clock(live[run.id]!.remaining_seconds) }}{{ L('', ' left') }}</template>
@@ -47,8 +47,12 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let pollSeq = 0
 
+function progressOf(value?: number | null) {
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, Number(value))) : 0
+}
+
 function clock(seconds?: number | null) {
-  if (seconds == null) return '—'
+  if (seconds == null || !Number.isFinite(seconds)) return '—'
   const s = Math.max(0, Math.round(seconds)), m = Math.floor(s / 60)
   return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}`
 }

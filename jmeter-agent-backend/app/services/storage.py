@@ -330,8 +330,18 @@ class SharedStore:
 
     @staticmethod
     def _plan_value(value):
+        import math
         from app.models.schemas import TestPlanInfo, TestConfig, TestType
-        config = value.get('test_config') or {}
+        config = dict(value.get('test_config') or {})
+        stability_hours = config.get('stability_hours')
+        if stability_hours is not None:
+            try:
+                parsed_hours = float(stability_hours)
+            except (TypeError, ValueError, OverflowError):
+                config['stability_hours'] = None
+            else:
+                if not math.isfinite(parsed_hours):
+                    config['stability_hours'] = None
         return TestPlanInfo(
             id=value['id'], project_id=value.get('project_id', 'default'), name=value['name'],
             description=value.get('description', ''), jmx_path=value.get('jmx_path', ''),

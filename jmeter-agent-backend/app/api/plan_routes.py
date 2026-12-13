@@ -24,7 +24,10 @@ from app.services.jmeter.environment import ProductionRunNeedsConfirmation
 from app.services.storage import store
 from app.services.execution_lifecycle import active_environment
 from app.services import trial_run
-from app.api.shared import DEFAULT_PROJECT_ID, _approval_needed, _delete_test_plan_from_db, _persist_test_plan, ensure_default_project
+from app.api.shared import (
+    DEFAULT_PROJECT_ID, _approval_needed, _delete_test_plan_from_db, _persist_test_plan,
+    dispose_contained_jmx, ensure_default_project,
+)
 from app.core.text import tr
 
 logger = logging.getLogger(__name__)
@@ -129,9 +132,11 @@ async def get_templates():
 async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str = DEFAULT_PROJECT_ID):
     """生成测试计划（支持指定的项目ID或路径参数）"""
     try:
-        # Ensure project exists
-        if project_id not in store.projects:
+        # Ensure project exists before running generation or writing JMX files
+        if project_id == DEFAULT_PROJECT_ID and project_id not in store.projects:
             await ensure_default_project()
+        if project_id not in store.projects:
+            raise HTTPException(status_code=404, detail="Project not found")
 
         generator = JMXGenerator(model_type=request.ai_model)
 
@@ -166,10 +171,25 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
         if failures or (loaded and loaded['checked'] and not loaded['ok']):
             raise HTTPException(status_code=422, detail=jmx_lint.describe(failures) or tr(f"JMeter 无法加载：{loaded['error']}", f"JMeter cannot load the plan: {loaded['error']}"))
 
-        # Save JMX under project directory
-        plan_id = str(uuid.uuid4())[:8]
-        plan_name = f"{request.test_config.test_type.value}_test_{plan_id}"
-        jmx_path = generator.save_jmx(jmx_content, name=plan_name, project_id=project_id, plan_id=plan_id)
+        # Save JMX under project directory. The id is only 8 hex characters and the file is created
+        # exclusively, so a collision with a plan already on disk cannot overwrite or delete that file.
+        plan_id = None
+        jmx_path = None
+        for _attempt in range(8):
+            candidate = uuid.uuid4().hex[:8]
+            if candidate in store.test_plans:
+                continue
+            plan_name = f"{request.test_config.test_type.value}_test_{candidate}"
+            try:
+                jmx_path = generator.save_jmx(
+                    jmx_content, name=plan_name, project_id=project_id, plan_id=candidate, exclusive=True,
+                )
+            except FileExistsError:
+                continue
+            plan_id = candidate
+            break
+        else:
+            raise HTTPException(status_code=409, detail="Could not reserve a new test plan file")
 
         info = TestPlanInfo(
             id=plan_id,
@@ -183,7 +203,11 @@ async def generate_test_plan(request: GenerateTestPlanRequest, project_id: str =
             endpoints_count=len(request.endpoints) if request.endpoints else 0
         )
 
-        await _persist_test_plan(info)
+        try:
+            await _persist_test_plan(info)
+        except Exception:
+            _release_unregistered_jmx(jmx_path)
+            raise
         return info
     except (HTTPException, ServiceError):
         raise
@@ -231,9 +255,39 @@ async def delete_test_plan(plan_id: str):
         if plan is None:
             raise HTTPException(status_code=404, detail="Test plan not found")
         await _delete_test_plan_from_db(plan_id)
-        if os.path.exists(plan.jmx_path):
-            os.remove(plan.jmx_path)
-    return {"success": True}
+        retained = dispose_contained_jmx(plan.jmx_path)
+    result = {"success": True}
+    if retained:
+        result["retained_paths"] = [retained]
+    return result
+
+
+def _release_unregistered_jmx(path: str | None) -> None:
+    """Remove a file this request created when registration did not keep it.
+
+    A path that still belongs to a registered plan is left alone. Generation opens the destination
+    with O_EXCL, so this never deletes a file that already existed when the request started.
+    """
+    if not path or os.path.islink(path) or not os.path.isfile(path):
+        return
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return
+    for existing in store.test_plans.values():
+        other = getattr(existing, "jmx_path", None)
+        if not other:
+            continue
+        try:
+            if os.path.realpath(other) == real:
+                logger.warning("Kept %s because plan %s is still registered there", path, existing.id)
+                return
+        except OSError:
+            continue
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 @router.put("/test-plans/{plan_id}/tree")
@@ -318,10 +372,18 @@ async def parse_test_plan(plan_id: str):
     if plan_id not in store.test_plans:
         raise HTTPException(status_code=404, detail="Test plan not found")
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
+
+    def _read_and_parse_jmx(path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return parse_jmx(content, allow_file_path=False)
+
     try:
-        return parse_jmx(plan.jmx_path)
+        return await asyncio.to_thread(_read_and_parse_jmx, plan.jmx_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="JMX file not found") from e
     except (ET.ParseError, ValueError) as e:
         raise HTTPException(status_code=400, detail="Invalid JMX file") from e
     except Exception as e:
@@ -336,11 +398,20 @@ async def get_jmx_content(plan_id: str):
         raise HTTPException(status_code=404, detail="Test plan not found")
     
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
-    
-    with open(plan.jmx_path, 'r', encoding='utf-8') as f:
-        content = f.read()
+
+    def _read_jmx(path: str) -> str:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            return raw.decode('utf-16', errors='replace')
+        return raw.decode('utf-8-sig', errors='replace')
+
+    try:
+        content = await asyncio.to_thread(_read_jmx, plan.jmx_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="JMX file not found") from e
     
     return {"content": content}
 
@@ -352,7 +423,7 @@ async def download_test_plan(plan_id: str):
         raise HTTPException(status_code=404, detail="Test plan not found")
     
     plan = store.test_plans[plan_id]
-    if not os.path.exists(plan.jmx_path):
+    if not os.path.isfile(plan.jmx_path):
         raise HTTPException(status_code=404, detail="JMX file not found")
     
     return FileResponse(

@@ -1,6 +1,7 @@
 """Projects and their environments."""
 import logging
 import os
+import stat
 import shutil
 import uuid
 import asyncio
@@ -16,7 +17,7 @@ from app.models.schemas import (
 )
 from app.services.storage import store
 from app.services.execution_lifecycle import default_environments, persist_project
-from app.api.shared import DEFAULT_PROJECT_ID, _persist_project, ensure_default_project
+from app.api.shared import DEFAULT_PROJECT_ID, _persist_project, dispose_contained_jmx, ensure_default_project
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -153,24 +154,93 @@ async def delete_project(project_id: str):
     for execution in executions:
         store.executions.pop(execution.id, None)
     store.projects.pop(project_id, None)
+    plans_root = os.path.realpath(settings.TEST_PLANS_DIR)
+    retained: list[str] = []
     for plan in plans:
-        if os.path.isfile(plan.jmx_path):
-            os.remove(plan.jmx_path)
-    if os.path.exists(project_dir):
-        shutil.rmtree(project_dir, ignore_errors=True)
+        # Unlink failures must not skip report, memory, and WatchGoal cleanup below.
+        left = dispose_contained_jmx(plan.jmx_path)
+        if left:
+            retained.append(left)
+    alias = _directory_alias_kind(project_dir)
+    if alias:
+        link_parent = os.path.realpath(os.path.dirname(os.path.abspath(project_dir)))
+        try:
+            parent_inside = os.path.commonpath([link_parent, plans_root]) == plans_root
+        except ValueError:
+            parent_inside = False
+        if parent_inside:
+            try:
+                if alias == "symlink":
+                    os.unlink(project_dir)
+                else:
+                    os.rmdir(project_dir)
+            except OSError as error:
+                logger.warning('Could not remove project directory alias %s: %s', project_dir, error)
+                if os.path.lexists(project_dir):
+                    retained.append(project_dir)
+        elif os.path.lexists(project_dir):
+            retained.append(project_dir)
+    elif os.path.exists(project_dir):
+        real_proj = os.path.realpath(project_dir)
+        try:
+            inside_proj = real_proj != plans_root and os.path.commonpath([real_proj, plans_root]) == plans_root
+        except ValueError:
+            inside_proj = False
+        if inside_proj:
+            shutil.rmtree(real_proj, ignore_errors=True)
+            if os.path.lexists(project_dir):
+                retained.append(project_dir)
+        else:
+            retained.append(project_dir)
     await _forget_project(project_id, executions)
-    return {"success": True}
+    still_there = [path for path in retained if os.path.lexists(path)]
+    result = {"success": True}
+    if still_there:
+        result["retained_paths"] = still_there
+    return result
+
+
+def _directory_alias_kind(path: str) -> str | None:
+    """'symlink' or 'junction' when the project directory must be removed without following it.
+
+    Python 3.12 has os.path.isjunction. Python 3.11 on Windows does not, and os.path.islink is false
+    for a directory junction, so the reparse tag is checked before any recursive delete.
+    """
+    if os.path.islink(path):
+        return "symlink"
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            return "junction" if is_junction(path) else None
+        except OSError:
+            return None
+    return "junction" if _reparse_junction(path) else None
+
+
+def _reparse_junction(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return bool(reparse_tag == mount_point_tag)
 
 
 async def _forget_project(project_id: str, executions: list):
     """Reports and memory of a deleted project; the project is already gone, so a failure is only logged."""
     reports_root = os.path.realpath(settings.REPORTS_DIR)
+    norm_reports_root = os.path.normcase(reports_root)
     for execution in executions:
         if not execution.report_dir:
             continue
         report_dir = os.path.realpath(execution.report_dir)
+        norm_report_dir = os.path.normcase(report_dir)
         try:
-            inside = report_dir != reports_root and os.path.commonpath([report_dir, reports_root]) == reports_root
+            inside = (
+                norm_report_dir != norm_reports_root
+                and os.path.commonpath([norm_report_dir, norm_reports_root]) == norm_reports_root
+            )
         except ValueError:  # Another drive on Windows: certainly not ours.
             inside = False
         if inside:
@@ -192,16 +262,18 @@ async def _forget_project(project_id: str, executions: list):
                 await session.execute(delete(WatchGoalModel).where(WatchGoalModel.id.in_(goal_ids)))
                 await session.commit()
                 for gid in goal_ids:
-                    goal_runtime._locks.pop(gid, None)
+                    goal_runtime._drop_lock_if_idle(gid)
 
-    for name, forget in (('facts', lambda: fact_ledger.forget_project(project_id, execution_ids)),
-                         ('hypotheses', lambda: hypothesis_ledger.forget_project(project_id, execution_ids)),
-                         ('lessons', lambda: asyncio.to_thread(experience.forget_project, project_id)),
-                         ('watch_goals', _forget_watch_goals)):
-        try:
-            await forget()
-        except Exception as error:
-            logger.warning('Could not remove the %s of deleted project %s: %s', name, project_id, error)
+    cleanup_tasks = (
+        ('facts', fact_ledger.forget_project(project_id, execution_ids)),
+        ('hypotheses', hypothesis_ledger.forget_project(project_id, execution_ids)),
+        ('watch_goals', _forget_watch_goals()),
+        ('lessons', asyncio.to_thread(experience.forget_project, project_id)),
+    )
+    results = await asyncio.gather(*(coro for _, coro in cleanup_tasks), return_exceptions=True)
+    for (name, _), result in zip(cleanup_tasks, results):
+        if isinstance(result, Exception):
+            logger.warning('Could not remove the %s of deleted project %s: %s', name, project_id, result)
 
 
 # ===== Environment CRUD =====

@@ -37,6 +37,77 @@ router = APIRouter()
 MAX_FOLLOW_UP_CONTEXT = 3  # Earlier answers a follow-up question can build on.
 _question_lock = asyncio.Lock()  # One answer saved at a time; saving is a quick write.
 
+def _cached_execution_no_io(execution_id: str):
+    """Read a cached execution (hot or headline) without triggering a synchronous DB load."""
+    cache = store.executions
+    hot_map = getattr(cache, '_hot', None)
+    if isinstance(hot_map, dict) and execution_id in hot_map:
+        return hot_map[execution_id]
+    light_map = getattr(cache, '_light', None)
+    if isinstance(light_map, dict) and execution_id in light_map:
+        return light_map[execution_id]
+    if isinstance(cache, dict):
+        return cache.get(execution_id)
+    return None
+
+
+def _analysis_identity(ai_analysis) -> str:
+    """Canonical fingerprint of the report analysis content (excluding follow-ups/usage)."""
+    if ai_analysis is None:
+        return ''
+    return json.dumps(
+        ai_analysis.model_dump(exclude={'follow_ups', 'fact_check', 'usage'}),
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def _source_analysis_id_from_context(context: str) -> Optional[str]:
+    """Extract the canonical report fingerprint embedded in ``_question_setup`` context."""
+    if not isinstance(context, str) or not context.startswith('{'):
+        return None
+    try:
+        parsed = json.loads(context)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get('report'), dict):
+        return None
+    return json.dumps(parsed['report'], sort_keys=True, ensure_ascii=False, default=str)
+
+
+async def _get_execution_async(execution_id: str, *, allow_headline_fallback: bool = False):
+    """Load full execution asynchronously without blocking the event loop on cold cache misses."""
+    custom_get = getattr(store, '__dict__', {}).get('get_execution')
+    class_get = getattr(type(store), 'get_execution', None)
+    if custom_get is not None and getattr(custom_get, '__func__', None) is not class_get:
+        execution = custom_get(execution_id)
+        if execution is None or not getattr(execution, 'detail_loaded', True):
+            try:
+                execution = await store.get_execution_full(execution_id) or execution
+            except Exception as error:
+                if not allow_headline_fallback:
+                    raise
+                logger.warning(
+                    "Full execution load failed for %s; falling back to cached metadata: %s",
+                    execution_id,
+                    error,
+                )
+                execution = execution or _cached_execution_no_io(execution_id)
+        return execution
+    try:
+        return await store.get_execution_full(execution_id)
+    except Exception as error:
+        if not allow_headline_fallback:
+            raise
+        logger.warning(
+            "Full execution load failed for %s; falling back to cached metadata: %s",
+            execution_id,
+            error,
+        )
+        return _cached_execution_no_io(execution_id)
+
+
 def _naive_utc(dt: Optional[datetime]) -> datetime:
     if dt is None:
         return datetime.min
@@ -85,7 +156,7 @@ async def list_executions(
              if (not project_id or e.project_id == project_id) and (status is None or e.status == status)]
     execs.sort(key=lambda e: _naive_utc(e.start_time), reverse=True)
     # The scan gives headline copies; the rows shown need the whole run (per-request numbers for the verdict).
-    page = [store.get_execution(e.id) or e for e in execs[offset:offset + limit]]
+    page = [(await _get_execution_async(e.id, allow_headline_fallback=True)) or e for e in execs[offset:offset + limit]]
     project_requirements = {}
     for pid in {e.project_id for e in page}:
         try:
@@ -136,15 +207,16 @@ async def list_project_executions(project_id: str, offset: int = Query(0, ge=0),
     # A page at a time: every run of a project, whole, used to be read from the database and returned at once.
     execs = sorted((e for e in store.executions.values() if e.project_id == project_id),
                    key=lambda e: _naive_utc(e.start_time), reverse=True)
-    return [store.get_execution(e.id) or e for e in execs[offset:offset + limit]]
+    return [(await _get_execution_async(e.id, allow_headline_fallback=True)) or e for e in execs[offset:offset + limit]]
 
 
 @router.get("/executions/{execution_id}", response_model=TestExecutionInfo)
 async def get_execution(execution_id: str):
     """获取执行状态"""
-    if execution_id not in store.executions:
+    execution = await _get_execution_async(execution_id, allow_headline_fallback=True)
+    if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
-    return store.executions[execution_id]
+    return execution
 
 
 @router.get("/executions/{execution_id}/junit.xml")
@@ -152,7 +224,7 @@ async def get_execution_junit(execution_id: str):
     """这次运行的 JUnit XML：每个请求一个用例，有失败请求的记为失败，供 CI 展示测试结果"""
     from fastapi.responses import Response
     from app.services.jmeter.junit import junit_xml
-    execution = store.get_execution(execution_id)
+    execution = await _get_execution_async(execution_id, allow_headline_fallback=True)
     if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
     if not execution.summary or not execution.summary.total_requests:
@@ -178,7 +250,7 @@ async def get_execution_pr_comment(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    exe = store.get_execution(execution_id)
+    exe = await _get_execution_async(execution_id, allow_headline_fallback=True)
     if exe is None:
         raise HTTPException(status_code=404, detail=f"Execution not found: {execution_id}")
     if not exe.summary or not exe.summary.total_requests:
@@ -299,10 +371,9 @@ async def cancel_execution(execution_id: str):
 @router.get("/executions/{execution_id}/report", response_model=TestReport)
 async def get_report(execution_id: str):
     """获取测试报告"""
-    if execution_id not in store.executions:
+    execution = await _get_execution_async(execution_id, allow_headline_fallback=True)
+    if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
-    
-    execution = store.executions[execution_id]
     # Reports are available for completed, failed, and cancelled executions
     # so users can inspect partial results and logs.
     if execution.status not in (
@@ -397,7 +468,7 @@ async def _question_setup(execution_id: str, request: RunQuestion):
         evidence = await AnalysisAgent.resolve_execution(execution_id)
     except AnalysisExecutionError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
-    execution = store.get_execution(execution_id)
+    execution = await _get_execution_async(execution_id)
     if execution is None or execution.ai_analysis is None:
         raise HTTPException(status_code=409, detail="This run has no analysis to ask about")
     if execution.report_status == 'running':
@@ -413,15 +484,27 @@ async def _question_setup(execution_id: str, request: RunQuestion):
     return evidence, context, agent
 
 
-async def _save_answer(execution_id: str, question: str, result, used: dict) -> dict:
+async def _save_answer(
+    execution_id: str,
+    question: str,
+    result,
+    used: dict,
+    *,
+    source_analysis_id: Optional[str] = None,
+) -> dict:
     validation = (result.analysis or {}).get('validation') or {}
     answer = {'question': question, 'answer': result.output, 'asked_at': datetime.now().isoformat(),
               'mismatches': validation.get('mismatches') or [],
               'corrected_from': (result.analysis or {}).get('corrected_from') or 0, 'usage': used}
     async with _question_lock:
         # Read again: the run may have been deleted or re-analysed while the model was answering.
-        current = store.get_execution(execution_id)
-        if current is None or current.ai_analysis is None or current.report_status == 'running':
+        current = await _get_execution_async(execution_id)
+        if (
+            current is None
+            or current.ai_analysis is None
+            or current.report_status == 'running'
+            or (source_analysis_id is not None and _analysis_identity(current.ai_analysis) != source_analysis_id)
+        ):
             raise HTTPException(status_code=409, detail="The run or its analysis changed while answering; ask again")
         execution = current.model_copy(deep=True)
         execution.ai_analysis.follow_ups.append(answer)
@@ -452,6 +535,7 @@ QUESTION_TOOLS = {
 async def ask_about_execution_stream(execution_id: str, request: RunQuestion, lang: str = 'zh-CN'):
     """追问，并以 SSE 报告进度；最后一条是保存好的问答（step=answer）或错误（step=error）"""
     evidence, context, agent = await _question_setup(execution_id, request)
+    source_analysis_id = _source_analysis_id_from_context(context)
     en = lang == 'en'
 
     def progress(event):
@@ -491,11 +575,15 @@ async def ask_about_execution_stream(execution_id: str, request: RunQuestion, la
                 payload = {'step': 'error', 'message': (result.error if result else None) or 'The model did not answer'}
             else:
                 try:
-                    payload = {'step': 'answer', 'answer': await _save_answer(execution_id, request.question, result, used)}
+                    save_kwargs = {'source_analysis_id': source_analysis_id} if source_analysis_id is not None else {}
+                    payload = {'step': 'answer', 'answer': await _save_answer(execution_id, request.question, result, used, **save_kwargs)}
                 except (HTTPException, ServiceError) as error:
                     payload = {'step': 'error', 'message': error.detail}
                 except LookupError as error:
                     payload = {'step': 'error', 'message': str(error)}
+                except Exception as error:
+                    logger.exception("Failed to save follow-up answer for execution %s", execution_id)
+                    payload = {'step': 'error', 'message': str(error) or type(error).__name__}
             yield f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
@@ -507,10 +595,16 @@ async def get_execution_log(
     lines: int = Query(100, ge=1, le=10000),
 ):
     """获取执行日志"""
-    if execution_id not in store.executions:
+    execution = await _get_execution_async(execution_id, allow_headline_fallback=True)
+    if execution is None:
+        cache = store.executions
+        light_map = getattr(cache, '_light', None)
+        if isinstance(light_map, dict):
+            execution = light_map.get(execution_id)
+        elif isinstance(cache, dict):
+            execution = cache.get(execution_id)
+    if execution is None:
         raise HTTPException(status_code=404, detail="Execution not found")
-    
-    execution = store.executions[execution_id]
     if not execution.log_path or not os.path.exists(execution.log_path):
         return {"log": "No log available"}
     

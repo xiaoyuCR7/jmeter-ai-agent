@@ -1,6 +1,8 @@
 """Agent tools for JMeter test execution and report analysis."""
 
 import os
+import stat
+import threading
 import asyncio
 import logging
 from typing import Optional
@@ -177,7 +179,10 @@ async def get_execution_status(execution_id: str, include_details: bool = False)
     """
     from app.services.evidence import _load_generator
     from app.services.storage import store
-    execution = store.get_execution(execution_id)
+    try:
+        execution = await store.get_execution_full(execution_id)
+    except Exception:
+        execution = store.get_execution(execution_id)
     if execution is None:
         return {"error": f"Execution not found: {execution_id}", "execution_id": execution_id}
     summary_dict = execution.summary.model_dump() if execution.summary else None
@@ -237,6 +242,43 @@ async def parse_jtl_report(jtl_path: str) -> dict:
         return {"error": str(e)}
 
 
+_ALLOWED_LOG_EXTENSIONS = (".log", ".txt", ".out", ".err")
+
+
+def _open_readonly_log_fd(path: str) -> int:
+    """Open a log file read-only; on Windows include FILE_SHARE_DELETE so cleanup is never blocked."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x00000080
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        handle = kernel32.CreateFileW(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError()
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except Exception:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            raise
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    return os.open(path, open_flags)
+
+
 async def read_test_log(log_path: str, lines: int = 100) -> dict:
     """Read the tail of a JMeter test log file.
 
@@ -245,15 +287,64 @@ async def read_test_log(log_path: str, lines: int = 100) -> dict:
         lines: Number of lines to read from the end.
     """
     try:
+        _report_parser._validate_tail_lines(lines)
         from app.core.config import safe_path
         log_path = safe_path(log_path)
     except ValueError as e:
         return {"error": str(e), "log": ""}
 
-    if not os.path.exists(log_path):
-        return {"error": f"Log file not found: {log_path}", "log": ""}
+    if os.path.splitext(log_path)[1].lower() not in _ALLOWED_LOG_EXTENSIONS:
+        return {"error": f"Not a supported log file: {log_path}", "log": ""}
 
-    content = _report_parser.read_log(log_path, lines)
+    try:
+        fd = _open_readonly_log_fd(log_path)
+    except OSError as e:
+        return {"error": str(e), "log": ""}
+
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return {"error": f"Log file not found: {log_path}", "log": ""}
+        stream = os.fdopen(fd, "rb")
+    except OSError as e:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return {"error": str(e), "log": ""}
+
+    close_lock = threading.Lock()
+    worker_claimed = False
+
+    def _read_and_close() -> str:
+        nonlocal worker_claimed
+        with close_lock:
+            if worker_claimed:
+                return ""
+            worker_claimed = True
+        try:
+            return _report_parser._read_log_stream(stream, lines)
+        finally:
+            stream.close()
+
+    def _close_if_unclaimed() -> None:
+        nonlocal worker_claimed
+        should_close = False
+        with close_lock:
+            if not worker_claimed:
+                worker_claimed = True
+                should_close = True
+        if should_close:
+            stream.close()
+
+    try:
+        content = await asyncio.to_thread(_read_and_close)
+    except (ValueError, OSError) as e:
+        _close_if_unclaimed()
+        return {"error": str(e), "log": ""}
+    except BaseException:
+        _close_if_unclaimed()
+        raise
     return {"log": content, "line_count": len(content.splitlines())}
 
 

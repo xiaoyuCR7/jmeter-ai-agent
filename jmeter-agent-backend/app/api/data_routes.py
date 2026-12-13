@@ -198,7 +198,11 @@ async def list_data_files(
     else:
         search_dirs = []
         if os.path.exists(base_dir):
-            for item in os.listdir(base_dir):
+            try:
+                base_items = os.listdir(base_dir)
+            except FileNotFoundError:
+                base_items = []
+            for item in base_items:
                 item_path = os.path.join(base_dir, item)
                 if os.path.isdir(item_path):
                     try:
@@ -212,7 +216,11 @@ async def list_data_files(
         if not os.path.isdir(search_dir):
             continue
         pid = os.path.basename(search_dir)
-        for fname in os.listdir(search_dir):
+        try:
+            fnames = os.listdir(search_dir)
+        except FileNotFoundError:
+            continue
+        for fname in fnames:
             if fname.endswith(".csv"):
                 try:
                     fpath = _data_path(os.path.join(search_dir, fname))

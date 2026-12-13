@@ -1,9 +1,11 @@
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
+from xml.parsers.expat import ExpatError
 import hashlib
 import json
 import math
 import os
+import copy
 import re
 import uuid
 from dataclasses import dataclass
@@ -105,17 +107,21 @@ def normalize_scenario(endpoints: List[APIEndpoint]) -> List[APIEndpoint]:
     each time. A value nothing reads only costs the extractor.
     """
     used = json.dumps([ep.model_dump(exclude={"extractions"}) for ep in endpoints], ensure_ascii=False)
-    names, seen = {}, {}
+    resolved_names: list[str] = []
+    first_name_map: dict[str, str] = {}
+    seen: dict[str, int] = {}
     for endpoint in endpoints:
         label = static_label(f"{endpoint.method.upper()} {endpoint.path.split('?')[0]}")
         seen[label] = seen.get(label, 0) + 1
-        names[endpoint.name] = label if seen[label] == 1 else f"{label} #{seen[label]}"
+        resolved = label if seen[label] == 1 else f"{label} #{seen[label]}"
+        resolved_names.append(resolved)
+        first_name_map.setdefault(endpoint.name, resolved)
     return [endpoint.model_copy(update={
-        "name": names[endpoint.name],
-        "depends_on": [names.get(name, name) for name in endpoint.depends_on or []],
+        "name": resolved,
+        "depends_on": [first_name_map.get(name, name) for name in endpoint.depends_on or []],
         "extractions": [rule for rule in endpoint.extractions or [] if "${" + rule.ref_name + "}" in used
                         or f'"variable_name": "{rule.ref_name}"' in used],
-    }) for endpoint in endpoints]
+    }) for endpoint, resolved in zip(endpoints, resolved_names)]
 
 
 def _parse_scenario(response: str) -> Scenario:
@@ -241,13 +247,18 @@ class JMXGenerator:
             if endpoint.phase == "once_per_user":
                 target = self._create_once_only_controller(target, endpoint.name)
             if endpoint.weight and endpoint.weight < 100:
-                # Adjacent requests of one weight are one branch: a purchase funnel runs whole or not at all.
-                if endpoint.weight != shared_weight or target is not parent:
-                    shared = self._create_throughput_controller(target, endpoint.name, endpoint.weight)
-                    shared_weight = endpoint.weight
-                target = shared
+                if target is not parent:
+                    # Keep weighted once_per_user controllers isolated from subsequent iteration branches.
+                    target = self._create_throughput_controller(target, endpoint.name, endpoint.weight)
+                    shared, shared_weight = None, None
+                else:
+                    # Adjacent requests of one weight are one branch: a purchase funnel runs whole or not at all.
+                    if endpoint.weight != shared_weight or shared is None:
+                        shared = self._create_throughput_controller(target, endpoint.name, endpoint.weight)
+                        shared_weight = endpoint.weight
+                    target = shared
             else:
-                shared_weight = None
+                shared, shared_weight = None, None
             self._add_endpoint(target, endpoint, base, think_time)
 
     def _add_endpoint(self, parent: ET.Element, endpoint, base, think_time: int):
@@ -313,8 +324,17 @@ class JMXGenerator:
             name = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16] + ".csv"
             path = os.path.join(data_dir, name)
             os.makedirs(data_dir, exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="") as stream:
-                stream.write(content)
+            tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8", newline="") as stream:
+                    stream.write(content)
+                os.replace(tmp_path, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
             return path
         path = safe_path(os.path.join(data_dir, csv_file.filename or ""), [data_dir])
         if not csv_file.filename or not os.path.isfile(path):
@@ -327,8 +347,11 @@ class JMXGenerator:
         self._create_listeners(test_plan_hash)
 
         # Pretty print
-        rough_string = ET.tostring(root, encoding="unicode")
-        reparsed = minidom.parseString(rough_string)
+        try:
+            rough_string = ET.tostring(root, encoding="unicode")
+            reparsed = minidom.parseString(rough_string)
+        except (ExpatError, TypeError, ValueError) as exc:
+            raise ValueError(f"Generated JMX is not valid XML: {exc}") from exc
         pretty = reparsed.toprettyxml(indent="  ")
         # Remove empty lines
         lines = [line for line in pretty.split("\n") if line.strip()]
@@ -797,11 +820,22 @@ class JMXGenerator:
 
     def _create_header_extractor(self, parent: ET.Element, extraction):
         """Extract a value from a response header (uses Regex Extractor in header mode)."""
-        extraction.target_field = "headers"
-        extraction.expression = extraction.expression or "(.+)"
-        extraction.template = "$1$"
-        extraction.match_number = 1
-        self._create_regex_extractor(parent, extraction)
+        if hasattr(extraction, "model_copy"):
+            header_ext = extraction.model_copy(
+                update={
+                    "target_field": "headers",
+                    "expression": extraction.expression or "(.+)",
+                    "template": "$1$",
+                    "match_number": 1,
+                }
+            )
+        else:
+            header_ext = copy.copy(extraction)
+            header_ext.target_field = "headers"
+            header_ext.expression = extraction.expression or "(.+)"
+            header_ext.template = "$1$"
+            header_ext.match_number = 1
+        self._create_regex_extractor(parent, header_ext)
 
     # ── Request Correlation: Binding Resolution ─────────────
 
@@ -830,52 +864,59 @@ class JMXGenerator:
         if not endpoints:
             return []
 
-        ep_map = {ep.name: ep for ep in endpoints}
-        # name → index for stable ordering tie-breaker
-        name_to_order = {
-            ep.name: ep.order_hint if ep.order_hint is not None else i
-            for i, ep in enumerate(endpoints)
-        }
+        name_to_indices: dict[str, list[int]] = {}
+        for i, ep in enumerate(endpoints):
+            name_to_indices.setdefault(ep.name, []).append(i)
 
-        # Build dependency graph
-        in_degree = {ep.name: 0 for ep in endpoints}
-        dependents = {ep.name: [] for ep in endpoints}
-        for ep in endpoints:
+        # (order_hint or position, position) for deterministic tie-breaking
+        order_key = [
+            (ep.order_hint if ep.order_hint is not None else i, i)
+            for i, ep in enumerate(endpoints)
+        ]
+
+        # Build dependency graph indexed by list position so duplicate names are never dropped
+        in_degree = [0] * len(endpoints)
+        dependents: list[list[int]] = [[] for _ in endpoints]
+        for i, ep in enumerate(endpoints):
+            seen_deps: set[int] = set()
             for dep in (ep.depends_on or []):
-                if dep in ep_map:
-                    in_degree[ep.name] += 1
-                    dependents[dep].append(ep.name)
+                for dep_idx in name_to_indices.get(dep, ()):
+                    if dep_idx in seen_deps:
+                        continue
+                    seen_deps.add(dep_idx)
+                    in_degree[i] += 1
+                    dependents[dep_idx].append(i)
 
         # Start with endpoints that have no dependencies
         queue = sorted(
-            [ep for ep in endpoints if in_degree[ep.name] == 0],
-            key=lambda e: name_to_order.get(e.name, 999),
+            [i for i in range(len(endpoints)) if in_degree[i] == 0],
+            key=lambda idx: order_key[idx],
         )
         result = []
-        placed = set()
+        placed: set[int] = set()
 
         while queue:
-            ep = queue.pop(0)
-            result.append(ep)
-            placed.add(ep.name)
-            for dep_name in dependents.get(ep.name, []):
-                in_degree[dep_name] -= 1
-                if in_degree[dep_name] == 0 and dep_name not in placed:
-                    queue.append(ep_map[dep_name])
-            queue.sort(key=lambda e: name_to_order.get(e.name, 999))
+            idx = queue.pop(0)
+            result.append(endpoints[idx])
+            placed.add(idx)
+            for dep_idx in dependents[idx]:
+                in_degree[dep_idx] -= 1
+                if in_degree[dep_idx] == 0 and dep_idx not in placed:
+                    queue.append(dep_idx)
+            queue.sort(key=lambda i: order_key[i])
 
         # Append any remaining endpoints (cycle detected); keep deterministic order
         remaining = sorted(
-            [ep for ep in endpoints if ep.name not in placed],
-            key=lambda e: name_to_order.get(e.name, 999),
+            [i for i in range(len(endpoints)) if i not in placed],
+            key=lambda idx: order_key[idx],
         )
         if remaining:
             import logging
             logging.getLogger(__name__).warning(
                 "Circular dependency detected among endpoints: %s",
-                [ep.name for ep in remaining]
+                [endpoints[i].name for i in remaining]
             )
-            result.extend(remaining)
+            result.extend(endpoints[i] for i in remaining)
 
         return result
 
@@ -933,7 +974,7 @@ class JMXGenerator:
     def _resolve_header_bindings(self, endpoint) -> dict:
         """Return per-endpoint headers that include variable-based auth tokens."""
         if not endpoint.bindings:
-            return endpoint.headers or {}
+            return dict(endpoint.headers or {})
 
         headers = dict(endpoint.headers or {})
         for binding in endpoint.bindings:
@@ -1074,7 +1115,8 @@ class JMXGenerator:
         ET.SubElement(parent, "hashTree")
     
     def save_jmx(self, content: str, name: Optional[str] = None,
-                 project_id: Optional[str] = None, plan_id: Optional[str] = None) -> str:
+                 project_id: Optional[str] = None, plan_id: Optional[str] = None,
+                 exclusive: bool = False) -> str:
         """保存JMX文件，返回文件路径。
 
         Args:
@@ -1096,9 +1138,32 @@ class JMXGenerator:
 
         project_dir = os.path.join(settings.TEST_PLANS_DIR, project_id)
         filepath = os.path.join(project_dir, filename)
-        if os.path.dirname(os.path.realpath(filepath)) != os.path.realpath(project_dir):
+        project_root = os.path.realpath(project_dir)
+        if exclusive:
+            # Resolve the parent only. A symlink leaf must raise FileExistsError from O_EXCL so the
+            # caller can try another id, not ValueError from following that leaf out of the project.
+            parent = os.path.dirname(os.path.abspath(filepath))
+            outside = os.path.realpath(parent) != project_root
+        else:
+            outside = os.path.dirname(os.path.realpath(filepath)) != project_root
+        if outside:
             raise ValueError('JMX filename must remain within its project')
         os.makedirs(project_dir, exist_ok=True)
+
+        if exclusive:
+            # Fail if the name already exists, including a symlink, so a generated id cannot replace
+            # another plan's file. A partial write is removed because this request created it.
+            fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            except Exception:
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                raise
+            return filepath
 
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(content)

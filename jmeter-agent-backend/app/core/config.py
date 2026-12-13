@@ -9,6 +9,9 @@ import tempfile
 
 logger = logging.getLogger(__name__)
 
+# prune() refuses a larger window (timedelta / policy cap). Startup uses the same bound.
+MAX_REPORTS_RETENTION_DAYS = 36500
+
 # 路径配置文件
 PATHS_CONFIG_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "paths_config.json")
 
@@ -173,7 +176,9 @@ class Settings(BaseSettings):
     JMETER_MAX_OUTPUT_MB: int = 10240  # stop a run whose report directory grows past this; 0 = no limit
     # Remove the HTML dashboard (about 3 MB each) of runs that ended more than this many days ago; 0 keeps
     # everything. The summary, AI report, logs and history stay. See services/report_retention.py.
-    REPORTS_RETENTION_DAYS: int = Field(default=0, ge=0)
+    # prune() refuses values above MAX_REPORTS_RETENTION_DAYS, so startup rejects them too. Otherwise the
+    # scheduler would log a skip on every pass while storage usage still showed the setting as if it were in effect.
+    REPORTS_RETENTION_DAYS: int = Field(default=0, ge=0, le=MAX_REPORTS_RETENTION_DAYS)
     REPORTS_RETENTION_INCLUDE_JTL: bool = False  # Also remove those runs' raw result.jtl
 
     # Resource monitoring thresholds (CPU/memory usage %)

@@ -20,7 +20,7 @@
       <el-button type="danger" plain :loading="stopping" :disabled="!stoppable" @click="stop">{{ L('停止运行', 'Stop run') }}</el-button>
     </header>
 
-    <el-progress v-if="live?.planned_seconds" :percentage="live.progress" :stroke-width="6" :show-text="false" class="bar" />
+    <el-progress v-if="live?.planned_seconds" :percentage="progressPct" :stroke-width="6" :show-text="false" class="bar" />
 
     <div v-if="!live?.available || !points.length" class="waiting">
       <el-icon class="is-loading"><Loading /></el-icon>
@@ -97,8 +97,13 @@ let polling = false  // Only when the stream is unavailable or was cut off.
 let stream: AbortController | undefined
 let confirmingStop = false
 let stopSeq = 0
+let pollSeq = 0
 
 // The newest bucket is still filling; drawing it would show a false drop at the end of every line.
+const progressPct = computed(() => {
+  const raw = Number(live.value?.progress)
+  return Number.isFinite(raw) ? Math.min(100, Math.max(0, Math.round(raw))) : 0
+})
 const points = computed(() => (live.value?.series || []).filter(point => !point.partial))
 const stoppable = computed(() => live.value?.status === 'running' || live.value?.status === 'pending')
 const stateText = computed(() => ({ pending: L('排队中', 'Queued'), running: L('运行中', 'Running') } as Record<string, string>)[live.value?.status || ''] || live.value?.status || '')
@@ -127,7 +132,7 @@ const kpis = computed(() => {
     { label: L('当前 P95', 'P95 now'), value: `${w.p95} ms`, sub: L(`当前平均 ${w.avg} ms`, `avg ${w.avg} ms now`), tone: '' },
     { label: L('当前错误率', 'Errors now'), value: `${w.error_rate}%`, sub: L(`全程 ${total.error_rate}%`, `${total.error_rate}% overall`), tone: errorTone },
     { label: L('活跃线程', 'Active threads'), value: String(total.threads), sub: planned ? L(`计划 ${planned}`, `${planned} planned`) : '', tone: '' },
-    { label: L('累计请求', 'Requests'), value: total.requests.toLocaleString(), sub: L(`失败 ${total.errors.toLocaleString()}`, `${total.errors.toLocaleString()} failed`), tone: '' },
+    { label: L('累计请求', 'Requests'), value: (total.requests ?? 0).toLocaleString(), sub: L(`失败 ${(total.errors ?? 0).toLocaleString()}`, `${(total.errors ?? 0).toLocaleString()} failed`), tone: '' },
   ]
 })
 
@@ -183,23 +188,28 @@ function show(data: LiveRun) {
 // One read of the current numbers; repeats itself only while polling stands in for the stream.
 async function poll() {
   clearTimeout(timer)
+  const seq = ++pollSeq
   const targetId = props.executionId
   const activeStream = stream
   try {
     const { data } = await api.getExecutionLive(targetId)
-    if (disposed || ended || props.executionId !== targetId || stream !== activeStream) return
+    if (disposed || ended || seq !== pollSeq || props.executionId !== targetId || stream !== activeStream) return
     show(data)
   } catch {
     // A missed poll is retried on the next tick.
   }
-  if (disposed || ended || props.executionId !== targetId || stream !== activeStream) return
-  if (polling) timer = setTimeout(poll, POLL_MS)
+  if (disposed || ended || seq !== pollSeq || props.executionId !== targetId || stream !== activeStream) return
+  if (polling) {
+    clearTimeout(timer)
+    timer = setTimeout(poll, POLL_MS)
+  }
 }
 
 // The server pushes the numbers when they change. If the stream cannot be opened or breaks before the
 // run ends (an old backend, a proxy that buffers), polling takes over, so the panel never goes stale.
 async function watchRun() {
   stream?.abort()
+  pollSeq += 1
   clearTimeout(timer)
   const controller = new AbortController()
   stream = controller
@@ -255,6 +265,7 @@ watch(() => props.executionId, () => {
 onUnmounted(() => {
   disposed = true
   stopSeq += 1
+  pollSeq += 1
   clearTimeout(timer)
   stream?.abort()
 })

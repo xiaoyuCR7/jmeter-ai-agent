@@ -53,12 +53,12 @@
               <span v-if="project.description" class="desc" :title="project.description">{{ project.description }}</span>
             </div>
           </div>
-          <el-button type="primary" @click="router.push(`/projects/${project.id}/test-plans/create`)">
+          <el-button type="primary" @click="router.push(`/projects/${encodeURIComponent(project.id)}/test-plans/create`)">
             <el-icon><Plus /></el-icon> {{ L('新建测试计划', 'New test plan') }}
           </el-button>
         </header>
 
-        <el-tabs :model-value="tab" class="workspace-tabs" @tab-change="(name: any) => router.push(`/projects/${project!.id}/${name}`)">
+        <el-tabs :model-value="tab" class="workspace-tabs" @tab-change="(name: any) => router.push(`/projects/${encodeURIComponent(project!.id)}/${name}`)">
           <el-tab-pane v-for="item in tabs" :key="item.name" :name="item.name" :label="item.label" />
         </el-tabs>
 
@@ -142,7 +142,7 @@ const tabs = computed(() => [
 ])
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  return kw ? projects.value.filter(p => p.name.toLowerCase().includes(kw)) : projects.value
+  return kw ? projects.value.filter(p => (p.name || '').toLowerCase().includes(kw)) : projects.value
 })
 
 function readListOpen() {
@@ -180,7 +180,7 @@ function ensureSelection() {
   if (loading.value || !projects.value.length || project.value) return
   const last = readLastProject()
   const target = projects.value.find(p => p.id === last) || projects.value[0]
-  router.replace(`/projects/${target.id}`)
+  router.replace(`/projects/${encodeURIComponent(target.id)}`)
 }
 
 watch([projectId, projects], ensureSelection)
@@ -189,7 +189,7 @@ watch(projectId, id => {
   try { localStorage.setItem(LAST_PROJECT_KEY, id) } catch { /* storage unavailable */ }
 }, { immediate: true })
 
-const select = (id: string) => router.push(`/projects/${id}/${tab.value}`)
+const select = (id: string) => router.push(`/projects/${encodeURIComponent(id)}/${tab.value}`)
 
 const pickProject = (command: string) => command === NEW_PROJECT ? openCreate() : select(command)
 
@@ -215,7 +215,8 @@ async function create() {
     createVisible.value = false
     await loadProjects()
     if (disposed) return
-    router.push(`/projects/${res.data?.id || res.data}/requirements`)
+    const createdId = typeof res.data === 'string' ? res.data : res.data?.id
+    router.push(createdId ? `/projects/${encodeURIComponent(createdId)}/requirements` : '/projects')
   } catch (e: any) {
     if (!disposed) {
       ElMessage.error(e.response?.data?.detail || L('创建失败', 'Create failed'))

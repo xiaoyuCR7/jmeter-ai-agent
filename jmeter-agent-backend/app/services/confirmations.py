@@ -281,6 +281,148 @@ def _redact_arguments_for_storage(arguments: dict) -> dict:
     return _redact_dict(arguments)
 
 
+def _header_is_sensitive(name: str) -> bool:
+    """Header names that carry credentials, including hyphenated forms such as Api-Key."""
+    if _is_sensitive_key(name):
+        return True
+    normalized = str(name).replace('-', '_')
+    return normalized != str(name) and _is_sensitive_key(normalized)
+
+
+def _header_value_is_credential(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    lowered = value.lstrip().lower()
+    return lowered.startswith('bearer ') or lowered.startswith('basic ')
+
+
+# `key` is a credential name on its own. It is not a substring match: `keyword` stays visible.
+_QUERY_EXACT_CREDENTIALS = frozenset({'key'})
+_PATH_TOKEN_CHARS = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+-')
+
+
+def _query_name_is_secret(name: str) -> bool:
+    stripped = str(name).strip().lower()
+    return stripped in _QUERY_EXACT_CREDENTIALS or _is_sensitive_key(stripped)
+
+
+def _preview_query(query: str) -> str:
+    """Keep selectors. A bare name and the same name with an empty value stay different.
+
+    ``parse_qsl`` collapses ``checkout`` and ``checkout=`` into one empty value, so this splits
+    on ``&`` and keeps the ``=`` only when the original piece had one.
+    """
+    from urllib.parse import quote, unquote_plus
+    pieces = []
+    for part in query.split('&'):
+        if part == '':
+            pieces.append('')
+            continue
+        if '=' in part:
+            raw_key, raw_val = part.split('=', 1)
+            name = unquote_plus(raw_key)
+            value = unquote_plus(raw_val)
+            shown = '<redacted>' if value != '' and _query_name_is_secret(name) else quote(value, safe='')
+            pieces.append(f'{quote(name, safe="")}={shown}')
+        else:
+            pieces.append(quote(unquote_plus(part), safe=''))
+    return '&'.join(pieces)
+
+
+def _path_segment_is_credential(segment: str) -> bool:
+    """Long or mixed letter/digit tokens, such as a Slack webhook secret. Words like ``pager`` stay."""
+    if not segment or segment in {'.', '..'}:
+        return False
+    if any(char not in _PATH_TOKEN_CHARS for char in segment):
+        return False
+    if len(segment) >= 16:
+        return True
+    return len(segment) >= 8 and any(char.isalpha() for char in segment) and any(char.isdigit() for char in segment)
+
+
+def _preview_callback_path(path: str) -> str:
+    """Keep readable path segments. Replace a credential segment with a short hash so two secrets differ."""
+    from urllib.parse import unquote
+    shown = []
+    for segment in path.split('/'):
+        decoded = unquote(segment)
+        if segment and _path_segment_is_credential(decoded):
+            digest = hashlib.sha256(decoded.encode('utf-8')).hexdigest()[:8]
+            shown.append(f'<redacted:{digest}>')
+        else:
+            shown.append(segment)
+    return '/'.join(shown)
+
+
+def _preview_http_url(url: str, *, callback: bool) -> str:
+    """scheme://host[:port] plus a path and non-secret query. Userinfo and fragments stay hidden."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit((url or '').strip())
+    except ValueError:
+        return '<redacted>'
+    if not parts.scheme or not parts.hostname:
+        return '<redacted>'
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        return '<redacted>'
+    netloc = f'{host}:{port}' if port is not None else host
+    path = _preview_callback_path(parts.path) if callback else parts.path
+    preview = f'{parts.scheme}://{netloc}{path}'
+    if parts.query:
+        preview = f'{preview}?{_preview_query(parts.query)}'
+    return preview
+
+
+def _preview_url(url: str) -> str:
+    return _preview_http_url(url, callback=False)
+
+
+def _preview_callback_url(url: str) -> str:
+    return _preview_http_url(url, callback=True)
+
+
+def _redact_for_preview(value):
+    """What the local approval dialog may show.
+
+    Persisted tickets keep ``_redact_arguments_for_storage`` (callback origin only, every header
+    value, no query). The dialog still has to tell two requests apart, so non-secret selectors stay:
+    URL paths and query keys, readable callback paths, and header values that are not credentials.
+    A callback path segment that looks like a token is replaced by a short hash of that segment.
+    """
+    if isinstance(value, dict):
+        return _redact_dict_for_preview(value)
+    if isinstance(value, list):
+        return [_redact_for_preview(item) for item in value]
+    return value
+
+
+def _redact_dict_for_preview(mapping: dict) -> dict:
+    sanitized = {}
+    for key, val in mapping.items():
+        key_str = str(key)
+        low = key_str.lower()
+        if low == 'callback_url' and isinstance(val, str) and val.strip():
+            sanitized[key] = _preview_callback_url(val)
+        elif low in ('target_url', 'base_url', 'url') and isinstance(val, str) and val.strip():
+            sanitized[key] = _preview_url(val)
+        elif _is_sensitive_key(key_str):
+            sanitized[key] = '<redacted>' if val not in (None, '') else val
+        elif low in ('headers', 'custom_headers') and isinstance(val, dict):
+            shown = {}
+            for h_key, h_val in val.items():
+                if h_val not in (None, '') and (_header_is_sensitive(str(h_key)) or _header_value_is_credential(h_val)):
+                    shown[h_key] = '<redacted>'
+                else:
+                    shown[h_key] = h_val
+            sanitized[key] = shown
+        else:
+            sanitized[key] = _redact_for_preview(val)
+    return sanitized
+
+
 class ConfirmationManager:
     def __init__(self, timeout_seconds=120.0, max_pending=128):
         self.timeout_seconds = timeout_seconds
@@ -300,8 +442,8 @@ class ConfirmationManager:
         request_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = {
-            'id': request_id, 'tool': tool_name, 'arguments': copy.deepcopy(arguments),
-            'details': copy.deepcopy(details) if details else None,
+            'id': request_id, 'tool': tool_name, 'arguments': _redact_for_preview(arguments),
+            'details': _redact_for_preview(details) if details else None,
             'source': confirmation_source.get(), 'project': _project_of(arguments, tool_name),
             'expires_at': time.time() + self.timeout_seconds, 'future': future,
         }

@@ -249,7 +249,7 @@
           </template>
           <template #extra>
             <el-button type="primary" :loading="executing" @click="executePlan">{{ t('createPlan.runNow') }}</el-button>
-            <el-button @click="router.push(projectId ? `/projects/${projectId}/plans` : '/projects')">{{ t('createPlan.backToList') }}</el-button>
+            <el-button @click="router.push(projectId ? `/projects/${encodeURIComponent(projectId)}/plans` : '/projects')">{{ t('createPlan.backToList') }}</el-button>
           </template>
         </el-result>
       </div>
@@ -310,7 +310,7 @@ const loadTemplates = async () => {
   try {
     const res = await api.getTemplates()
     if (disposed) return
-    templates.value = res.data || []
+    templates.value = Array.isArray(res.data) ? res.data : []
   } catch {
     if (!disposed) templates.value = []
   }
@@ -491,18 +491,24 @@ const generatePlan = async () => {
   }
 }
 
+let executeSeq = 0
 const executePlan = async () => {
   if (executing.value || !generatedPlan.value) return
+  const seq = ++executeSeq
+  const targetProjectId = projectId.value
+  const targetPlanId = generatedPlan.value.id
   executing.value = true
   try {
-    await api.executeTest(generatedPlan.value.id, form.value.ai_model || undefined)
-    if (disposed) return
+    await api.executeTest(targetPlanId, form.value.ai_model || undefined)
+    if (disposed || seq !== executeSeq || projectId.value !== targetProjectId) return
     ElMessage.success(t('createPlan.message.runStarted'))
-    router.push(projectId.value ? { path: '/executions', query: { projectId: projectId.value } } : '/executions')
+    router.push(targetProjectId ? { path: '/executions', query: { projectId: targetProjectId } } : '/executions')
   } catch (e: any) {
-    if (!disposed) ElMessage.error(e.response?.data?.detail || t('createPlan.message.runFailed'))
+    if (!disposed && seq === executeSeq && projectId.value === targetProjectId) {
+      ElMessage.error(e.response?.data?.detail || t('createPlan.message.runFailed'))
+    }
   } finally {
-    if (!disposed) executing.value = false
+    if (!disposed && seq === executeSeq) executing.value = false
   }
 }
 
@@ -561,8 +567,10 @@ async function applyRequirementLoadProfile() {
 watch(projectId, (nextProjectId, prevProjectId) => {
   if (nextProjectId !== prevProjectId) {
     generateSeq++
+    executeSeq++
     generatedPlan.value = null
     generating.value = false
+    executing.value = false
     loadProjectBaseUrl()
     applyRequirementLoadProfile()
   }
@@ -571,6 +579,7 @@ watch(projectId, (nextProjectId, prevProjectId) => {
 onUnmounted(() => {
   disposed = true
   generateSeq++
+  executeSeq++
   projectBaseUrlSeq++
   requirementProfileSeq++
 })

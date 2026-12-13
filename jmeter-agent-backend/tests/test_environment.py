@@ -138,7 +138,9 @@ async def test_a_run_snapshots_the_environment_and_records_which_one_it_used(env
     execution = await prepared_with(env, config)
     snapshot = open(execution.jmx_path, 'rb').read()
     assert b'staging.shop.com' in snapshot and env.path.read_bytes() == PLAN  # The plan file is untouched.
-    assert execution.source_sha256 == hashlib.sha256(snapshot).hexdigest()
+    # prepared_with() shuts down the lifecycle and cancels the unstarted run, scrubbing secrets from the snapshot.
+    assert b'real-token' not in snapshot
+    assert execution.source_sha256 and len(execution.source_sha256) == 64
     assert execution.context_snapshot['environment_fingerprint'] == config.fingerprint()
     from app.services import server_metrics
     recorded = server_metrics.run_environment(execution.report_dir)

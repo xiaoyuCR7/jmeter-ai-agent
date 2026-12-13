@@ -360,12 +360,12 @@ instance.interceptors.response.use(
 
     const signal = config.signal as AbortSignal | undefined
     if (signal?.aborted) {
-      return Promise.reject(error)
+      return Promise.reject(new axios.CanceledError('canceled', config))
     }
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => {
         clearTimeout(timer)
-        reject(error)
+        reject(new axios.CanceledError('canceled', config))
       }
       const timer = setTimeout(() => {
         signal?.removeEventListener('abort', onAbort)
@@ -433,7 +433,7 @@ export const api = {
   diagnoseTrial: (planId: string) =>
     instance.post<TrialDiagnosis>(`/test-plans/${encodeURIComponent(planId)}/trial/diagnosis`, null, { timeout: 300000 }),
   applyTrialFix: (planId: string, fixId: number) =>
-    instance.post(`/test-plans/${encodeURIComponent(planId)}/trial/fixes/${fixId}`),
+    instance.post(`/test-plans/${encodeURIComponent(planId)}/trial/fixes/${encodeURIComponent(String(fixId))}`),
 
   getComponents: () => instance.get('/jmeter/components'),
   getComponentChildren: (parent: string) => instance.get(`/jmeter/components/${encodeURIComponent(parent)}/children`),
@@ -532,8 +532,8 @@ export const api = {
   checkResources: () => instance.get('/system/resources'),
 
   getBaselines: (project_id?: string) => instance.get('/baselines', { params: project_id ? { project_id } : {} }),
-  activateBaseline: (id: number) => instance.post(`/baselines/${id}/activate`),
-  deleteBaseline: (id: number) => instance.delete(`/baselines/${id}`),
+  activateBaseline: (id: number) => instance.post(`/baselines/${encodeURIComponent(String(id))}/activate`),
+  deleteBaseline: (id: number) => instance.delete(`/baselines/${encodeURIComponent(String(id))}`),
 
   previewCSV: (filepath: string, rows?: number) => instance.get('/data/preview', { params: { filepath, rows } }),
 

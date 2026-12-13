@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from app.core.config import resolve_api_key
 from app.services.http_safety import _build_pinned_transport, _ip_is_blocked
 
 logger = logging.getLogger(__name__)
@@ -98,10 +99,13 @@ async def _resolve_pinned_transport(
 
 
 async def _ask_provider(config: dict, transport=None) -> Optional[int]:
-    model, key = config['model'], config.get('api_key') or ''
+    model, key = config['model'], resolve_api_key(config.get('api_key')) or ''
     is_anthropic = config.get('adapter_type') == 'anthropic'
     default_base = 'https://api.anthropic.com' if is_anthropic else 'https://api.openai.com/v1'
     base = _validated_api_base(config.get('api_base') or default_base)
+    if key and httpx.URL(base).scheme.lower() != 'https':
+        logger.warning('Skipping context window probe over non-HTTPS api_base when credentials are configured')
+        return None
     active_transport = transport if transport is not None else await _resolve_pinned_transport(base, trust_env=False)
     async with httpx.AsyncClient(
         timeout=_TIMEOUT, transport=active_transport, follow_redirects=False, trust_env=False
@@ -128,6 +132,8 @@ async def _ask_provider(config: dict, transport=None) -> Optional[int]:
 
 async def detect_context_window(config: dict, *, transport=None) -> Optional[int]:
     """Best effort: never raises, so saving a model config cannot fail because of it."""
+    if config.get('enabled') is False:
+        return KNOWN_CONTEXT_WINDOWS.get(config.get('model', ''))
     try:
         reported = await _ask_provider(config, transport)
         if reported:

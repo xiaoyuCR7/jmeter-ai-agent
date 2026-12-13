@@ -11,6 +11,7 @@ proposes is offered for one-click application only when the trial's own response
 the proposed JSON path.
 """
 import asyncio
+import anyio
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 RESPONSE_CHARS = 2000
 MAX_SAMPLES = 50
 BODY_CHARS = 500
+MAX_CACHED_TRIALS = 64
 _SIDE_GROUPS = ('SetupThreadGroup', 'PostThreadGroup')
 _SENSITIVE_HEADER = re.compile(r'authorization|cookie|token|secret|key|password', re.I)
 _SIMPLE_PATH = re.compile(r'\$(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]+\])+')
@@ -229,7 +231,7 @@ def read_samples(path: str, secrets: list[str]) -> list[dict]:
             continue
         response = sample.findtext('responseData') or ''
         failures = [failure.findtext('failureMessage') or '' for failure in sample.iter('assertionResult')
-                    if (failure.findtext('failure') or failure.findtext('error') or '') == 'true']
+                    if failure.findtext('failure') == 'true' or failure.findtext('error') == 'true']
         headers = sample.findtext('responseHeader') or ''
         content_type = re.search(r'(?im)^content-type:\s*([^\r\n;]+)', headers)
         sent = sample.findtext('queryString') or ''
@@ -320,7 +322,9 @@ async def run(
                 if detail:
                     read_error = f'{read_error}: {detail}'
     finally:
-        await asyncio.to_thread(shutil.rmtree, run_dir, True)
+        with anyio.CancelScope(shield=True):
+            await asyncio.to_thread(shutil.rmtree, run_dir, True)
+    await anyio.lowlevel.checkpoint()
 
     failed = sum(1 for sample in samples if not sample['success'])
     error = None
@@ -328,7 +332,10 @@ async def run(
         error = read_error
     elif not samples:
         error = _masked(result.error_message or '', secrets) or tr('计划没有发出任何请求', 'The plan sent no request')
+    _last.pop(plan.id, None)
     _last[plan.id] = {'sha256': digest, 'samples': samples, 'outline': outline(content), 'fixes': []}
+    while len(_last) > MAX_CACHED_TRIALS:
+        _last.pop(next(iter(_last)))
     return {'status': 'error' if error else 'failed' if failed else 'passed', 'error': error,
             'duration_seconds': round(time.monotonic() - started, 1), 'environment': active.name if active else None,
             'passed': len(samples) - failed, 'failed': failed, 'samples': _public(samples)}
@@ -338,7 +345,13 @@ def _current(plan) -> dict:
     trial = _last.get(plan.id)
     if trial is None:
         raise TrialOutdated(tr('先试跑一次这个计划', 'Run a trial of this plan first'))
-    if content_hash(Path(plan.jmx_path).read_bytes()) != trial['sha256']:
+    try:
+        current_bytes = Path(plan.jmx_path).read_bytes()
+    except OSError as exc:
+        _last.pop(plan.id, None)
+        raise TrialOutdated(tr('计划文件已无法读取，请重新试跑',
+                               'The plan file is no longer readable; run the trial again')) from exc
+    if content_hash(current_bytes) != trial['sha256']:
         _last.pop(plan.id, None)
         raise TrialOutdated(tr('计划在试跑之后改过，请重新试跑',
                                'The plan changed after its trial run; run the trial again'))
@@ -441,7 +454,13 @@ def apply_fix(plan, fix_id: int) -> dict:
         raise ValueError(tr('这条建议没有被试跑结果证实，不能自动应用',
                             'The trial run does not bear this suggestion out, so it cannot be applied automatically'))
     fix = trial['fixes'][fix_id]
-    content = with_json_extractor(Path(plan.jmx_path).read_bytes(), fix['sampler'], fix['variable'], fix['expression'],
+    try:
+        raw_plan = Path(plan.jmx_path).read_bytes()
+    except OSError as exc:
+        _last.pop(plan.id, None)
+        raise TrialOutdated(tr('计划文件已无法读取，请重新试跑',
+                               'The plan file is no longer readable; run the trial again')) from exc
+    content = with_json_extractor(raw_plan, fix['sampler'], fix['variable'], fix['expression'],
                                   replace=fix['action'] == 'change')
     temp = None
     try:

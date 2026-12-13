@@ -54,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onUnmounted } from 'vue'
+import { ref, watch, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Document, View } from '@element-plus/icons-vue'
 import { api } from '@/api'
@@ -71,6 +71,13 @@ let previewSeq = 0
 let disposed = false
 onUnmounted(() => {
   disposed = true
+  previewSeq += 1
+})
+
+watch(() => props.config.filePath, () => {
+  previewSeq += 1
+  csvPreviewData.value = []
+  csvPreviewColumns.value = []
 })
 
 async function previewCSV() {
@@ -87,7 +94,7 @@ async function previewCSV() {
         Object.fromEntries(columns.map((_column: string, index: number) => [`col_${index}`, row[index] ?? ''])))
     }
   } catch (e: any) {
-    if (disposed || seq !== previewSeq) return
+    if (disposed || seq !== previewSeq || props.config.filePath !== targetPath) return
     ElMessage.error(e.response?.data?.detail || t('editor.csv.previewError'))
   }
 }

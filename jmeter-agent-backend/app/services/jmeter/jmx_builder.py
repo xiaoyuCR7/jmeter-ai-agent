@@ -70,12 +70,11 @@ def build_jmx(tree: Dict[str, Any]) -> str:
         root.set(str(key), str(value))
 
     hash_tree = ET.SubElement(root, "hashTree")
-    _build_node(hash_tree, tree)
-
     try:
+        _build_node(hash_tree, tree)
         rough_string = ET.tostring(root, encoding="unicode")
         reparsed = minidom.parseString(rough_string)
-    except (ExpatError, TypeError, ValueError) as exc:
+    except (ExpatError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError("Invalid JMX tree") from exc
     pretty = reparsed.toprettyxml(indent="  ", encoding="UTF-8")
     lines = [line for line in pretty.decode("utf-8").split("\n") if line.strip()]

@@ -218,6 +218,7 @@
               <el-tab-pane :label="t('editor.postActions')" name="postScript">
                 <div class="tab-content">
                   <PostProcessorEditor
+                    :key="selectedEndpoint.id"
                     v-model="selectedEndpoint.postScript"
                     @add-extractor="handleAddExtractor"
                   />
@@ -431,7 +432,7 @@ const cookieProps = computed({
     if (!selectedEndpoint.value) return
     const cookiesList = val['CookieManager.cookies'] || []
     selectedEndpoint.value.cookies = cookiesList.map((c: any) => ({
-      name: c['Cookie.name'] || '',
+      name: c['Cookie.name'] || c._name || '',
       value: c['Cookie.value'] || '',
       domain: c['Cookie.domain'] || '',
       path: c['Cookie.path'] || '/',
@@ -452,16 +453,20 @@ const viewModeOptions = computed(() => [
 let disposed = false
 let planLoadSeq = 0
 let projectLoadSeq = 0
+let projectMetaSeq = 0
 let saveSeq = 0
 let sourceSeq = 0
+let runSeq = 0
 const copyingEnv = ref(false)
 
 onUnmounted(() => {
   disposed = true
   planLoadSeq += 1
   projectLoadSeq += 1
+  projectMetaSeq += 1
   saveSeq += 1
   sourceSeq += 1
+  runSeq += 1
 })
 
 async function switchView(mode: string | number | boolean) {
@@ -478,7 +483,18 @@ async function switchView(mode: string | number | boolean) {
       const tree = treeEditorRef.value
       if (tree && tree.isDirty() && !await tree.handleSave()) return
       if (disposed || planId.value !== targetPlanId) return
-      const loaded = await loadPlan()
+      if (saving.value) {
+        await new Promise<void>((resolve) => {
+          const stop = watch([saving, planId], ([isSaving, curPlan]) => {
+            if (!isSaving || curPlan !== targetPlanId || disposed) {
+              stop()
+              resolve()
+            }
+          }, { immediate: true })
+        })
+        if (disposed || planId.value !== targetPlanId) return
+      }
+      const loaded = await loadPlan({ preserveRun: true })
       if (loaded && !disposed && planId.value === targetPlanId) viewMode.value = 'form'
     }
   } catch (e: any) {
@@ -486,7 +502,9 @@ async function switchView(mode: string | number | boolean) {
       ElMessage.error(e?.message || t('editor.message.saveFailed', { msg: '' }))
     }
   } finally {
-    switchingView.value = false
+    if (!disposed) {
+      switchingView.value = false
+    }
   }
 }
 
@@ -496,6 +514,8 @@ watch([planId, projectId], async ([newPlanId, newProjectId], [oldPlanId, oldProj
     await loadPlan()
   } else if (!newPlanId) {
     loadedPlanId.value = null
+    runSeq += 1
+    running.value = false
   }
   if (newProjectId && newProjectId !== oldProjectId) {
     await Promise.all([loadEnvironments(), loadProject()])
@@ -516,7 +536,7 @@ watch([selectedEndpointId, endpoints], ([newId]) => {
 })
 
 // === Data Loading ===
-async function loadPlan(): Promise<boolean> {
+async function loadPlan(options?: { preserveRun?: boolean }): Promise<boolean> {
   const targetPlanId = planId.value
   if (!targetPlanId) {
     loadedPlanId.value = null
@@ -526,6 +546,10 @@ async function loadPlan(): Promise<boolean> {
   loadedPlanId.value = null
   saveSeq += 1
   saving.value = false
+  if (!options?.preserveRun) {
+    runSeq += 1
+    running.value = false
+  }
   try {
     const res = await api.parseTestPlan(targetPlanId)
     if (disposed || seq !== planLoadSeq || planId.value !== targetPlanId) return false
@@ -573,9 +597,10 @@ async function loadEnvironments() {
 async function loadProject() {
   const targetProjectId = projectId.value
   if (!targetProjectId) return
+  const seq = ++projectMetaSeq
   try {
     const res = await api.getProject(targetProjectId)
-    if (disposed || projectId.value !== targetProjectId) return
+    if (disposed || seq !== projectMetaSeq || projectId.value !== targetProjectId) return
     projectName.value = res.data?.name || ''
   } catch { /* ignore */ }
 }
@@ -648,7 +673,9 @@ async function handleCopyEnv(env: any) {
       ElMessage.error(e.response?.data?.detail || t('project.message.copyFailed'))
     }
   } finally {
-    copyingEnv.value = false
+    if (!disposed) {
+      copyingEnv.value = false
+    }
   }
 }
 
@@ -661,15 +688,28 @@ function handleAddExtractor(extractor: any) {
 async function handleFunctionInsert(funcString: string) {
   try {
     await navigator.clipboard.writeText(funcString)
-    ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    if (!disposed) {
+      ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    }
   } catch {
     const input = document.createElement('input')
     input.value = funcString
+    input.style.position = 'fixed'
+    input.style.opacity = '0'
+    input.style.pointerEvents = 'none'
     document.body.appendChild(input)
-    input.select()
-    document.execCommand('copy')
-    document.body.removeChild(input)
-    ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    let copied = false
+    try {
+      input.select()
+      copied = document.execCommand('copy')
+    } catch {
+      copied = false
+    } finally {
+      input.remove()
+    }
+    if (!disposed && copied) {
+      ElMessage.success(t('editor.message.functionCopied', { func: funcString }))
+    }
   }
 }
 
@@ -702,6 +742,20 @@ async function handleSave() {
     }
     // Refresh local state
     treeData.value = tree
+    const findThreadGroup = (nodes: any[]): any => {
+      for (const node of nodes) {
+        if (isThreadGroup(node)) return node
+        if (Array.isArray(node?.children)) {
+          const found = findThreadGroup(node.children)
+          if (found) return found
+        }
+      }
+      return null
+    }
+    if (Array.isArray(tree.children)) {
+      const nextTg = findThreadGroup(tree.children)
+      if (nextTg) threadGroupNode.value = nextTg
+    }
     ElMessage.success(t('editor.message.saveSuccess'))
     return true
   } catch (e: any) {
@@ -719,20 +773,23 @@ async function handleSave() {
 async function handleRun() {
   const targetPlanId = planId.value
   if (running.value || !targetPlanId || loadedPlanId.value !== targetPlanId) return
+  const currentRunSeq = ++runSeq
   running.value = true
   try {
     if (!await handleSave()) return
-    if (disposed || planId.value !== targetPlanId) return
+    if (disposed || currentRunSeq !== runSeq || planId.value !== targetPlanId) return
     await api.executeTest(targetPlanId)
-    if (disposed || planId.value !== targetPlanId) return
+    if (disposed || currentRunSeq !== runSeq || planId.value !== targetPlanId) return
     ElMessage.success(t('editor.message.runStarted'))
     router.push('/executions')
   } catch (e: any) {
-    if (!disposed && planId.value === targetPlanId) {
+    if (!disposed && currentRunSeq === runSeq && planId.value === targetPlanId) {
       ElMessage.error(t('editor.message.runFailed', { msg: e.response?.data?.detail || e.message }))
     }
   } finally {
-    running.value = false
+    if (!disposed && currentRunSeq === runSeq) {
+      running.value = false
+    }
   }
 }
 
@@ -754,7 +811,7 @@ async function handleViewSource() {
 
 function goBack() {
   if (projectId.value) {
-    router.push(`/projects/${projectId.value}/plans`)
+    router.push(`/projects/${encodeURIComponent(projectId.value)}/plans`)
   } else {
     router.push('/projects')
   }
@@ -762,7 +819,7 @@ function goBack() {
 
 function goToProjectSettings() {
   if (projectId.value) {
-    router.push(`/projects/${projectId.value}/settings?section=environments`)
+    router.push(`/projects/${encodeURIComponent(projectId.value)}/settings?section=environments`)
   }
 }
 </script>

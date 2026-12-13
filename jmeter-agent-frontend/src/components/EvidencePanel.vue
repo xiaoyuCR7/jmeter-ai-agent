@@ -35,7 +35,7 @@
         </el-table-column>
         <el-table-column :label="L('实际值', 'Actual')" width="120" align="right">
           <template #default="{ row }">
-            <span v-if="row.actual === null" class="muted">{{ L('无数据', 'n/a') }}</span>
+            <span v-if="row.actual == null || !Number.isFinite(row.actual)" class="muted">{{ L('无数据', 'n/a') }}</span>
             <span v-else>{{ format(row.actual) }}</span>
           </template>
         </el-table-column>
@@ -193,7 +193,7 @@ const req = computed(() => props.evidence?.requirements ?? null)
 const statusType = (s: string) => ({ pass: 'success', fail: 'danger', missing: 'info' } as Record<string, any>)[s]
 const statusText = (s: string) => ({ pass: L('达标', 'Pass'), fail: L('不达标', 'Fail'), missing: L('无数据', 'No data') } as Record<string, string>)[s]
 const rowClass = ({ row }: { row: { status: string } }) => row.status === 'fail' ? 'row-fail' : ''
-const format = (n: number) => Number.isInteger(n) ? String(n) : n.toFixed(2)
+const format = (n: number) => (!Number.isFinite(n) ? '—' : Number.isInteger(n) ? String(n) : n.toFixed(2))
 // Built here rather than from the server's description, which is written for the (Chinese) analysis prompt.
 const describe = (row: { transaction: string | null; metric: string; operator: string; expected: number }) => {
   const metric = ({
@@ -335,9 +335,14 @@ async function refresh() {
 const chartOption = computed(() => {
   const series = server.value?.chart?.[chartIndex.value]
   if (!series) return {}
-  const rt = (props.timeline || []).map(s => {
-    const [start, end] = s.time_range.replace('s', '').split('-').map(Number)
-    return [(start + end) / 2, s.avg_response_time]
+  const rt = (props.timeline || []).flatMap(s => {
+    if (typeof s?.time_range !== 'string') return []
+    const match = /^\s*(\d+(?:\.\d+)?)s?\s*-\s*(\d+(?:\.\d+)?)s?\s*$/.exec(s.time_range)
+    if (!match) return []
+    const start = Number(match[1])
+    const end = Number(match[2])
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(s.avg_response_time)) return []
+    return [[(start + end) / 2, s.avg_response_time]]
   })
   return {
     tooltip: { trigger: 'axis' },

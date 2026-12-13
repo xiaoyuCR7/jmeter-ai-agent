@@ -27,7 +27,7 @@
         :title="L('这个项目还没有经验', 'This project has no lessons yet')"
         :description="L('在报告的 AI 分析里把确认过的结论“存为经验”，之后的报告就会引用它。', 'Use “Save as lesson” on a conclusion in a report and later reports will cite it.')" />
 
-      <div v-if="overview.recently_refuted.length" class="block">
+      <div v-if="overview.recently_refuted?.length" class="block">
         <h4>{{ L('最近不成立的预测', 'Predictions that recently did not hold') }}</h4>
         <p v-for="hyp in overview.recently_refuted" :key="hyp.id" class="line">{{ hyp.statement }}<span class="muted"> — {{ hyp.notes }}</span></p>
       </div>
@@ -41,13 +41,13 @@
           <template #default="{ row }">
             <span :class="{ retired: row.status === 'retired' }">{{ row.title }}</span>
             <el-tag v-if="row.needs_review && row.status === 'active'" size="small" type="warning" class="tag">{{ L('需复核', 'Review') }}</el-tag>
-            <div class="labels">{{ row.labels.length ? row.labels.join('、') : L('整个项目', 'Whole project') }}</div>
+            <div class="labels">{{ row.labels?.length ? row.labels.join('、') : L('整个项目', 'Whole project') }}</div>
           </template>
         </el-table-column>
         <el-table-column :label="L('被引用', 'Used')" width="72" align="right"><template #default="{ row }"><span class="num">{{ row.cited_count }}</span></template></el-table-column>
         <el-table-column width="72" align="right">
           <template #default="{ row }">
-            <el-button text size="small" :loading="busy === row.id" @click="toggle(row)">
+            <el-button text size="small" :loading="pendingIds.has(row.id)" :disabled="loading || loadedProjectId !== projectId" @click="toggle(row)">
               {{ row.status === 'active' ? L('停用', 'Retire') : L('恢复', 'Restore') }}
             </el-button>
           </template>
@@ -67,10 +67,11 @@ const { L } = useI18n()
 
 const projects = ref<any[]>([])
 const projectId = ref('')
+const loadedProjectId = ref('')
 const overview = ref<any>(null)
 const lessons = ref<any[]>([])
 const loading = ref(false)
-const busy = ref('')
+const pendingIds = ref<Set<string>>(new Set())
 
 const count = (status: string) => overview.value?.hypotheses?.[status] ?? 0
 const activeLessons = computed(() => lessons.value.filter(row => row.status === 'active').length)
@@ -87,12 +88,18 @@ async function load() {
   const id = projectId.value
   if (!id) return
   const seq = ++loadSeq
+  if (loadedProjectId.value !== id) {
+    loadedProjectId.value = ''
+    overview.value = null
+    lessons.value = []
+  }
   loading.value = true
   try {
     const [summary, list] = await Promise.all([api.getMemoryOverview(id), api.getProjectLessons(id)])
     if (disposed || seq !== loadSeq || id !== projectId.value) return
     overview.value = summary.data
-    lessons.value = list.data
+    lessons.value = Array.isArray(list.data) ? list.data : []
+    loadedProjectId.value = id
   } catch {
     if (disposed || seq !== loadSeq || id !== projectId.value) return
     ElMessage.error(L('读取记忆失败', 'Could not load memory'))
@@ -102,18 +109,24 @@ async function load() {
 }
 
 async function toggle(row: any) {
-  if (busy.value) return
-  const id = projectId.value
-  busy.value = row.id
+  const rowId = row.id
+  const ownerProjectId = loadedProjectId.value
+  if (!ownerProjectId || ownerProjectId !== projectId.value || pendingIds.value.has(rowId)) return
+  const seq = loadSeq
+  const nextPending = new Set(pendingIds.value)
+  nextPending.add(rowId)
+  pendingIds.value = nextPending
   try {
-    const res = await api.setLessonStatus(row.id, row.status === 'active' ? 'retired' : 'active')
-    if (disposed || id !== projectId.value) return
+    const res = await api.setLessonStatus(rowId, row.status === 'active' ? 'retired' : 'active')
+    if (disposed || seq !== loadSeq || ownerProjectId !== projectId.value || ownerProjectId !== loadedProjectId.value) return
     Object.assign(row, res.data)
   } catch (e: any) {
-    if (disposed || id !== projectId.value) return
+    if (disposed || seq !== loadSeq || ownerProjectId !== projectId.value || ownerProjectId !== loadedProjectId.value) return
     ElMessage.error(e.response?.data?.detail || L('操作失败', 'That did not work'))
   } finally {
-    if (!disposed && busy.value === row.id) busy.value = ''
+    const cleaned = new Set(pendingIds.value)
+    cleaned.delete(rowId)
+    pendingIds.value = cleaned
   }
 }
 

@@ -11,6 +11,7 @@ Hard architectural invariant:
 from __future__ import annotations
 
 import asyncio
+import anyio
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -200,6 +201,17 @@ class GoalRuntime:
                 self._lock_refs.pop(goal_id, None)
             else:
                 self._lock_refs[goal_id] = remaining
+
+    async def _require_goal(self, goal_id: str) -> None:
+        """Raise before waiting when the goal row is already gone.
+
+        A watch cycle may still hold this goal's lock. Pause and status must not queue behind that
+        cycle. An idle lock left after the cycle finishes is dropped here, once nothing is waiting.
+        """
+        if await self._goal_exists(goal_id):
+            return
+        self._drop_lock_if_idle(goal_id)
+        raise LookupError(f"Watch goal not found: {goal_id}")
 
     async def _goal_exists(self, goal_id: str) -> bool:
         factory = get_session_factory()
@@ -436,8 +448,7 @@ class GoalRuntime:
         if act not in ("pause", "resume", "cancel"):
             raise ValueError("action must be one of: pause, resume, cancel")
 
-        if goal_id not in self._locks and not await self._goal_exists(goal_id):
-            raise LookupError(f"Watch goal not found: {goal_id}")
+        await self._require_goal(goal_id)
 
         async with self._hold_lock(goal_id), AsyncExitStack() as stack:
             if act == "resume":
@@ -641,8 +652,7 @@ class GoalRuntime:
     async def run_goal_once(self, goal_id: str, *, force: bool = False) -> dict[str, Any]:
         """Execute one strictly read-only watch cycle for ``goal_id``."""
         validate_id(goal_id)
-        if goal_id not in self._locks and not await self._goal_exists(goal_id):
-            raise LookupError(f"Watch goal not found: {goal_id}")
+        await self._require_goal(goal_id)
         async with self._hold_lock(goal_id):
             factory = get_session_factory()
             now = utc_now_naive()
@@ -659,10 +669,11 @@ class GoalRuntime:
             try:
                 return await self._run_goal_once_leased(goal_id, now=now, lease_token=lease_token, force=force)
             finally:
-                hb_stop.set()
-                hb_task.cancel()
-                await asyncio.gather(hb_task, return_exceptions=True)
-                await self._release_lease(goal_id, lease_token)
+                with anyio.CancelScope(shield=True):
+                    hb_stop.set()
+                    hb_task.cancel()
+                    await asyncio.gather(hb_task, return_exceptions=True)
+                    await self._release_lease(goal_id, lease_token)
 
     async def _run_goal_once_leased(
         self, goal_id: str, *, now: datetime, lease_token: str, force: bool = False
@@ -1151,7 +1162,8 @@ class GoalRuntime:
                             cancel_log.finished_at = finished
                             await cancel_session.commit()
                 try:
-                    await asyncio.shield(_mark_cancelled())
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.shield(_mark_cancelled())
                 except Exception:
                     logger.debug("Could not finalize cancelled run log %s", run_id, exc_info=True)
                 raise

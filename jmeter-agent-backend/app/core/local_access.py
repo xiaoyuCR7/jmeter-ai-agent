@@ -37,6 +37,7 @@ def clear_token_cache() -> None:
 def get_token() -> str:
     global _TOKEN_CACHE
     path = token_path()
+    missing = False
     try:
         st = os.stat(path)
         cached = _TOKEN_CACHE
@@ -49,19 +50,40 @@ def get_token() -> str:
             return token
     except FileNotFoundError:
         _TOKEN_CACHE = None
+        missing = True
     token = secrets.token_urlsafe(32)
-    # Replaced atomically so a concurrent reader never sees a partial token.
+    # Write to a private temp file first so a concurrent reader never sees a partial token.
     descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.local_access_')
+    replaced = False
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
             file.write(token)
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.remove(temporary)
-        except OSError:
-            pass
-        raise
+        if missing:
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                try:
+                    with open(path, encoding='utf-8') as existing_file:
+                        existing = existing_file.read().strip()
+                    if existing:
+                        _TOKEN_CACHE = None
+                        return existing
+                except FileNotFoundError:
+                    pass
+                os.replace(temporary, path)
+                replaced = True
+            except OSError:
+                os.replace(temporary, path)
+                replaced = True
+        else:
+            os.replace(temporary, path)
+            replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
     # Leave generation branch uncached so a concurrent writer's file metadata is never paired with our token.
     _TOKEN_CACHE = None
     return token

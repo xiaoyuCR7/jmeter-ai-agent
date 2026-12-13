@@ -122,7 +122,7 @@ class LiveStats:
             return
         try:
             threads = int(row.get('allThreads') or 0)
-        except ValueError:
+        except (TypeError, ValueError):
             threads = 0
         self.add(stamp, elapsed, str(row.get('success', '')).lower() == 'true', row.get('label') or '', threads)
 

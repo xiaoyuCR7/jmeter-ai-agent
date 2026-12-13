@@ -18,7 +18,7 @@
       <el-form-item :label="L('错误率上限 %', 'Max error %')">
         <el-input-number v-model="form.max_error_rate" :min="0" :max="100" :step="0.5" controls-position="right" />
       </el-form-item>
-      <el-button type="primary" :loading="starting" :disabled="running" @click="start">{{ L('开始探索', 'Start') }}</el-button>
+      <el-button type="primary" :loading="starting" :disabled="running || loading" @click="start">{{ L('开始探索', 'Start') }}</el-button>
     </el-form>
 
     <template v-if="current">
@@ -94,6 +94,7 @@ const { L } = useI18n()
 const form = reactive({ start_threads: 10, max_threads: 100, factor: 1.5, max_error_rate: 1 })
 const history = ref<CapacitySearch[]>([])
 const current = ref<CapacitySearch | null>(null)
+const loading = ref(false)
 const starting = ref(false)
 const cancelling = ref(false)
 const running = computed(() => current.value?.status === 'running')
@@ -128,21 +129,25 @@ async function load() {
   const users = Number(props.plan.test_config?.concurrent_users) || 10
   form.start_threads = Math.max(1, Math.round(users / 2))
   form.max_threads = Math.max(form.start_threads + 1, users * 4)
+  loading.value = true
   try {
     const { data } = await api.listCapacitySearches(planId)
     if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
-    history.value = data
+    history.value = Array.isArray(data) ? data : []
     current.value = history.value[0] ?? null
   } catch {
     if (disposed || !props.modelValue || seq !== requestSeq || props.plan?.id !== planId) return
     history.value = []
     current.value = null
+  } finally {
+    if (!disposed && seq === requestSeq) loading.value = false
   }
   poll()
 }
 
 function selectSearch(item: CapacitySearch) {
   requestSeq += 1
+  loading.value = false
   stopPolling()
   current.value = item
   if (item.status === 'running') {
@@ -186,7 +191,7 @@ function stopPolling() {
 }
 
 async function start() {
-  if (starting.value || running.value || !props.plan) return
+  if (starting.value || running.value || loading.value || !props.plan) return
   if (form.max_threads < form.start_threads) {
     ElMessage.error(L('最大线程数不能小于起始线程数', 'Max threads cannot be below the start'))
     return
@@ -226,6 +231,7 @@ async function cancel() {
     if (disposed || cSeq !== cancelSeq || !props.modelValue || seq !== requestSeq || current.value?.id !== searchId) return
     if (data.status !== 'running') {
       requestSeq += 1
+      loading.value = false
       stopPolling()
     }
     current.value = data
@@ -239,16 +245,22 @@ async function cancel() {
   }
 }
 
-watch(() => [props.modelValue, props.plan?.id], ([open]) => {
+watch(() => [props.modelValue, props.plan?.id], ([open, nextPlanId], prev) => {
+  const prevPlanId = prev?.[1]
   startSeq += 1
   cancelSeq += 1
+  loading.value = false
   starting.value = false
   cancelling.value = false
-  if (open) {
+  stopPolling()
+  if (nextPlanId !== prevPlanId) {
+    history.value = []
+    current.value = null
+  }
+  if (open && props.plan) {
     load()
   } else {
     requestSeq += 1
-    stopPolling()
   }
 }, { immediate: true })
 onUnmounted(() => {

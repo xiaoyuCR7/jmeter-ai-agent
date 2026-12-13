@@ -13,6 +13,8 @@
         {{ result ? L('再试跑一次', 'Run the trial again') : L('开始试跑', 'Start the trial') }}
       </el-button>
       <span v-if="running" class="muted">{{ L('压测机正在运行其它测试时会先排队', 'Waits in line while the load generator runs another test') }}</span>
+      <span v-else-if="isDiagnosingCurrent" class="muted">{{ L('AI 诊断正在进行中…', 'AI diagnosis is in progress…') }}</span>
+      <span v-else-if="isPlanOpPending" class="muted">{{ L('当前计划仍有操作进行中…', 'An operation is still running for this plan…') }}</span>
     </div>
 
     <template v-if="result">
@@ -25,7 +27,7 @@
         <span class="muted">· {{ result.duration_seconds }}s{{ result.environment ? ` · ${L('环境', 'environment')} ${result.environment}` : '' }}</span>
       </p>
 
-      <el-table v-if="result.samples.length" :data="result.samples" size="small" row-key="label" max-height="320">
+      <el-table v-if="result.samples?.length" :data="result.samples" size="small" max-height="320">
         <el-table-column type="expand">
           <template #default="{ row }">
             <div class="detail">
@@ -52,17 +54,17 @@
           <template #default="{ row }"><span class="num">{{ row.elapsed_ms }} ms</span></template>
         </el-table-column>
         <el-table-column :label="L('说明', 'Message')" min-width="160">
-          <template #default="{ row }">{{ row.failures[0] || row.message }}</template>
+          <template #default="{ row }">{{ row.failures?.[0] || row.message }}</template>
         </el-table-column>
       </el-table>
 
       <div v-if="result.failed" class="diagnosis">
-        <el-button :loading="diagnosing" :disabled="busy" @click="diagnose">
+        <el-button :loading="diagnosing || isDiagnosingCurrent" :disabled="busy" @click="diagnose">
           {{ diagnosis ? L('重新诊断', 'Diagnose again') : L('让 AI 诊断失败原因', 'Ask AI why they failed') }}
         </el-button>
         <template v-if="diagnosis">
-          <div class="markdown" v-html="md.render(diagnosis.summary)"></div>
-          <ul v-if="diagnosis.advice.length" class="advice">
+          <div class="markdown" v-html="md.render(diagnosis.summary || '')"></div>
+          <ul v-if="diagnosis.advice?.length" class="advice">
             <li v-for="item in diagnosis.advice" :key="item">{{ item }}</li>
           </ul>
           <div v-for="fix in diagnosis.fixes" :key="fix.id" class="fix">
@@ -112,8 +114,10 @@ const running = ref(false)
 const diagnosing = ref(false)
 const applying = ref<number | null>(null)
 const pendingPlanOps = ref<Record<string, number>>({})
+const pendingDiagnosePlans = ref<Record<string, boolean>>({})
 const isPlanOpPending = computed(() => Boolean(planId.value && (pendingPlanOps.value[planId.value] || 0) > 0))
-const sessionBusy = computed(() => running.value || diagnosing.value || applying.value !== null)
+const isDiagnosingCurrent = computed(() => Boolean(planId.value && pendingDiagnosePlans.value[planId.value]))
+const sessionBusy = computed(() => running.value || diagnosing.value || isDiagnosingCurrent.value || applying.value !== null)
 const busy = computed(() => sessionBusy.value || isPlanOpPending.value)
 
 function trackPlanOp(id: string, delta: 1 | -1) {
@@ -125,15 +129,26 @@ function trackPlanOp(id: string, delta: 1 | -1) {
     pendingPlanOps.value = { ...pendingPlanOps.value, [id]: next }
   }
 }
+
+function setPlanDiagnosing(id: string, active: boolean) {
+  if (active) {
+    pendingDiagnosePlans.value = { ...pendingDiagnosePlans.value, [id]: true }
+  } else {
+    const { [id]: _removed, ...rest } = pendingDiagnosePlans.value
+    pendingDiagnosePlans.value = rest
+  }
+}
+
 let sessionId = 0
 let disposed = false
 
-function resetSession() {
+function resetSession(restorePlanId?: string) {
   sessionId++
-  result.value = diagnosis.value = null
+  result.value = null
+  diagnosis.value = null
   applied.value = []
   running.value = false
-  diagnosing.value = false
+  diagnosing.value = Boolean(restorePlanId && pendingDiagnosePlans.value[restorePlanId])
   applying.value = null
 }
 
@@ -143,9 +158,11 @@ watch(() => [props.modelValue, props.initialPlanId], () => {
     return
   }
   planId.value = props.initialPlanId || props.plans[0]?.id || ''
-  resetSession()
+  resetSession(planId.value)
 }, { immediate: true })
-watch(planId, () => { resetSession() })
+watch(planId, (nextId) => {
+  if (props.modelValue) resetSession(nextId)
+})
 onUnmounted(() => { disposed = true; sessionId++ })
 
 const errorText = (e: any, fallback: string) => {
@@ -163,14 +180,14 @@ async function start() {
   applied.value = []
   try {
     const res = await api.trialRun(id)
-    if (disposed || sid !== sessionId) return
+    if (disposed || !props.modelValue || planId.value !== id) return
     result.value = res.data
   } catch (e: any) {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('试跑失败', 'The trial failed')))
   } finally {
-    trackPlanOp(id, -1)
-    if (sid === sessionId) running.value = false
+    if (!disposed) trackPlanOp(id, -1)
+    if (!disposed && sid === sessionId) running.value = false
   }
 }
 
@@ -178,17 +195,25 @@ async function diagnose() {
   const sid = sessionId
   const id = planId.value
   if (!id || busy.value) return
+  trackPlanOp(id, 1)
+  setPlanDiagnosing(id, true)
   diagnosing.value = true
   try {
     const res = await api.diagnoseTrial(id)
-    if (disposed || sid !== sessionId) return
+    if (disposed || !props.modelValue || planId.value !== id) return
     diagnosis.value = res.data
     applied.value = []
   } catch (e: any) {
-    if (disposed || sid !== sessionId) return
+    if (disposed || (!props.modelValue && sid !== sessionId) || (props.modelValue && planId.value !== id)) return
     ElMessage.error(errorText(e, L('诊断失败', 'The diagnosis failed')))
   } finally {
-    if (sid === sessionId) diagnosing.value = false
+    if (!disposed) {
+      trackPlanOp(id, -1)
+      setPlanDiagnosing(id, false)
+    }
+    if (!disposed && (sid === sessionId || (props.modelValue && planId.value === id))) {
+      diagnosing.value = false
+    }
   }
 }
 
@@ -200,15 +225,15 @@ async function apply(fix: TrialFix) {
   applying.value = fix.id
   try {
     await api.applyTrialFix(id, fix.id)
-    if (disposed || sid !== sessionId) return
-    applied.value.push(fix.id)
-    emit('changed')
+    if (!disposed) emit('changed')
+    if (disposed || !props.modelValue || planId.value !== id) return
+    if (!applied.value.includes(fix.id)) applied.value.push(fix.id)
   } catch (e: any) {
     if (disposed || sid !== sessionId) return
     ElMessage.error(errorText(e, L('应用失败', 'Could not apply it')))
   } finally {
-    trackPlanOp(id, -1)
-    if (sid === sessionId) applying.value = null
+    if (!disposed) trackPlanOp(id, -1)
+    if (!disposed && sid === sessionId) applying.value = null
   }
 }
 </script>

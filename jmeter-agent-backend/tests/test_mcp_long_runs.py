@@ -77,7 +77,10 @@ async def test_status_tool_reports_a_run_and_a_missing_one(monkeypatch):
     from app.services.storage import store
     execution = TestExecutionInfo(id='run-1', project_id='p', test_plan_id='t', jmx_path='x.jmx',
                                   status=TestExecutionStatus.RUNNING, start_time=datetime(2026, 10, 30), progress=40)
+    async def _get_full(execution_id):
+        return execution if execution_id == 'run-1' else None
     monkeypatch.setattr(store, 'get_execution', lambda execution_id: execution if execution_id == 'run-1' else None)
+    monkeypatch.setattr(store, 'get_execution_full', _get_full)
     status = await jmeter.get_execution_status('run-1')
     assert status['status'] == 'running' and status['progress'] == 40 and status['summary'] is None
     assert 'not found' in (await jmeter.get_execution_status('missing'))['error']

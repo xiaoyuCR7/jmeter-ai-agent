@@ -39,7 +39,7 @@ class DistributedExecutor:
         raw = settings.JMETER_REMOTE_ENGINES
         if not raw:
             return []
-        engines = [e.strip() for e in raw.split(",") if e.strip()]
+        engines = [e.strip() for e in raw.split(",") if e.strip() and not e.strip().startswith("-")]
         return engines[: settings.JMETER_DISTRIBUTED_MAX_ENGINES]
 
     async def execute(
@@ -61,7 +61,28 @@ class DistributedExecutor:
         if not execution_id:
             execution_id = uuid.uuid4().hex  # The same form as every other run id.
 
-        engines = remote_engines or self.get_engines()
+        max_engines = settings.JMETER_DISTRIBUTED_MAX_ENGINES
+        if remote_engines is not None:
+            if isinstance(remote_engines, (str, bytes)) or not isinstance(remote_engines, (list, tuple)):
+                raise ValueError("remote_engines must be a list of host strings")
+        if remote_engines:
+            engines = []
+            for entry in remote_engines:
+                if not isinstance(entry, str):
+                    raise ValueError("remote_engines entries must be strings")
+                cleaned = entry.strip()
+                if not cleaned:
+                    continue
+                if cleaned.startswith("-"):
+                    raise ValueError(f"Invalid remote engine host: {cleaned!r}")
+                engines.append(cleaned)
+            if len(engines) > max_engines:
+                raise ValueError(
+                    f"Too many remote engines ({len(engines)} > {max_engines}): "
+                    "exceeds JMETER_DISTRIBUTED_MAX_ENGINES"
+                )
+        else:
+            engines = self.get_engines()
         if not engines:
             raise ValueError(
                 "No remote engines configured. Set JMETER_REMOTE_ENGINES in config "

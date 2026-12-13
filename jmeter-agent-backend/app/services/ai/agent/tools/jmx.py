@@ -204,10 +204,12 @@ async def parse_jmx_tree(jmx_path: str, max_depth: int = 6, max_nodes: int = 200
         max_depth: Maximum tree depth to return (default 6).
         max_nodes: Maximum total nodes to return (default 200).
     """
+    if not isinstance(jmx_path, str) or not jmx_path.strip():
+        return {"error": "Invalid JMX path"}
     try:
         from app.core.config import safe_path
         jmx_path = safe_path(jmx_path)
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         return {"error": str(e)}
 
     if not os.path.exists(jmx_path):
@@ -231,10 +233,12 @@ async def get_jmx_content(jmx_path: str, offset: int = 0, limit: int = 20000) ->
         offset: Character offset to start reading from (default 0).
         limit: Maximum characters to return (default 20000, max 100000).
     """
+    if not isinstance(jmx_path, str) or not jmx_path.strip():
+        return {"error": "Invalid JMX path"}
     try:
         from app.core.config import safe_path
         jmx_path = safe_path(jmx_path)
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         return {"error": str(e)}
 
     if not os.path.exists(jmx_path):

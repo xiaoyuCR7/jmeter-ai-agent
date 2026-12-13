@@ -149,7 +149,10 @@ class AnalysisAgent(BaseAgent):
         if not self.tools.list_tools():
             from app.services.storage import store
             from app.services.ai.agent.tools.run_scope import run_tools
-            execution = store.get_execution(evidence['execution_id'])
+            try:
+                execution = await store.get_execution_full(evidence['execution_id'])
+            except Exception:
+                execution = store.get_execution(evidence['execution_id'])
             if execution is not None:
                 self.tools.register_many(run_tools(execution))
         self.emit('analysis_phase', 'Preparing registered evidence', {'phase': 'preparation'})
@@ -226,7 +229,14 @@ class AnalysisAgent(BaseAgent):
                 if fact.total_requests <= 0:
                     raise ValueError('JTL contains no usable samples')
             from app.services.storage import store
-            execution = store.get_execution(execution_id) if execution_id else None
+            execution = None
+            if execution_id:
+                try:
+                    execution = await store.get_execution_full(execution_id)
+                except Exception:
+                    execution = None
+                if execution is None:
+                    execution = store.get_execution(execution_id)
             remembered = await analysis_context.recall(execution) if execution else analysis_context.Recall()
             heuristics_prompt = get_heuristics_prompt()
 

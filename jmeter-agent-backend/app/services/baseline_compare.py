@@ -34,13 +34,23 @@ def _summary_from_snapshot(snapshot: dict) -> Optional[DetailedTestSummary]:
         return None
 
 
+def _sample_count(row: object) -> int:
+    if not isinstance(row, dict):
+        return 0
+    raw = row.get('count', MIN_TRANSACTION_SAMPLES)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return 0
+    return int(raw)
+
+
 def compare_transactions(baseline: DetailedTestSummary, target: DetailedTestSummary,
                          threshold_pct: float = REGRESSION_THRESHOLD_PCT) -> list[dict]:
     rows = []
     base_labels, target_labels = baseline.per_label or {}, target.per_label or {}
     for label in sorted(set(base_labels) & set(target_labels)):
-        if min(base_labels[label].get('count', MIN_TRANSACTION_SAMPLES),
-               target_labels[label].get('count', MIN_TRANSACTION_SAMPLES)) < MIN_TRANSACTION_SAMPLES:
+        if min(_sample_count(base_labels[label]), _sample_count(target_labels[label])) < MIN_TRANSACTION_SAMPLES:
             continue
         for key, title in TRANSACTION_METRICS:
             old, new = base_labels[label].get(key), target_labels[label].get(key)
@@ -114,13 +124,11 @@ def _environment(execution) -> Optional[str]:
 
 
 def _as_naive_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def _previous_run(execution_id: str, project_id: str, test_plan_id: Optional[str], start: Optional[datetime],
-                  environment_id: Optional[str] = None):
+async def _previous_run(execution_id: str, project_id: str, test_plan_id: Optional[str], start: Optional[datetime],
+                        environment_id: Optional[str] = None):
     """The plan's last finished run in the same environment: staging is not a slower production."""
     from app.services.storage import store
     if not test_plan_id or start is None:
@@ -131,8 +139,13 @@ def _previous_run(execution_id: str, project_id: str, test_plan_id: Optional[str
                   and e.status == TestExecutionStatus.COMPLETED and e.start_time and _as_naive_utc(e.start_time) < start_key
                   and e.summary is not None and e.summary.total_requests > 0 and _environment(e) == environment_id]
     latest = max(candidates, key=lambda e: _as_naive_utc(e.start_time), default=None)
+    if latest is None:
+        return None
     # Chosen from headline copies; the comparison needs the run's per-request numbers.
-    return store.get_execution(latest.id) or latest if latest is not None else None
+    try:
+        return await store.get_execution_full(latest.id) or latest
+    except Exception:
+        return latest
 
 
 async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
@@ -149,7 +162,14 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
 
     baseline = await _active_baseline(project_id, plan_id)
     if baseline and baseline.get('execution_id') != execution_id:
-        source = store.executions.get(baseline.get('execution_id') or '')
+        base_exec_id = baseline.get('execution_id') or ''
+        if base_exec_id:
+            try:
+                source = await store.get_execution_full(base_exec_id)
+            except Exception:
+                source = store.executions.get(base_exec_id)
+        else:
+            source = None
         base_summary = (source.summary if source is not None and source.summary is not None
                         else _summary_from_snapshot(baseline.get('metrics_snapshot') or {}))
         if base_summary is not None and base_summary.total_requests > 0:
@@ -161,7 +181,7 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
     elif baseline:
         result['is_baseline'] = True
 
-    previous = _previous_run(execution_id, project_id, plan_id, start, _environment(execution))
+    previous = await _previous_run(execution_id, project_id, plan_id, start, _environment(execution))
     if previous is not None:
         result['previous'] = _comparison(previous.start_time.strftime('%Y-%m-%d %H:%M'), previous.summary, summary,
                                          execution_id=previous.id)
@@ -218,7 +238,7 @@ async def create_baseline(project_id: str, name: str, test_plan_id: Optional[str
     from app.services.db_store import db_store
     from app.services.storage import store
     if execution_id and not metrics_snapshot:
-        execution = store.executions.get(execution_id)
+        execution = await store.get_execution_full(execution_id)
         if execution is None or execution.project_id != project_id:
             raise ServiceError(404, "Execution not found in this project")
         if execution.summary is None or not execution.summary.total_requests:
@@ -235,7 +255,7 @@ async def promote_execution(execution_id: str) -> dict:
     """Make this run the baseline of its test plan, named after the plan and when it started."""
     from app.core.errors import ServiceError
     from app.services.storage import store
-    execution = store.executions.get(execution_id)
+    execution = await store.get_execution_full(execution_id)
     if execution is None:
         raise ServiceError(404, "Execution not found")
     plan = store.test_plans.get(execution.test_plan_id)
