@@ -158,7 +158,7 @@ export function usePlanTree(state: PlanTreeState) {
           const testField = child.properties?.['Assertion.test_field'] || 'Assertion.response_code'
           const testType = child.properties?.['Assertion.test_type']
           assertions.push({
-            type: String(testField).includes('response_code') ? 'status_code' : 'body_contains',
+            type: typeof testField === 'string' && testField.includes('response_code') ? 'status_code' : 'body_contains',
             operator: testType === 16 ? 'neq' : 'eq',
             field: '',
             expected: '',
@@ -337,7 +337,9 @@ export function usePlanTree(state: PlanTreeState) {
       autoRedirects: 'HTTPSampler.auto_redirects', keepAlive: 'HTTPSampler.use_keepalive', encoding: 'HTTPSampler.contentEncoding',
     })
     if (ep.bodyType !== previous.bodyType || ep.bodyContent !== previous.bodyContent) {
-      if (original.properties?.__http_params?.length || original.properties?.['HTTPsampler.Arguments'] ||
+      const rawHttpParams = original.properties?.__http_params
+      const hasUnsupportedHttpParams = rawHttpParams !== undefined && rawHttpParams !== null && (!Array.isArray(rawHttpParams) || rawHttpParams.length > 0)
+      if (hasUnsupportedHttpParams || original.properties?.['HTTPsampler.Arguments'] ||
         ['form-data', 'x-www-form-urlencoded'].includes(ep.bodyType)) unsupportedEdit('参数/表单请求体转换')
       const nodeProps = (node.properties ||= {})
       if (ep.bodyType !== previous.bodyType) {
@@ -359,7 +361,9 @@ export function usePlanTree(state: PlanTreeState) {
       }
       const properties = child.properties ||= {}
       if (field === 'headers') {
-        const oldHeaders = Array.isArray(properties['HeaderManager.headers']) ? properties['HeaderManager.headers'] : []
+        const rawHeaders = properties['HeaderManager.headers']
+        if (rawHeaders !== undefined && !Array.isArray(rawHeaders)) unsupportedEdit('请求头集合格式不支持')
+        const oldHeaders = Array.isArray(rawHeaders) ? rawHeaders : []
         if (oldHeaders.length !== ep.headers.length && oldHeaders.length) unsupportedEdit('请求头集合增删')
         properties['HeaderManager.headers'] = ep.headers.map((h: any, i: number) => ({
           ...(oldHeaders[i] || { _elementType: 'Header', _name: h.name }), 'Header.name': h.name, 'Header.value': h.value,
