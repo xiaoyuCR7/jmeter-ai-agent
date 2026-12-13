@@ -1001,6 +1001,9 @@ class AsyncStreamEngine:
                 status = resp.status_code
                 raw_sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
                 new_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+                if new_sid is not None and any(ord(ch) < 32 or ord(ch) >= 127 for ch in new_sid):
+                    await drain_response_bounded(resp)
+                    return status, None, None, 0, "invalid_response", "Invalid Mcp-Session-Id header value", time.monotonic()
                 if 300 <= status < 400:
                     await drain_response_bounded(resp)
                     return status, None, new_sid, 0, "redirect_blocked", "", time.monotonic()
@@ -1106,6 +1109,9 @@ class AsyncStreamEngine:
                 init_res = parsed.get("result") if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict) else {}
                 raw_ver = init_res.get("protocolVersion")
                 negotiated_ver = str(raw_ver).strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
+                if negotiated_ver is not None and any(ord(ch) < 32 or ord(ch) >= 127 for ch in negotiated_ver):
+                    negotiated_ver = None
+                    return None, None, "invalid_response", status
                 notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
                 try:
                     n_status, _, _, _, n_err, _, _ = await _send_mcp_rpc(
