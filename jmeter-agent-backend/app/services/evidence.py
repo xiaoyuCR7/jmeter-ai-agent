@@ -208,7 +208,7 @@ async def build_evidence(execution, summary: DetailedTestSummary, *, force_refre
         bl_exec_id = bl.get('execution_id') if isinstance(bl, dict) else None
         if isinstance(bl_exec_id, str) and bl_exec_id and not git_meta.get('base_sha'):
             from app.services.storage import store as _store
-            bl_exec = _store.get_execution(bl_exec_id) or await _store.get_execution_full(bl_exec_id)
+            bl_exec = await _store.get_execution_full(bl_exec_id)
             if bl_exec is not None and isinstance(bl_exec.context_snapshot, dict):
                 bl_git = bl_exec.context_snapshot.get('git') or {}
                 if isinstance(bl_git, dict) and bl_git.get('git_sha') and bl_git.get('git_sha') != git_meta.get('git_sha'):
