@@ -564,6 +564,16 @@ async function loadPlan(options?: { preserveRun?: boolean }): Promise<boolean> {
   if (!options?.preserveRun) {
     runSeq += 1
     running.value = false
+    treeData.value = null
+    planName.value = ''
+    endpoints.value = new Map()
+    threadGroupNode.value = null
+    selectedEndpointId.value = null
+    selectedEndpoint.value = null
+    debugResponse.value = null
+    sourceDialogVisible.value = false
+    Object.assign(threadGroupConfig, readThreadGroupConfig(null))
+    Object.assign(csvDatasetConfig, readCsvConfig(null))
   }
   try {
     const res = await api.parseTestPlan(targetPlanId)
@@ -678,7 +688,12 @@ async function handleCopyEnv(env: any) {
       name: env.name + t('project.copySuffix'),
       base_url: env.base_url,
       variables: env.variables || {},
-      headers: env.headers || {}
+      headers: env.headers || {},
+      kind: env.kind || 'testing',
+      secret_keys: Array.isArray(env.secret_keys) ? env.secret_keys : [],
+      max_threads: env.max_threads ?? null,
+      prometheus_url: env.prometheus_url ?? null,
+      copy_from: env.id,
     }
     await api.createEnvironment(targetProjectId, newEnv)
     if (disposed || projectId.value !== targetProjectId) return

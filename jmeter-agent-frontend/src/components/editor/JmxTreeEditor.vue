@@ -75,15 +75,24 @@
                     <FunctionTextarea v-model="selectedNode.properties[propKey]" />
                   </template>
                   <template v-else-if="propDef.type === 'number'">
-                    <el-input-number
+                    <FunctionInput
+                      v-if="typeof selectedNode.properties[propKey] === 'string'"
                       v-model="selectedNode.properties[propKey]"
-                      :min="String(propKey) === 'loops' ? -1 : 0"
+                    />
+                    <el-input-number
+                      v-else
+                      v-model="selectedNode.properties[propKey]"
+                      :min="String(propKey) === 'loops' || String(propKey) === 'LoopController.loops' ? -1 : 0"
                       style="width: 100%"
                       @change="(val: any) => selectedNode.properties[propKey] = val"
                     />
                   </template>
                   <template v-else-if="propDef.type === 'switch'">
-                    <el-switch v-model="selectedNode.properties[propKey]" />
+                    <FunctionInput
+                      v-if="typeof selectedNode.properties[propKey] === 'string'"
+                      v-model="selectedNode.properties[propKey]"
+                    />
+                    <el-switch v-else v-model="selectedNode.properties[propKey]" />
                   </template>
                   <template v-else-if="propDef.type === 'select'">
                     <el-select
@@ -308,6 +317,9 @@ function deepCloneNode(node: any): any {
 
 function coerceValue(value: any, targetType: string): any {
   if (targetType === 'number') {
+    if (typeof value === 'string' && value.trim() !== '' && isNaN(Number(value))) {
+      return value
+    }
     const n = Number(value)
     return isNaN(n) ? 0 : n
   }
@@ -316,6 +328,7 @@ function coerceValue(value: any, targetType: string): any {
       const normalized = value.trim().toLowerCase()
       if (normalized === 'false' || normalized === '0' || normalized === '') return false
       if (normalized === 'true' || normalized === '1') return true
+      if (value.includes('${')) return value
     }
     return Boolean(value)
   }

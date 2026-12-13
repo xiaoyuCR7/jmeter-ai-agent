@@ -178,7 +178,11 @@ function poll() {
           stopPolling()
         }
       } catch {
-        if (!disposed && seq === requestSeq) stopPolling()
+        if (!disposed && props.modelValue && seq === requestSeq && running.value) {
+          scheduleNext()
+        } else {
+          stopPolling()
+        }
       }
     }, 5000)
   }
