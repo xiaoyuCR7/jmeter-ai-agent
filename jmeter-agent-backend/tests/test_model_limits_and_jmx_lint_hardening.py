@@ -1,6 +1,7 @@
 """Regression tests for model_limits bounded decompression and jmx_lint type safety."""
 
 import gzip
+import zlib
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -92,3 +93,35 @@ def test_jmx_load_check_handles_none_without_type_error():
     assert result['checked'] is True
     assert result['ok'] is False
     assert result['error']
+
+
+@pytest.mark.asyncio
+async def test_get_bounded_json_accepts_raw_deflate_and_rejects_bomb():
+    payload = {'data': [{'id': 'raw-deflate-model', 'context_window': 65536}]}
+    comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw_deflate = comp.compress(json.dumps(payload).encode('utf-8')) + comp.flush()
+
+    def ok_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={'Content-Encoding': 'deflate', 'Content-Type': 'application/json'},
+            stream=_ChunkStream(raw_deflate, chunk_size=1),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as client:
+        parsed = await model_limits._get_bounded_json(client, 'https://api.example.com/v1/models', {})
+    assert parsed == payload
+
+    bomb_comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    bomb = bomb_comp.compress(b' ' * (model_limits._MAX_RESPONSE_BYTES + 1024) + b'{}') + bomb_comp.flush()
+
+    def bomb_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={'Content-Encoding': 'deflate', 'Content-Type': 'application/json'},
+            stream=_ChunkStream(bomb),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bomb_handler)) as client:
+        with pytest.raises(ValueError, match='exceeded maximum allowed size'):
+            await model_limits._get_bounded_json(client, 'https://api.example.com/v1/models', {})
