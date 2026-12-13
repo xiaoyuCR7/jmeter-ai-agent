@@ -152,7 +152,7 @@ class AnalysisAgent(BaseAgent):
             try:
                 execution = await store.get_execution_full(evidence['execution_id'])
             except Exception:
-                execution = store.get_execution(evidence['execution_id'])
+                execution = store.peek_execution(evidence['execution_id'])
             if execution is not None:
                 self.tools.register_many(run_tools(execution))
         self.emit('analysis_phase', 'Preparing registered evidence', {'phase': 'preparation'})
@@ -236,7 +236,7 @@ class AnalysisAgent(BaseAgent):
                 except Exception:
                     execution = None
                 if execution is None:
-                    execution = store.get_execution(execution_id)
+                    execution = store.peek_execution(execution_id)
             remembered = await analysis_context.recall(execution) if execution else analysis_context.Recall()
             heuristics_prompt = get_heuristics_prompt()
 
