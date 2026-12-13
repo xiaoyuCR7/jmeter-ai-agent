@@ -446,3 +446,42 @@ def test_validator_rejects_unmeasured_second_label_instead_of_reusing_prior_labe
     validator = FactValidator()
     res = validator.validate('checkout average TTFT 42 ms, login average TTFT 42 ms', fact)
     assert res.missing_fields == ['ttft_avg']
+
+
+def test_validator_retains_inherited_label_for_run_subject_and_handles_long_whitespace():
+    import time
+
+    fact = SimpleNamespace(
+        execution_id='exec-subj-1',
+        summary=None,
+        raw_summary=None,
+        total_requests=10,
+        failed_requests=0,
+        error_rate=0.0,
+        avg_response_time=50.0,
+        max_response_time=100.0,
+        percentiles={'p95': 90.0},
+        throughput=10.0,
+        per_label={'checkout': {'count': 10, 'p95_response_time': 100.0}},
+        streaming_metrics=None,
+        timeline_segments=[],
+        comparison_context=None,
+    )
+    extra = {
+        'baseline': {
+            'overall': {'p95': [90.0]},
+            'labels': {'checkout': {'p95': [80.0]}},
+        }
+    }
+    validator = FactValidator()
+    # "baseline" is a run subject, not an unmeasured label, so it must stay bound to "checkout".
+    res = validator.validate('checkout P95 100 ms, baseline P95 80 ms', fact, extra_values=extra)
+    assert res.is_valid is True
+    assert res.mismatches == []
+
+    # Long whitespace before an unmeasured label must not trigger ReDoS backtracking.
+    t0 = time.monotonic()
+    res_ws = validator.validate('checkout P95 100 ms,' + (' ' * 20000) + 'login P95 100 ms', fact)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
+    assert res_ws.is_valid is True  # unbound matches also_measured, key point is linear-time match
