@@ -12,6 +12,7 @@ the proposed JSON path.
 """
 import asyncio
 import anyio
+import hashlib
 import json
 import logging
 import os
@@ -70,9 +71,16 @@ def _is_group(element) -> bool:
     return element.tag.endswith('ThreadGroup') or (element.get('testclass') or '').endswith('ThreadGroup')
 
 
+def _parse_jmx_root(content: bytes) -> ET.Element:
+    try:
+        return ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid JMX XML: {exc}") from exc
+
+
 def trial_copy(content: bytes) -> bytes:
     """The plan with one user and one iteration in its first load group, and no timers."""
-    root = ET.fromstring(content)
+    root = _parse_jmx_root(content)
     main = None
     for group in (element for element in root.iter() if _is_group(element)):
         if group.get('enabled') == 'false':
@@ -146,7 +154,7 @@ def _headers(manager) -> dict:
 
 def outline(content: bytes) -> dict:
     """The plan's samplers, in order, with their extractors and assertions, and its shared headers."""
-    root = ET.fromstring(content)
+    root = _parse_jmx_root(content)
     samplers, headers = [], {}
 
     def walk(tree):
@@ -460,6 +468,10 @@ def apply_fix(plan, fix_id: int) -> dict:
         _last.pop(plan.id, None)
         raise TrialOutdated(tr('计划文件已无法读取，请重新试跑',
                                'The plan file is no longer readable; run the trial again')) from exc
+    if hashlib.sha256(raw_plan).hexdigest() != trial['sha256']:
+        _last.pop(plan.id, None)
+        raise TrialOutdated(tr('计划文件在试跑后已被修改，请重新试跑',
+                               'The plan changed after the trial; run the trial again'))
     content = with_json_extractor(raw_plan, fix['sampler'], fix['variable'], fix['expression'],
                                   replace=fix['action'] == 'change')
     temp = None
@@ -488,7 +500,7 @@ def with_json_extractor(content: bytes, sampler: str, variable: str, expression:
     to the JSON one in its place; without it, or when there is none, one is added. ValueError when
     the plan has no such request (or, replacing, no such extractor).
     """
-    root = ET.fromstring(content)
+    root = _parse_jmx_root(content)
     done = False
     for element in root.iter():
         if done or not element.tag.endswith(('Sampler', 'SamplerProxy')) or element.get('testname') != sampler:

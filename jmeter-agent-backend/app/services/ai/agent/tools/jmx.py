@@ -320,7 +320,7 @@ async def extractor_preview(args: dict) -> Optional[dict]:
         return None
     try:
         outline = trial_run.outline(content)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         return None
     sampler = next((item for item in outline['samplers'] if item['label'] == args.get('sampler')), None)
     existing = next((item for item in (sampler or {}).get('extractors', []) if item['variable'] == args.get('variable')), None)
@@ -348,6 +348,8 @@ async def set_json_extractor(jmx_path: str, sampler: str, variable: str, json_pa
     import xml.etree.ElementTree as ET
     try:
         samplers = trial_run.outline(before)['samplers']
+    except ValueError as e:
+        return {"error": str(e), "error_category": "input_error"}
     except ET.ParseError as e:
         return {"error": f"Invalid JMX XML: {e}", "error_category": "input_error"}
     labels = [item['label'] for item in samplers]
