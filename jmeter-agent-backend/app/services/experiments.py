@@ -629,7 +629,8 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     from app.services.evidence import load_generator_saturated
     pctx = policy_ctx or {}
     executed_so_far = sum(1 for s in search.steps if s is not step and s.execution_id)
-    policy_violation = _check_step_policy(
+    policy_violation = await asyncio.to_thread(
+        _check_step_policy,
         plan,
         step.threads,
         via_ticket=bool(pctx.get('via_ticket')),
