@@ -60,9 +60,9 @@ const cookies = computed({
       'Cookie.name': item['Cookie.name'] ?? item._name ?? '',
       'Cookie.value': item['Cookie.value'] || '',
       'Cookie.domain': item['Cookie.domain'] || '',
-      'Cookie.path': item['Cookie.path'] || '/',
-      'Cookie.secure': item['Cookie.secure'] || false,
-      'Cookie.expires': item['Cookie.expires'] || '0',
+      'Cookie.path': item['Cookie.path'] ?? '/',
+      'Cookie.secure': item['Cookie.secure'] ?? false,
+      'Cookie.expires': item['Cookie.expires'] ?? '0',
     }))
   },
   set(val) {

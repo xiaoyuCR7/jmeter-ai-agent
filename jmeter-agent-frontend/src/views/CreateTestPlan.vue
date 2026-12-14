@@ -333,7 +333,7 @@ const loadModels = async () => {
 const selectTemplate = (template: any) => {
   selectedTemplate.value = template
   const scopedOverrides = requirementProfileProjectId === (projectId.value || '') ? requirementProfileOverrides : {}
-  form.value.test_config = { ...template.default_config, ...scopedOverrides }
+  form.value.test_config = { ...defaultTestConfig(), ...template.default_config, ...scopedOverrides }
 }
 
 const addEndpoint = () => {

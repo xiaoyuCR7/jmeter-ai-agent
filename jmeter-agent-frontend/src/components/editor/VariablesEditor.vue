@@ -168,18 +168,57 @@ function handleImport(event: Event) {
   reader.onload = (e) => {
     if (activeReader === reader) activeReader = null
     if (disposed || seq !== importSeq || props.modelValue !== targetModel) return
-    const content = typeof e.target?.result === 'string' ? e.target.result : ''
+    const rawContent = typeof e.target?.result === 'string' ? e.target.result : ''
+    const content = rawContent.replace(/^\uFEFF/, '')
     try {
-      const rows = content.split(/\r?\n/).filter(r => r.trim())
+      const parsedRows: string[][] = []
+      let currentRow: string[] = []
+      let currentCell = ''
+      let inQuotes = false
+      for (let idx = 0; idx < content.length; idx++) {
+        const ch = content[idx]
+        if (inQuotes) {
+          if (ch === '"') {
+            if (content[idx + 1] === '"') {
+              currentCell += '"'
+              idx++
+            } else {
+              inQuotes = false
+            }
+          } else {
+            currentCell += ch
+          }
+        } else if (ch === '"' && currentCell === '') {
+          inQuotes = true
+        } else if (ch === ',') {
+          currentRow.push(currentCell)
+          currentCell = ''
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && content[idx + 1] === '\n') idx++
+          currentRow.push(currentCell)
+          if (currentRow.some(cell => cell.trim() !== '')) {
+            parsedRows.push(currentRow)
+          }
+          currentRow = []
+          currentCell = ''
+        } else {
+          currentCell += ch
+        }
+      }
+      if (currentCell !== '' || currentRow.length > 0) {
+        currentRow.push(currentCell)
+        if (currentRow.some(cell => cell.trim() !== '')) {
+          parsedRows.push(currentRow)
+        }
+      }
+
       const importList: any[] = []
-      
-      for (let i = 1; i < rows.length; i++) {
-        const line = rows[i]
-        const match = line.match(/^"((?:[^"]|"")*)","((?:[^"]|"")*)","((?:[^"]|"")*)"$/)
-        if (match) {
-          const name = match[1].replace(/""/g, '"')
-          const value = match[2].replace(/""/g, '"')
-          const desc = match[3].replace(/""/g, '"')
+      for (let i = 1; i < parsedRows.length; i++) {
+        const row = parsedRows[i]
+        if (row.length >= 2) {
+          const name = row[0] ?? ''
+          const value = row[1] ?? ''
+          const desc = row[2] ?? ''
           importList.push({
             _elementType: 'Argument',
             _name: name,

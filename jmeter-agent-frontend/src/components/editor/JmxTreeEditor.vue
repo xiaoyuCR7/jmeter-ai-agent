@@ -317,11 +317,14 @@ function deepCloneNode(node: any): any {
 
 function coerceValue(value: any, targetType: string): any {
   if (targetType === 'number') {
-    if (typeof value === 'string' && value.trim() !== '' && isNaN(Number(value))) {
-      return value
+    if (typeof value === 'string') {
+      if (value.trim() === '' || !Number.isFinite(Number(value))) {
+        return value
+      }
+      return Number(value)
     }
     const n = Number(value)
-    return isNaN(n) ? 0 : n
+    return Number.isFinite(n) ? n : 0
   }
   if (targetType === 'switch') {
     if (typeof value === 'string') {

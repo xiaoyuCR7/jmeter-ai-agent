@@ -43,7 +43,7 @@
           <template #default="{ row }">
             <!-- Solid for failures: a light red tag disappears on the red-tinted failing row. -->
             <el-tag :type="statusType(row.status)" :effect="row.status === 'fail' ? 'dark' : 'light'" size="small">{{ statusText(row.status) }}</el-tag>
-            <span v-if="row.gap_pct !== null" class="gap">+{{ row.gap_pct }}%</span>
+            <span v-if="row.gap_pct != null && Number.isFinite(row.gap_pct)" class="gap">+{{ row.gap_pct }}%</span>
           </template>
         </el-table-column>
         <el-table-column :label="L('文档原文', 'Source')" min-width="220">
@@ -90,7 +90,7 @@
         <div class="deltas">
           <span v-for="d in (Array.isArray(c.data.deltas) ? c.data.deltas : []).filter(d => d.metric !== 'min_response_time')" :key="d.metric" class="delta" :class="d.is_regression ? 'bad' : d.direction === 'better' ? 'ok' : ''">
             {{ metricTitle(d.metric) }} {{ d.baseline }} → {{ d.target }}
-            <small v-if="d.delta_pct !== null">({{ d.delta_pct > 0 ? '+' : '' }}{{ d.delta_pct }}%)</small>
+            <small v-if="d.delta_pct != null && Number.isFinite(d.delta_pct)">({{ d.delta_pct > 0 ? '+' : '' }}{{ d.delta_pct }}%)</small>
           </span>
         </div>
         <el-table v-if="Array.isArray(c.data.transactions) && c.data.transactions.length" :data="c.data.transactions" size="small" class="tx-table">
@@ -99,7 +99,7 @@
           <el-table-column :label="L('变化', 'Change')" min-width="170">
             <template #default="{ row }">
               <span :class="row.is_regression ? 'bad' : 'ok'">{{ row.baseline }} → {{ row.target }}
-                <small v-if="row.delta_pct !== null">({{ row.delta_pct > 0 ? '+' : '' }}{{ row.delta_pct }}%)</small></span>
+                <small v-if="row.delta_pct != null && Number.isFinite(row.delta_pct)">({{ row.delta_pct > 0 ? '+' : '' }}{{ row.delta_pct }}%)</small></span>
             </template>
           </el-table-column>
         </el-table>
