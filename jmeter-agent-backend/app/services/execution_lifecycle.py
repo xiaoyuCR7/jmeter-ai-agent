@@ -349,7 +349,7 @@ class ExecutionLifecycle:
         else:
             plan = await self.register_path(str(path), project_id=project_id, test_config=test_config)
         root = Path(settings.REPORTS_DIR).resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
         run_dir = root / execution_id
         project = store.get_project(plan.project_id)
         environment_id, active = active_environment(project)
@@ -469,7 +469,7 @@ class ExecutionLifecycle:
         except BaseException:
             if callback_registered:
                 notifications.unregister_execution_callback(execution_id)
-            shutil.rmtree(run_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
             raise
         if self._closed:
             if validated_callback_url:
@@ -647,7 +647,7 @@ class ExecutionLifecycle:
                 },
             }
         except BaseException:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
             raise
         if validated_callback_url:
             from app.services import notifications
@@ -673,7 +673,7 @@ class ExecutionLifecycle:
             log_path=str(run_dir / f'{engine}.log'),
         )
         if self._closed:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
             raise RuntimeError('Execution lifecycle is shutting down')
         from app.services import notifications
         created_plan_id: str | None = None
@@ -704,7 +704,7 @@ class ExecutionLifecycle:
                         created_plan_id = native_plan.id
                 except Exception:
                     if not await db_store.get_test_plan(plan_id):
-                        shutil.rmtree(run_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
                         raise
             if validated_callback_url:
                 notifications.register_execution_callback(execution.id, validated_callback_url, project_id=project_id)
@@ -742,7 +742,7 @@ class ExecutionLifecycle:
                     for p in store.test_plans.values()
                 )
                 if not plan_refs_dir:
-                    shutil.rmtree(run_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
                 raise
         if self._closed:
             self._runtime_headers.pop(execution.id, None)
@@ -850,7 +850,7 @@ class ExecutionLifecycle:
                     _normalize_host,
                     load_policy,
                 )
-                evaluator = load_policy(settings.POLICY_FILE)
+                evaluator = await asyncio.to_thread(load_policy, settings.POLICY_FILE)
                 policy_denial: str | None = None
                 if evaluator.config is None:
                     policy_denial = evaluator.load_error or 'Policy file could not be loaded'
@@ -872,10 +872,14 @@ class ExecutionLifecycle:
                             f"Environment credential '{staged_api_key_env}' is not in policy allowed_api_key_envs"
                         )
                 else:
-                    try:
-                        snap_hosts, _ = _extract_jmx_hosts(ET.fromstring(snapshot_bytes))
-                    except ET.ParseError:
-                        snap_hosts = []
+                    def _parse_snapshot_hosts(raw: bytes) -> list[str]:
+                        try:
+                            hosts, _ = _extract_jmx_hosts(ET.fromstring(raw))
+                            return hosts
+                        except ET.ParseError:
+                            return []
+
+                    snap_hosts = await asyncio.to_thread(_parse_snapshot_hosts, snapshot_bytes)
                     # The snapshot is the rewritten copy. Also check the hosts recorded from the
                     # plan bytes at prepare time. Do not re-read the live plan file: an edit while
                     # this run waits must not change the hosts that were approved.
@@ -919,7 +923,8 @@ class ExecutionLifecycle:
                     planned_thr = int(workload_data.get('concurrency') or 0)
                     live = live_stats.start(execution_id, planned_dur, planned_thr)
                 else:
-                    live = live_stats.start(execution_id, *_planned_load(execution.jmx_path))
+                    planned = await asyncio.to_thread(_planned_load, execution.jmx_path)
+                    live = live_stats.start(execution_id, *planned)
                 live_started = True
 
                 def progress(pct):
