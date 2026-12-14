@@ -477,8 +477,11 @@ class ConfirmationManager:
                 env_fingerprint=env_fp if decision == 'approved' else None,
             )
 
-        evaluator = load_policy(settings.POLICY_FILE)
-        policy_decision = evaluator.evaluate(tool_name, arguments, details)
+        def _eval_policy():
+            ev = load_policy(settings.POLICY_FILE)
+            return ev, ev.evaluate(tool_name, arguments, details)
+
+        evaluator, policy_decision = await asyncio.to_thread(_eval_policy)
         if policy_decision.action == 'auto_approve':
             allow_scripts = not evaluator.require_script_approval
             env_fp = resolve_active_environment_fingerprint(arguments, details, tool_name=tool_name)
@@ -576,8 +579,11 @@ class ConfirmationManager:
     ) -> ConfirmationOutcome:
         from app.models.db import ApprovalTicketRow, get_session_factory
         if settings.DEPLOY_MODE == 'headless' or bool(settings.POLICY_FILE.strip()):
-            evaluator = load_policy(settings.POLICY_FILE)
-            policy_decision = evaluator.evaluate(tool_name, arguments, details)
+            def _eval_ticket_policy():
+                ev = load_policy(settings.POLICY_FILE)
+                return ev.evaluate(tool_name, arguments, details)
+
+            policy_decision = await asyncio.to_thread(_eval_ticket_policy)
             if policy_decision.action == 'deny':
                 return ConfirmationOutcome(
                     status='denied',
