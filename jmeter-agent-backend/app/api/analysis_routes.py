@@ -14,7 +14,7 @@ async def _execution(execution_id):
         validate_id(execution_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    execution = store.get_execution(execution_id)
+    execution = store.peek_execution(execution_id)
     if execution is None or not getattr(execution, 'detail_loaded', True):
         hydrated = await store.get_execution_full(execution_id)
         if hydrated is not None:

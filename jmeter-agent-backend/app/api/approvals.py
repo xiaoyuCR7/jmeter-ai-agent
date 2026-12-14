@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 from app.core import local_access
 from app.services.confirmations import TicketNotFoundError, TicketStateError, confirmations
+from app.services.execution_lifecycle import validate_id
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
@@ -56,6 +57,10 @@ async def decide_approval_ticket(
     body: ApprovalDecisionRequest,
     _auth: ApprovalAuthDep,
 ) -> ApprovalTicketOut:
+    try:
+        validate_id(ticket_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         decided = await confirmations.decide_ticket(ticket_id, approved=body.approved)
     except TicketNotFoundError as exc:
