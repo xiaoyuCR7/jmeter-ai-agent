@@ -85,7 +85,7 @@ async def test_cancel_when_execution_deleted_mid_cancel_cleans_maps(monkeypatch)
         jmx_path="/tmp/test.jmx",
     )
     calls = {"n": 0}
-    def fake_get(_eid):
+    async def fake_get(_eid):
         calls["n"] += 1
         return ex if calls["n"] == 1 else None
     class DummyExec:
@@ -94,7 +94,7 @@ async def test_cancel_when_execution_deleted_mid_cancel_cleans_maps(monkeypatch)
         async def cancel(self, eid):
             return True
     lc._executors[exec_id] = DummyExec()
-    monkeypatch.setattr(store, "get_execution", fake_get)
+    monkeypatch.setattr(store, "get_execution_full", fake_get)
     ok = await lc.cancel(exec_id)
     assert ok is True
     assert exec_id not in lc._runtime_headers

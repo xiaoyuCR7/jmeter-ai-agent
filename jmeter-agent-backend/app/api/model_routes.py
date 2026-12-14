@@ -81,18 +81,18 @@ async def get_model_configs():
 @router.post("/ai/model-configs")
 async def add_model_config(model: AIModelConfig):
     """添加或更新 AI 模型配置"""
-    _load_writable_model_configs()
-    merged = _load_and_merge_model_config(model.id, model.model_dump())
+    await asyncio.to_thread(_load_writable_model_configs)
+    merged = await asyncio.to_thread(_load_and_merge_model_config, model.id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
-        configs = _load_writable_model_configs()
+        configs = await asyncio.to_thread(_load_writable_model_configs)
         for i, config in enumerate(configs):
             if config.get("id") == model.id:
                 final_cfg = {**prepared}
                 if model.api_key == "***":
                     final_cfg["api_key"] = config.get("api_key", "")
                 configs[i] = final_cfg
-                save_user_model_configs(configs)
+                await asyncio.to_thread(save_user_model_configs, configs)
                 updated = True
                 was_empty = False
                 saved_cfg = final_cfg
@@ -102,7 +102,7 @@ async def add_model_config(model: AIModelConfig):
                 raise HTTPException(status_code=404, detail=tr("模型配置不存在", "Model config not found"))
             was_empty = not configs
             configs.append(prepared)
-            save_user_model_configs(configs)
+            await asyncio.to_thread(save_user_model_configs, configs)
             updated = False
             saved_cfg = prepared
     if updated:
@@ -118,7 +118,7 @@ async def update_model_config(model_id: str, model: AIModelConfig):
     """更新 AI 模型配置"""
     invalidated_ids = (model_id, model.id) if model.id != model_id else (model_id,)
     try:
-        initial_configs = _load_writable_model_configs()
+        initial_configs = await asyncio.to_thread(_load_writable_model_configs)
     except HTTPException:
         await AIAdapterFactory.invalidate(*invalidated_ids)
         raise
@@ -126,11 +126,11 @@ async def update_model_config(model_id: str, model: AIModelConfig):
         raise HTTPException(status_code=404, detail="Model config not found")
     if model.id != model_id and any(c.get("id") == model.id for c in initial_configs):
         raise HTTPException(status_code=409, detail="Model config ID already exists")
-    merged = _load_and_merge_model_config(model_id, model.model_dump())
+    merged = await asyncio.to_thread(_load_and_merge_model_config, model_id, model.model_dump())
     prepared = await _fill_context_window(merged)
     async with _model_config_lock:
         try:
-            configs = _load_writable_model_configs()
+            configs = await asyncio.to_thread(_load_writable_model_configs)
         except HTTPException:
             await AIAdapterFactory.invalidate(*invalidated_ids)
             raise
@@ -142,7 +142,7 @@ async def update_model_config(model_id: str, model: AIModelConfig):
                 if model.api_key == "***":
                     final_cfg["api_key"] = config.get("api_key", "")
                 configs[i] = final_cfg
-                save_user_model_configs(configs)
+                await asyncio.to_thread(save_user_model_configs, configs)
                 break
         else:
             raise HTTPException(status_code=404, detail="Model config not found")
@@ -158,12 +158,12 @@ async def delete_model_config(model_id: str):
     """删除 AI 模型配置"""
     async with _model_config_lock:
         try:
-            configs = _load_writable_model_configs()
+            configs = await asyncio.to_thread(_load_writable_model_configs)
         except HTTPException:
             await AIAdapterFactory.invalidate(model_id)
             raise
         configs = [c for c in configs if c.get("id") != model_id]
-        save_user_model_configs(configs)
+        await asyncio.to_thread(save_user_model_configs, configs)
     await AIAdapterFactory.invalidate(model_id)
     return {"success": True, "message": tr("模型配置已删除", "Model removed")}
 

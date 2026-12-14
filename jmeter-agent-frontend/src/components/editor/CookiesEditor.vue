@@ -53,15 +53,16 @@ const cookies = computed({
     const list = props.modelValue['CookieManager.cookies']
     if (!Array.isArray(list)) return []
     return list.map((item: any) => ({
-      _elementType: 'Cookie',
+      ...item,
+      _elementType: item._elementType || 'Cookie',
       _name: item._name || item['Cookie.name'] || '',
       // JMeter names a cookie by its element name; there is no Cookie.name property.
       'Cookie.name': item['Cookie.name'] ?? item._name ?? '',
       'Cookie.value': item['Cookie.value'] || '',
       'Cookie.domain': item['Cookie.domain'] || '',
-      'Cookie.path': item['Cookie.path'] || '/',
-      'Cookie.secure': item['Cookie.secure'] || false,
-      'Cookie.expires': item['Cookie.expires'] || '0',
+      'Cookie.path': item['Cookie.path'] ?? '/',
+      'Cookie.secure': item['Cookie.secure'] ?? false,
+      'Cookie.expires': item['Cookie.expires'] ?? '0',
     }))
   },
   set(val) {

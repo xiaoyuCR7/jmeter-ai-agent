@@ -137,7 +137,10 @@ async def test_run_emits_finished_and_preserves_cancelled_error_when_persist_fai
         jmx_path="/tmp/fake.jmx",
         status=TestExecutionStatus.PENDING,
     )
-    monkeypatch.setattr(store, "get_execution", lambda eid: execution if eid == execution.id else None)
+    async def fake_get_full(eid):
+        return execution if eid == execution.id else None
+
+    monkeypatch.setattr(store, "get_execution_full", fake_get_full)
     finished_events: list[str] = []
 
     async def fake_emit(ev: str, ex, *_args, **_kwargs):

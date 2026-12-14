@@ -92,7 +92,8 @@ export function usePlanTree(state: PlanTreeState) {
       return threadGroupConfig.duration
     }
     const properties = threadGroupNode.value?.properties || {}
-    return Object.prototype.hasOwnProperty.call(properties, property) ? properties[property] : fallback
+    const raw = properties[property]
+    return raw === undefined || raw === null || raw === '' ? fallback : raw
   }
 
   function canEditNumber(value: any, min: number, max: number) {

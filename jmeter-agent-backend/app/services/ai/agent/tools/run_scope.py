@@ -51,11 +51,15 @@ def _samples(jtl_path: str, label, failed_only, min_elapsed_ms, from_second, to_
     if (
         isinstance(bucket_seconds, (int, float))
         and not isinstance(bucket_seconds, bool)
-        and math.isfinite(bucket_seconds)
         and bucket_seconds > 0
     ):
-        # Wide enough that the whole run fits in MAX_BUCKETS rows.
-        width = max(float(bucket_seconds), (last - first) / 1000 / MAX_BUCKETS, 0.1)
+        try:
+            bucket_float = float(bucket_seconds)
+        except OverflowError:
+            bucket_float = float('nan')
+        if math.isfinite(bucket_float):
+            # Wide enough that the whole run fits in MAX_BUCKETS rows.
+            width = max(bucket_float, (last - first) / 1000 / MAX_BUCKETS, 0.1)
     buckets: dict[int, dict] = {}
     matched, total = [], 0
     for row, stamp, elapsed in _rows(jtl_path):
@@ -92,6 +96,18 @@ def _samples(jtl_path: str, label, failed_only, min_elapsed_ms, from_second, to_
             'note': 'seconds count from the earliest sample; the first rows that match are shown'}
 
 
+def _bounded_int(value, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, min(parsed, maximum))
+
+
 def run_tools(execution) -> list[Tool]:
     """Read-only tools for questions about ``execution``."""
     from app.services.storage import store
@@ -100,7 +116,7 @@ def run_tools(execution) -> list[Tool]:
                            min_elapsed_ms: Optional[int] = None, from_second: Optional[float] = None,
                            to_second: Optional[float] = None, limit: int = 20,
                            bucket_seconds: Optional[float] = None) -> dict:
-        limit = max(1, min(int(limit), MAX_SAMPLES))
+        limit = _bounded_int(limit, 20, 1, MAX_SAMPLES)
         return await asyncio.to_thread(_samples, _jtl(execution), label, failed_only, min_elapsed_ms,
                                        from_second, to_second, limit, bucket_seconds)
 
@@ -108,7 +124,7 @@ def run_tools(execution) -> list[Tool]:
         from app.services.ai.agent.tools.jmeter import read_test_log
         if not execution.log_path:
             return {'error': 'This run has no JMeter log'}
-        return await read_test_log(execution.log_path, max(1, min(int(lines), 500)))
+        return await read_test_log(execution.log_path, _bounded_int(lines, 100, 1, 500))
 
     async def describe_plan() -> dict:
         from app.services.ai.agent.tools.jmx import parse_jmx_tree
@@ -121,7 +137,7 @@ def run_tools(execution) -> list[Tool]:
         return await detect(execution.id)
 
     async def list_runs(limit: int = 10) -> dict:
-        capped = max(1, min(int(limit), 20))
+        capped = _bounded_int(limit, 10, 1, 20)
         by_id = {
             e.id: e
             for e in store.executions.values()
@@ -146,7 +162,7 @@ def run_tools(execution) -> list[Tool]:
                 try:
                     hydrated = await store.get_execution_full(rid)
                 except Exception:
-                    hydrated = store.get_execution(rid)
+                    hydrated = store.peek_execution(rid)
                 if (
                     hydrated is not None
                     and hydrated.test_plan_id == execution.test_plan_id
@@ -173,7 +189,7 @@ def run_tools(execution) -> list[Tool]:
         try:
             other = await store.get_execution_full(other_execution_id)
         except Exception:
-            other = store.get_execution(other_execution_id)
+            other = store.peek_execution(other_execution_id)
         if other is None or other.project_id != execution.project_id or other.status.value != 'completed':
             return {'error': 'Compare only with a finished run of the same project; list_runs shows them'}
         if not other.report_dir or not execution.report_dir:

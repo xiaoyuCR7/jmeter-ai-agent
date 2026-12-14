@@ -82,6 +82,7 @@ export function useEndpointList(options: {
     const original = endpoints.value.get(id)
     if (!original) return
     const copy = JSON.parse(JSON.stringify(original))
+    copy._sourceId = original._sourceId || original.id
     copy.id = randomId()
     copy.name = original.name + t('editor.copySuffix')
     endpoints.value.set(copy.id, copy)

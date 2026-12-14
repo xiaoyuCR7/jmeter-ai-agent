@@ -265,7 +265,7 @@ async def propose_hypothesis(
     try:
         execution = await store.get_execution_full(clean_exec)
     except Exception:
-        execution = store.get_execution(clean_exec)
+        execution = store.peek_execution(clean_exec)
     fact = await fact_ledger.load(clean_exec)
     if execution is None and fact is None:
         return {"error": f"Execution not found: {clean_exec}"}

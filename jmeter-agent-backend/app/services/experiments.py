@@ -514,7 +514,16 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
         if step_duration_seconds is not None:
             if not _is_native_plan(plan):
                 raise ValueError('step_duration_seconds is only supported for native streaming/MCP plans')
-            if isinstance(step_duration_seconds, bool) or int(step_duration_seconds) < 1 or int(step_duration_seconds) > 3600:
+            if isinstance(step_duration_seconds, bool):
+                raise ValueError('step_duration_seconds must be between 1 and 3600')
+            try:
+                parsed_dur_float = float(step_duration_seconds)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError('step_duration_seconds must be between 1 and 3600') from exc
+            if not math.isfinite(parsed_dur_float) or not parsed_dur_float.is_integer():
+                raise ValueError('step_duration_seconds must be between 1 and 3600')
+            parsed_dur = int(parsed_dur_float)
+            if parsed_dur < 1 or parsed_dur > 3600:
                 raise ValueError('step_duration_seconds must be between 1 and 3600')
         if max_ttft_p95_ms is not None:
             parsed_ttft = _parse_finite_float(max_ttft_p95_ms)
@@ -563,8 +572,11 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
                                 steps=[CapacityStep(threads=n) for n in steps])
         if _is_native_plan(plan):
             if via_ticket and not approved_sha256:
-                with open(plan.jmx_path, 'rb') as _f:
-                    approved_sha256 = hashlib.sha256(_f.read()).hexdigest()
+                def _hash_plan_file(path_str: str) -> str:
+                    with open(path_str, 'rb') as _f:
+                        return hashlib.sha256(_f.read()).hexdigest()
+
+                approved_sha256 = await asyncio.to_thread(_hash_plan_file, plan.jmx_path)
             spec0, hdrs0 = await asyncio.to_thread(
                 _prepare_native_spec_and_headers,
                 plan,
@@ -591,7 +603,7 @@ async def start_capacity_search(plan_id: str, *, start_threads: int, max_threads
                 expected_env_fingerprint=expected_env_fingerprint)
         search.steps[0].execution_id = first.id
         try:
-            _save(search)
+            await asyncio.to_thread(_save, search)
         except Exception:
             try:
                 await execution_lifecycle.cancel(first.id)
@@ -617,7 +629,8 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
     from app.services.evidence import load_generator_saturated
     pctx = policy_ctx or {}
     executed_so_far = sum(1 for s in search.steps if s is not step and s.execution_id)
-    policy_violation = _check_step_policy(
+    policy_violation = await asyncio.to_thread(
+        _check_step_policy,
         plan,
         step.threads,
         via_ticket=bool(pctx.get('via_ticket')),
@@ -642,7 +655,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
                 await execution_lifecycle.cancel(prepared.id)
         step.status = 'stopped'
         step.note = policy_violation
-        _save(search)
+        await asyncio.to_thread(_save, search)
         return False
     if prepared is None:
         step_purpose = {'kind': 'capacity', 'search_id': search.id, 'step': search.steps.index(step)}
@@ -672,7 +685,7 @@ async def _run_step(search: CapacitySearch, plan, step: CapacityStep, approvals:
                 plan.jmx_path, test_plan_id=plan.id, threads=step.threads, **approvals,
                 purpose=step_purpose)
     step.execution_id, step.status = prepared.id, 'running'
-    _save(search)
+    await asyncio.to_thread(_save, search)
     # Its own task: a guard stop or a cancel of the run must not cancel the search with it. Held until
     # the machine has settled: the previous step's load would otherwise leak into this one.
     execution_lifecycle.submit_prepared(prepared, wait_for_resources=True)
@@ -786,7 +799,7 @@ async def _search(
             reason = judge_step(step, previous, search.max_error_rate, search.max_ttft_p95_ms)
             if not reason:
                 passed(step)
-                _save(search)
+                await asyncio.to_thread(_save, search)
                 continue
             step.status, step.note = 'stopped', reason
             if search.confirm_stop and not step.generator_saturated:
@@ -806,7 +819,7 @@ async def _search(
                     step.status, step.note = 'retried', tr(
                         f'{reason}；复测通过，按波动处理', f'{reason}; the repeat run passed, so this was noise')
                     passed(repeat)
-                    _save(search)
+                    await asyncio.to_thread(_save, search)
                     continue
                 repeat.status, repeat.note, reason = 'stopped', again, again
                 step = repeat
@@ -845,7 +858,7 @@ async def _search(
     finally:
         _mark_unrun(search)
         search.finished_at = datetime.now()
-        _save(search)
+        await asyncio.to_thread(_save, search)
         _running.pop(search.id, None)
         try:
             from app.services import notifications
@@ -877,7 +890,7 @@ async def _refine(search: CapacitySearch, plan, approvals: dict, previous: Capac
         else:
             passed(step)
             low = step
-        _save(search)
+        await asyncio.to_thread(_save, search)
     if tried:
         search.stop_reason += tr(f'；细化后 {low.threads} 线程通过，{high.threads} 线程不通过',
                                  f'; after refining, {low.threads} threads passed and {high.threads} did not')

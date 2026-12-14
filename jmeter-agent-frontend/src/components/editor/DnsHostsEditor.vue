@@ -42,7 +42,8 @@ const hosts = computed({
     const list = props.modelValue['DNSCacheManager.hosts']
     if (!Array.isArray(list)) return []
     return list.map((item: any) => ({
-      _elementType: 'StaticHost',
+      ...item,
+      _elementType: item._elementType || 'StaticHost',
       _name: item._name || '',
       'StaticHost.Name': item['StaticHost.Name'] || '',
       'StaticHost.Address': item['StaticHost.Address'] || '',
