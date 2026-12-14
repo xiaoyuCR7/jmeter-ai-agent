@@ -80,15 +80,35 @@ def compare_transactions(baseline: DetailedTestSummary, target: DetailedTestSumm
 
 
 def _peak_threads(summary: DetailedTestSummary) -> Optional[int]:
-    return ((summary.diagnostics or {}).get('load') or {}).get('peak_threads')
+    diag = summary.diagnostics
+    if not isinstance(diag, dict):
+        return None
+    load = diag.get('load')
+    if not isinstance(load, dict):
+        return None
+    raw = load.get('peak_threads')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw <= 0:
+            return None
+        return int(raw)
+    if raw <= 0:
+        return None
+    return raw
 
 
 def comparability_notes(baseline: DetailedTestSummary, target: DetailedTestSummary) -> list[dict]:
     """Why a comparison of these two runs should be read with care."""
     notes = []
     old, new = _peak_threads(baseline), _peak_threads(target)
-    if old and new and abs(new - old) / old * 100 > LOAD_TOLERANCE_PCT:
-        notes.append({'kind': 'load', 'baseline': old, 'target': new})
+    if old is not None and new is not None:
+        try:
+            pct_diff = abs(new - old) / old * 100
+        except OverflowError:
+            pct_diff = math.inf
+        if pct_diff > LOAD_TOLERANCE_PCT:
+            notes.append({'kind': 'load', 'baseline': old, 'target': new})
     if min(baseline.total_requests, target.total_requests) < MIN_RUN_SAMPLES:
         notes.append({'kind': 'samples', 'baseline': baseline.total_requests, 'target': target.total_requests})
     return notes
@@ -171,7 +191,7 @@ async def evidence_for(execution, summary: DetailedTestSummary) -> dict:
             try:
                 source = await store.get_execution_full(base_exec_id)
             except Exception:
-                source = store.executions.get(base_exec_id)
+                source = store.peek_execution(base_exec_id)
         else:
             source = None
         base_summary = (source.summary if source is not None and source.summary is not None

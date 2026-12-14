@@ -86,7 +86,7 @@ def _reclaim_finished_callbacks() -> None:
     from app.services.storage import store
     reclaimable = []
     for eid in list(_execution_callbacks):
-        exe = store.executions.get(eid)
+        exe = store.peek_execution(eid)
         if exe is None:
             reclaimable.append(eid)
             continue
