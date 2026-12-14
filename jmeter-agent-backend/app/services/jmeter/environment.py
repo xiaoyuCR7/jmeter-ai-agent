@@ -13,7 +13,7 @@ copy once the run is over.
 """
 import xml.etree.ElementTree as ET
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from app.models.schemas import SECRET_MASK
 from app.core.text import tr
@@ -118,26 +118,47 @@ def _remove_marked(tree):
 def _retarget_hosts(root, target: dict, known: list[dict]) -> tuple[list[str], Optional[str]]:
     http = [element for element in root.iter() if _prop(element, 'HTTPSampler.domain') is not None]
     hosts = {}
+    path_hosts = {}
     for element in http:
         domain = _text(element, 'HTTPSampler.domain').lower()
         if domain and '${' not in domain:
             hosts.setdefault(domain, []).append(element)
+        raw_path = _text(element, 'HTTPSampler.path').strip()
+        if raw_path.lower().startswith(('http://', 'https://')):
+            parts = urlsplit(raw_path)
+            path_host = (parts.hostname or '').lower()
+            if path_host and '${' not in path_host:
+                path_hosts.setdefault(path_host, []).append((element, parts))
+    all_hosts = set(hosts) | set(path_hosts)
     matched = {domain: next(origin for origin in known if origin['domain'] == domain)
-               for domain in hosts if any(origin['domain'] == domain for origin in known)}
-    if not matched and len(hosts) == 1:
-        matched = {next(iter(hosts)): None}  # One host only: that is the system under test.
+               for domain in all_hosts if any(origin['domain'] == domain for origin in known)}
+    if not matched and len(all_hosts) == 1:
+        matched = {next(iter(all_hosts)): None}  # One host only: that is the system under test.
     if not matched:
         return [], (tr('计划访问多个主机，没有一个是项目环境里的地址，请求地址保持不变',
                        "The plan calls several hosts and none is one of the project's environment addresses; "
-                       'request addresses were left as they are') if hosts else
+                       'request addresses were left as they are') if all_hosts else
                     tr('计划里没有写死主机，请求地址保持不变',
                        'The plan names no host itself; request addresses were left as they are'))
     for domain, origin in matched.items():
         old_path = origin['path'] if origin else ''
-        for element in hosts[domain]:
+        for element in hosts.get(domain, ()):
             _set(element, 'HTTPSampler.protocol', target['protocol'])
             _set(element, 'HTTPSampler.domain', target['domain'])
             _set(element, 'HTTPSampler.port', target['port'])
+        for element, parts in path_hosts.get(domain, ()):
+            target_host = f"[{target['domain']}]" if ':' in target['domain'] else target['domain']
+            netloc = f"{target_host}:{target['port']}" if target['port'] else target_host
+            new_path = parts.path
+            if old_path and old_path != target['path'] and (
+                new_path == old_path or new_path.startswith(old_path + '/')
+            ):
+                new_path = target['path'] + new_path[len(old_path):]
+            _set(
+                element,
+                'HTTPSampler.path',
+                urlunsplit((target['protocol'], netloc, new_path, parts.query, parts.fragment)),
+            )
         if old_path and old_path != target['path']:
             # Requests that inherit this host from the defaults keep their own path; swap its prefix.
             for element in http:

@@ -39,12 +39,19 @@ class LoadGroup:
     duration_seconds: int
 
 
+MAX_LOAD_STEPS = 100
+
+
 def _steps(prefix: str, users: int, step_users: int, step_seconds: int, duration: int = 0) -> list[LoadGroup]:
     """Each step is a thread group starting later and ending with the others, which needs no plugin.
 
     The steps climb to the full load; a longer ``duration`` holds it there until the test's end.
     """
+    if users < 1 or step_seconds < 0 or duration < 0:
+        raise ValueError("Load step parameters must have users >= 1 and non-negative durations")
     count = max(math.ceil(users / max(step_users, 1)), 1)
+    if count > MAX_LOAD_STEPS:
+        raise ValueError(f"Load shape requires {count} steps, exceeding maximum {MAX_LOAD_STEPS}")
     total = max(count * step_seconds, duration)
     return [LoadGroup(f"{prefix} step {index + 1}", min(step_users, users - index * step_users),
                       max(step_seconds // 6, 1), index * step_seconds, total - index * step_seconds)
@@ -56,6 +63,8 @@ def load_shape(config: TestConfig) -> list[LoadGroup]:
     users = config.concurrent_users or 1
     ramp = config.ramp_up_seconds or 0
     duration = config.duration_seconds or 0
+    if users < 1 or ramp < 0 or duration < 0:
+        raise ValueError("Invalid load parameters: users must be >= 1 and ramp/duration must be >= 0")
     kind = config.test_type
     if kind == TestType.RAMP_UP:
         # Held to a duration someone set ("ramp up in 10 s, hold 60 s"); the 300 s default stretches nothing.
@@ -72,6 +81,12 @@ def load_shape(config: TestConfig) -> list[LoadGroup]:
                                     max(duration // 3, 1)))
         return groups
     if kind == TestType.STABILITY and config.stability_hours:
+        if (
+            isinstance(config.stability_hours, bool)
+            or not math.isfinite(config.stability_hours)
+            or not (0 < config.stability_hours <= 24 * 365)
+        ):
+            raise ValueError("stability_hours must be a finite number between 0 and 8760")
         duration = math.ceil(config.stability_hours * 3600)
     return [LoadGroup(f"{kind.value.upper()} Test", users, ramp, 0, duration)]
 
@@ -201,7 +216,13 @@ class JMXGenerator:
             ET.SubElement(timer, "intProp", name="calcMode").text = "3"
             throughput = ET.SubElement(timer, "doubleProp")
             ET.SubElement(throughput, "name").text = "throughput"
-            ET.SubElement(throughput, "value").text = str(float(test_config.target_rps * 60))
+            try:
+                throughput_per_min = float(test_config.target_rps * 60)
+            except OverflowError as exc:
+                raise ValueError("target_rps is out of range") from exc
+            if not math.isfinite(throughput_per_min) or throughput_per_min <= 0:
+                raise ValueError("target_rps must be a finite positive number")
+            ET.SubElement(throughput, "value").text = str(throughput_per_min)
             ET.SubElement(throughput, "savedValue").text = "0.0"
             ET.SubElement(test_plan_hash, "hashTree")
 

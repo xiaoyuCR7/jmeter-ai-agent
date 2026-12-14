@@ -150,7 +150,8 @@ def run_timeout(jmx_path: str) -> int:
         planned = None
     if not planned:
         return settings.JMETER_TIMEOUT
-    return max(settings.JMETER_TIMEOUT, int(planned + max(REPORT_GRACE_SECONDS, planned * 0.1)))
+    max_timeout = 7 * 24 * 3600
+    return min(max_timeout, max(settings.JMETER_TIMEOUT, planned + max(REPORT_GRACE_SECONDS, planned // 10)))
 
 
 # Windows-only Popen flags; resolved lazily so the Windows branches stay importable
