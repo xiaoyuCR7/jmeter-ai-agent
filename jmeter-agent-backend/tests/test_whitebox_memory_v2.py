@@ -317,7 +317,7 @@ async def test_watchdog_agent_maps_ttft_p95_and_dedupes_deterministic_hypothesis
         async def _fake_build_evidence(*_a, **_kw):
             return fake_ev
         with (
-            patch("app.services.ai.agents.watchdog_agent.store.get_execution", return_value=exe),
+            patch("app.services.ai.agents.watchdog_agent.store.peek_execution", return_value=exe),
             patch("app.services.evidence.build_evidence", side_effect=_fake_build_evidence),
         ):
             r1 = await agent.investigate("exec-wd-1", persist_hypotheses=True, deterministic_only=True)

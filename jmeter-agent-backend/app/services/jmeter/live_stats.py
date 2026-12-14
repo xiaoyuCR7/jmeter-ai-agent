@@ -83,7 +83,17 @@ class _Bucket:
 
 class LiveStats:
     def __init__(self, planned_seconds: Optional[float] = None, planned_threads: int = 0):
-        self.planned_seconds, self.planned_threads = planned_seconds, planned_threads
+        if (
+            planned_seconds is None
+            or isinstance(planned_seconds, bool)
+            or not isinstance(planned_seconds, (int, float))
+            or not math.isfinite(planned_seconds)
+            or planned_seconds <= 0
+        ):
+            normalized_planned: Optional[float] = None
+        else:
+            normalized_planned = float(planned_seconds)
+        self.planned_seconds, self.planned_threads = normalized_planned, planned_threads
         self.started = time.monotonic()
         self.buckets: 'OrderedDict[int, _Bucket]' = OrderedDict()
         self.labels: dict[str, list] = {}  # label -> [requests, errors, total ms]

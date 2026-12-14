@@ -187,7 +187,7 @@ async def test_get_execution_evidence_falls_back_to_cached_headline_on_db_error(
     monkeypatch.setattr(storage.store, "get_execution_full", AsyncMock(side_effect=RuntimeError("db down")))
     monkeypatch.setattr(
         storage.store,
-        "get_execution",
+        "peek_execution",
         lambda eid: cached_exec if eid == "exec-cached" else None,
     )
 

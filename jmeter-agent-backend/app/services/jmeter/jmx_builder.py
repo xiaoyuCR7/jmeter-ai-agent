@@ -214,7 +214,7 @@ def _build_thread_group_properties(elem: ET.Element, properties: Dict[str, Any])
 
     lp = ET.SubElement(loop_ctrl, "stringProp")
     lp.set("name", "LoopController.loops")
-    lp.text = str(loops) if not continue_forever else "1"
+    lp.text = "-1" if continue_forever else str(loops)
 
 
 def _build_http_sampler_properties(elem: ET.Element, properties: Dict[str, Any]) -> None:

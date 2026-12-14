@@ -257,7 +257,7 @@ async def test_watchdog_prediction_matches_prediction_checker(tmp_path, monkeypa
     )
     (tmp_path / 'plan.jmx').write_text('<jmeterTestPlan/>', encoding='utf-8')
     (tmp_path / 'report').mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(store, 'get_execution', lambda eid: ex if eid == ex.id else None)
+    monkeypatch.setattr(store, 'peek_execution', lambda eid: ex if eid == ex.id else None)
     monkeypatch.setattr(
         baseline_compare,
         'evidence_for',
@@ -308,7 +308,7 @@ async def test_watchdog_llm_hallucination_falls_back_to_deterministic(tmp_path, 
     )
     (tmp_path / 'plan.jmx').write_text('<jmeterTestPlan/>', encoding='utf-8')
     (tmp_path / 'report').mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(store, 'get_execution', lambda eid: ex if eid == ex.id else None)
+    monkeypatch.setattr(store, 'peek_execution', lambda eid: ex if eid == ex.id else None)
     monkeypatch.setattr(baseline_compare, 'evidence_for', AsyncMock(return_value=None))
 
     class HallucinatingAdapter:

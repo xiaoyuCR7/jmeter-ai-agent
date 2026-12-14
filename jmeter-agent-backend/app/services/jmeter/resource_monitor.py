@@ -170,10 +170,21 @@ class ResourceMonitor:
             cpu_threshold: Optional CPU threshold override for this wait.
             memory_threshold: Optional memory threshold override for this wait.
         """
-        if not math.isfinite(timeout) or not math.isfinite(check_interval) or timeout <= 0 or check_interval <= 0:
+        if (
+            isinstance(timeout, bool) or isinstance(check_interval, bool)
+            or not isinstance(timeout, (int, float)) or not isinstance(check_interval, (int, float))
+            or not math.isfinite(timeout) or not math.isfinite(check_interval)
+            or timeout <= 0 or check_interval <= 0
+        ):
             raise ValueError('Timeout and check interval must be finite and positive')
         cpu_limit = self.cpu_threshold if cpu_threshold is None else cpu_threshold
         mem_limit = self.memory_threshold if memory_threshold is None else memory_threshold
+        if (
+            isinstance(cpu_limit, bool) or isinstance(mem_limit, bool)
+            or not isinstance(cpu_limit, (int, float)) or not isinstance(mem_limit, (int, float))
+            or not math.isfinite(cpu_limit) or not math.isfinite(mem_limit)
+        ):
+            raise ValueError('CPU and memory thresholds must be finite numbers')
         start = time.monotonic()
         while time.monotonic() - start < timeout:
             snap = await asyncio.to_thread(self.snapshot)
@@ -216,7 +227,10 @@ class ResourceMonitor:
             interval: Seconds between samples.
             warn_callback: Called when a snapshot exceeds thresholds.
         """
-        if not math.isfinite(interval) or interval <= 0:
+        if (
+            isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or not math.isfinite(interval) or interval <= 0
+        ):
             raise ValueError('Monitoring interval must be finite and positive')
         if self._monitoring:
             return

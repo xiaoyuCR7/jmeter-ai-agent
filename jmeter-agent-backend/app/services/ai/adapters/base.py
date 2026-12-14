@@ -99,9 +99,14 @@ class BaseAIAdapter(ABC):
 
     def set_context_window(self, tokens: Optional[int]) -> None:
         """Use the model's real context size instead of the conservative global defaults."""
-        if tokens:
-            self.context_window = int(tokens)
-            self.max_tokens = int(tokens)
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+            return
+        if isinstance(tokens, float) and not math.isfinite(tokens):
+            return
+        parsed = int(tokens)
+        if parsed > 0:
+            self.context_window = parsed
+            self.max_tokens = parsed
 
     @property
     def context_budget(self) -> int:

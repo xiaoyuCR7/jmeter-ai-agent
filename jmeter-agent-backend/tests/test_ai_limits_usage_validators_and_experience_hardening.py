@@ -82,7 +82,7 @@ async def test_watchdog_ignores_bool_and_non_finite_threads_and_targets(monkeypa
         context_snapshot={'test_config': {'concurrent_users': float('inf')}},
     )
 
-    monkeypatch.setattr(watchdog_agent.store, 'get_execution', lambda eid: execution if eid == 'exec-wd-1' else None)
+    monkeypatch.setattr(watchdog_agent.store, 'peek_execution', lambda eid: execution if eid == 'exec-wd-1' else None)
 
     async def fake_build_evidence(*_a, **_kw):
         return SimpleNamespace(load_generator=None, requirements=None, throughput_cap=None, baseline=None, previous=None)
