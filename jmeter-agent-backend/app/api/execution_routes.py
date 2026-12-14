@@ -428,6 +428,7 @@ async def get_report(execution_id: str):
         except Exception as e:
             logger.warning("Evidence assembly failed for %s: %s", execution_id, e)
 
+    run_env = await asyncio.to_thread(server_metrics.run_environment, execution.report_dir) or None
     report = TestReport(
         execution_id=execution_id,
         project_id=execution.project_id or "default",
@@ -443,7 +444,7 @@ async def get_report(execution_id: str):
         sla_result=sla_result,
         evidence=evidence,
         failure_diagnosis=failure_diagnosis,
-        environment=server_metrics.run_environment(execution.report_dir) or None,
+        environment=run_env,
         status=execution.status,
         report_status=execution.report_status,
         report_error=execution.report_error,
