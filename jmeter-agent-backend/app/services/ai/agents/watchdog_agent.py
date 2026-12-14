@@ -269,7 +269,7 @@ class WatchdogAgent:
         except Exception:
             execution = None
         if execution is None:
-            execution = store.get_execution(execution_id)
+            execution = store.peek_execution(execution_id)
         if execution is None:
             raise LookupError(f'Execution not found: {execution_id}')
         if not execution.summary or not execution.summary.total_requests:

@@ -394,6 +394,11 @@ def save_plans_tool(draft: _Draft, load: Optional[dict] = None, en: bool = False
             fields = {key: project[key] for key in ('name', 'description', 'base_url', 'headers', 'variables')
                       if project.get(key) is not None}
             created = await create_project(**fields)
+            if not isinstance(created, dict) or created.get('error') or not created.get('project_id'):
+                return {
+                    'error': (created.get('error') if isinstance(created, dict) else None) or 'Failed to create project',
+                    'error_category': 'input_error',
+                }
             draft.project_id, draft.project_name, draft.base_url = created['project_id'], fields['name'], fields['base_url']
         gate = asyncio.Semaphore(PARALLEL_PLAN_CHECKS)
 
