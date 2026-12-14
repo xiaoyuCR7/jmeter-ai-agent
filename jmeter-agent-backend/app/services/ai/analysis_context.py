@@ -241,7 +241,7 @@ async def _recall(execution, *, query: str = '') -> Recall:
     from app.services.ai.memory.hypothesis_ledger import HypothesisLedger
     from app.services.ai.memory.provenance import snapshot_scope
     from app.services.storage import store
-    context = run_context(execution)
+    context = await asyncio.to_thread(run_context, execution)
     project_id, load = context['project_id'], context['load']
     labels = set(getattr(execution.summary, 'per_label', None) or {})
     plan_id = execution.test_plan_id

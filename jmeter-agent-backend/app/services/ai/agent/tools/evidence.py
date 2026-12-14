@@ -82,7 +82,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
     try:
         execution = await store.get_execution_full(execution_id)
     except Exception:
-        execution = store.get_execution(execution_id)
+        execution = store.peek_execution(execution_id)
         if execution is None and fact is None:
             raise
     if fact is None:
@@ -223,7 +223,7 @@ async def verify_report_claims(execution_id: str, report_text: str) -> dict:
                     except Exception:
                         ref_exec = None
                     if ref_exec is None:
-                        ref_exec = store.get_execution(ref_exec_id) or store.executions.get(ref_exec_id)
+                        ref_exec = store.peek_execution(ref_exec_id)
                     if (
                         ref_exec is not None
                         and getattr(ref_exec, 'project_id', None) == execution.project_id
@@ -293,7 +293,7 @@ async def get_execution_evidence(execution_id: str) -> dict:
     try:
         execution = await store.get_execution_full(execution_id)
     except Exception:
-        execution = store.get_execution(execution_id)
+        execution = store.peek_execution(execution_id)
         if execution is None:
             raise
     if execution is None:
